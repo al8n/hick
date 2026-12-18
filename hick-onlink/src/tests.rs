@@ -4254,7 +4254,7 @@ fn an_empty_snapshot_refuses_the_destination_classes_it_can_still_decide() {
 /// link-local address is exactly a member of `fe80::/64`. RFC 4862 §5.3 forms
 /// them the same way: the address is *"formed by combining the well-known
 /// link-local prefix FE80::0 \[RFC4291\] (of appropriate length) with an
-/// interface identifier"*, and *"the bits in the address to the right of the
+/// interface identifier"*, and *"The bits in the address to the right of the
 /// link-local prefix are set to all zeroes"* before the identifier replaces the
 /// rightmost N.
 ///

@@ -83,7 +83,7 @@ impl ResourceType {
   ///
   /// # The list is closed, and it is §18.14's list EXACTLY
   ///
-  /// §18.14 enumerates the types whose rdata names may be compressed in
+  /// RFC 6762 §18.14 enumerates the types whose rdata names may be compressed in
   /// Multicast DNS, and then closes the set in the next sentence: "names that
   /// appear within the rdata of any type not listed above MUST NOT be
   /// compressed". RFC 3597 §4 closed the unicast set the same way in 2003.

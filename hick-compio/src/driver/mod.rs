@@ -522,7 +522,7 @@ impl State {
   }
 
   /// Confirm a withdrawal goodbye round for `token`, reporting EACH family's
-  /// [`WithdrawalSend`] outcome so the endpoint tracks per-family debt: an
+  /// `WithdrawalSend` outcome so the endpoint tracks per-family debt: an
   /// item frees only once every reachable family has withdrawn its records.
   /// A family that `Sent` spends one of its resend rounds; a busy family `Retry`s
   /// (keeps its debt); an absent-socket / permanent-error family is written off.
@@ -2813,18 +2813,18 @@ impl DrainBudget {
 /// so it survives a withdrawal completing in the same iteration that began it
 /// without any GC-defer.
 ///
-/// Per-family [`WithdrawalSend`] is mapped by socket PRESENCE, not error kind:
-///   * present socket, `Ok` → [`WithdrawalSend::Sent`] (spend one owed round);
-///   * present socket, ANY `Err` → [`WithdrawalSend::Retry`] (keep the debt and
+/// Per-family `WithdrawalSend` is mapped by socket PRESENCE, not error kind:
+///   * present socket, `Ok` → `WithdrawalSend::Sent` (spend one owed round);
+///   * present socket, ANY `Err` → `WithdrawalSend::Retry` (keep the debt and
 ///     retry until success or the 2 s ceiling). A BOUND UDP socket can fail
 ///     transiently (e.g. `ENOBUFS` buffer pressure, route/interface churn) with an
 ///     error kind other than `WouldBlock`/`Interrupted`; treating those as a
 ///     permanent write-off would free the route after the OTHER family drains and
 ///     leave this family's peers pinned to stale positive-TTL records;
-///   * absent socket (family not bound) → [`WithdrawalSend::WriteOff`] (no reachable
+///   * absent socket (family not bound) → `WithdrawalSend::WriteOff` (no reachable
 ///     peers on it), so its debt never pins the withdrawal past the other family;
 ///   * withheld because [`WithdrawalTransmit::debt`] says this family has already
-///     retracted everything the item withdraws → [`WithdrawalSend::Retry`], which
+///     retracted everything the item withdraws → `WithdrawalSend::Retry`, which
 ///     leaves both its (already-zero) debt and the item's schedule untouched.
 ///
 /// That last row is what keeps a paid family off the wire. An item stays

@@ -1590,6 +1590,8 @@ fn scan_netbsd_pktinfo(cmsgs: &[u8], pktinfo_ty: libc::c_int) -> Option<(Ipv4Add
   None
 }
 
+// gate-exempt: ifp = m_get_rcvif_psref(m, &psref); if (ifp == NULL) return; — NetBSD C kernel snippet from sys/netinet/ip_input.c, not an RFC ABNF production
+
 /// Parse NetBSD's IPv4 `IP_PKTINFO` cmsg into a [`RecvMeta`].
 ///
 /// NetBSD is the one BSD here that does define `IP_PKTINFO`, but its

@@ -804,7 +804,7 @@ enum Origin {
 /// longest-blocked family makes both groups advance in turn. With ample capacity
 /// both sends succeed regardless of order, so this is a no-op in the common case.
 ///
-/// This is the driver half of [`TransmitDelivery`]'s normative fair-service
+/// This is the driver half of `TransmitDelivery`'s normative fair-service
 /// obligation: offer every obligated family on every round, and under a
 /// constrained slot prefer the longest-blocked one. The core says WHEN the
 /// stalest family is due; without the rotation it would say so about a family
@@ -907,7 +907,7 @@ impl<I: Instant> Multicaster<I> {
 
   /// Fan a multicast datagram out to BOTH mDNS groups and report per-family
   /// outcomes exactly. Returns a [`Fanout`] describing what happened to each
-  /// family's socket call; the caller derives both the [`MulticastOutcome`] for
+  /// family's socket call; the caller derives both the `MulticastOutcome` for
   /// the proto confirm-on-send contract and the per-family stats from it.
   ///
   /// **Confirm-on-send contract** (the proto's own): the pump reports the
@@ -2249,7 +2249,7 @@ where
   /// The whole [`Transmit`] is returned rather than just its destination and
   /// length because [`Transmit::obligation`] must survive to the send: it decides
   /// what a PERMANENTLY undeliverable datagram means for the producer (see the
-  /// [`MulticastOutcome::Undeliverable`] arm of [`Self::pump`]).
+  /// `MulticastOutcome::Undeliverable` arm of [`Self::pump`]).
   fn poll_one_transmit(&mut self, now: I, scratch: &mut [u8]) -> Option<(Transmit, Origin)> {
     // Cap every encoded multicast at the RFC 6762 §17 ceiling, so the normal
     // transmit path never emits a datagram larger than the goodbye encode scratch

@@ -25,7 +25,7 @@ pub struct RecvMeta {
   /// The received IP TTL / IPv6 hop-limit, if the transport surfaces it.
   ///
   /// Diagnostic only — NOT a §11 input. RFC 6762 §11's receive-side test is
-  /// exhaustive ("the test for whether a response originated on the local link
+  /// exhaustive ("The test for whether a response originated on the local link
   /// is done in two ways"): mDNS-group destination, or source-subnet
   /// membership. The received hop-limit is neither; the RFC's only TTL
   /// provision is the outbound `SHOULD` (send at 255, a compatibility

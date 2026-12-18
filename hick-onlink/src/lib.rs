@@ -626,7 +626,7 @@ const LINK_LOCAL_V6_NET: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0);
 /// well-formed link-local addresses is exactly `fe80::/64`. RFC 4862 §5.3 builds
 /// them the same way — the address is *"formed by combining the well-known
 /// link-local prefix FE80::0 \[RFC4291\] (of appropriate length) with an
-/// interface identifier"*, where *"the bits in the address to the right of the
+/// interface identifier"*, where *"The bits in the address to the right of the
 /// link-local prefix are set to all zeroes"* before the interface identifier
 /// replaces the rightmost N.
 ///
@@ -1468,7 +1468,7 @@ impl Refuse {
   }
 }
 
-/// The link an endpoint bound, as the §11 boundary needs to know it.
+/// The link an endpoint bound, as the RFC 6762 §11 boundary needs to know it.
 ///
 /// This is the CONFIGURATION half of the boundary and it is the driver's: every
 /// field is resolved once at bind time and handed over, so the rule itself
@@ -2644,13 +2644,13 @@ fn src_on_local_link(
   // the prefix list with an infinite invalidation timer regardless of whether
   // routers are advertising a prefix for it."*
   //
-  // So this is not a third arm and not a witness talking. It is §11's second arm
+  // So this is not a third arm and not a witness talking. It is RFC 6762 §11's second arm
   // — the source against *"the on-link prefixes on the interface receiving the
   // packet"* — run against a prefix that is on that interface unconditionally.
   //
   // # And it is exactly why the LINK has to have been established first
   //
-  // "On the interface receiving the packet" is half the sentence, and this
+  // The phrase "on the interface receiving the packet" is half the sentence, and this
   // prefix is the one place the two halves come apart. Every other entry in the
   // list is a prefix the BOUND interface reports, so matching one is evidence
   // about THIS link — weak and forgeable, which §11 knows and accepts.

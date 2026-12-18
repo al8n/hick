@@ -3233,7 +3233,7 @@ fn an_unreadable_record_abandons_the_whole_proposal() {
   );
 }
 
-/// "Begins probing for this record again" puts the name back under verification,
+/// §8.2's "begins probing for this record again" puts the name back under verification,
 /// and a host that is verifying a name does not answer for it — so the deferral
 /// drops the response cycle exactly as the §9 revert does.
 ///
@@ -3420,9 +3420,9 @@ fn tiebreak_tie_keeps_the_name_and_the_probe_sequence() {
   );
 }
 
-/// RFC 6762 §8.1: "Apparently conflicting Multicast DNS RESPONSES received
-/// *before* the first probe packet is sent MUST be silently ignored (see
-/// discussion of stale probe packets in Section 8.2)."
+/// RFC 6762 §8.1: "Apparently conflicting Multicast DNS responses received
+/// *before* the first probe packet is sent MUST be silently ignored" (see
+/// discussion of stale probe packets in Section 8.2).
 ///
 /// The failure this pins was observed cross-process: the losing responder had
 /// `packets_tx 0`, `probes_tx 0`, `packets_dropped 0` and still renamed itself
@@ -3574,7 +3574,7 @@ fn probe_conflict_before_our_first_probe_is_ignored() {
 /// comparator applied to a response looks correct.
 ///
 /// It is not correct. §8.2's lexicographic rule resolves two hosts probing
-/// SIMULTANEOUSLY, where neither owns the name — "if two hosts are probing for
+/// SIMULTANEOUSLY, where neither owns the name — "If two hosts are probing for
 /// the same name simultaneously, neither will receive any response to the
 /// probe". A response means someone already answered for it. Comparing there
 /// would let any newcomer whose records happen to sort later keep probing toward
@@ -5334,7 +5334,7 @@ fn tiebreak_records_that_flatten_alike_are_not_a_tie() {
 /// A peer's probe delivered TWICE before one `handle_timeout` is one proposal
 /// seen twice, not a longer proposal.
 ///
-/// RFC 6762 §8.2 takes "the Authority Section of THAT query", and requires it to
+/// RFC 6762 §8.2 takes "the Authority Section of that query", and requires it to
 /// "contain *all* the records and proposed rdata being probed for uniqueness" —
 /// so a proposal is per-datagram. Accumulating both copies into one
 /// source-addressed bucket produces `[TXT, TXT, SRV, SRV]`, whose SECOND element
@@ -5906,7 +5906,7 @@ fn a_record_repeated_within_one_proposal_is_compared_as_sent() {
   // …and the repeat really is COUNTED, which the block above cannot show: with
   // three copies of one TXT the peer wins on the first record whether or not the
   // duplicates survive. Here the peer's smallest two records are byte-identical
-  // to ours, so the verdict turns on length alone — §8.2.1's "if either list of
+  // to ours, so the verdict turns on length alone — §8.2.1's "If either list of
   // records runs out of records before any difference is found, then the list
   // with records remaining is deemed to have won". Deduplicated, the peer's
   // list is our list and the answer is "no conflict"; compared as sent it is one
@@ -6016,7 +6016,7 @@ fn two_proposals_from_one_source_are_compared_separately() {
 
 /// RFC 6762 §8.1 keeps the conflict window open for 250 ms PAST the third probe:
 /// the deferral rule runs "from the time the first probe packet is sent until
-/// 250 ms after the third probe", and announcing is permitted only "if, by
+/// 250 ms after the third probe", and announcing is permitted only "If, by
 /// 250 ms after the third probe, no conflicting Multicast DNS responses have
 /// been received".
 ///
@@ -11102,7 +11102,7 @@ fn a_shared_ptr_only_response_does_not_close_the_preauthoritative_window() {
 /// R10 finding 1: an existing owner's A record at our instance name is a
 /// conflicting RESPONSE for a name we are probing, and §8.1 defers to it.
 ///
-/// "If any conflicting Multicast DNS response is received, then the probing host
+/// §8.1 says "if any conflicting Multicast DNS response is received, then the probing host
 /// MUST defer to the existing host" — and the name we are probing is asked about
 /// as type ANY, so every type at it is ours to defend or to lose. Screening the
 /// conflict down to SRV/TXT let this service finish probing and announce over a

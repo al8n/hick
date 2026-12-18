@@ -310,7 +310,7 @@ impl Mdns {
 /// must say so. A family the debt withheld is charged nothing, exactly like a
 /// gated transmit: no syscall was made and the deferral is this driver's own.
 /// What a goodbye does *not* do is advance any lifecycle: its per-family debt
-/// lives on the endpoint, and [`withdrawal_outcome`] settles it at send time.
+/// lives on the endpoint, and [`attempt`] settles it at send time.
 ///
 /// # It returns the round's anchor, and the caller may not read its own
 ///

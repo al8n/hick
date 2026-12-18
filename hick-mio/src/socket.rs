@@ -391,7 +391,7 @@ pub(crate) enum SendOutcome {
   /// carry.
   ///
   /// A non-delivery like [`SendOutcome::Failed`] in every respect the wire cares
-  /// about: the family is obligated, reported [`FamilyDelivery::Missed`], and
+  /// about: the family is obligated, reported `FamilyDelivery::Missed`, and
   /// charged a send failure and a `send_errors` bump. It differs in exactly one
   /// thing, and that thing is the reason it is a separate variant — **a retry
   /// cannot help**. The datagram's size is a property of the datagram, so the
@@ -439,7 +439,6 @@ pub(crate) enum SendOutcome {
   /// question and not this layer's. See [`SendReport::undeliverable`] for the
   /// aggregate, and `Mdns::drain_transmits` for the asymmetry it feeds.
   ///
-  /// [`FamilyDelivery::Missed`]: mdns_proto::FamilyDelivery::Missed
   /// [`ServerOptions::with_max_payload_size`]: crate::ServerOptions::with_max_payload_size
   TooLarge,
   /// Nothing was attempted on this family: it is **not bound**, or it is **not

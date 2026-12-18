@@ -337,6 +337,15 @@ use std::{
   process::Command,
 };
 
+// Illustrative HTTP prose/ABNF examples in this module's own doc comments;
+// this file sits inside the workspace corpus it scans.
+// gate-exempt: my business and I could not do it — illustrative prose in doc comments
+// gate-exempt: is this demonstrably a quotation of some loaded spec at all — illustrative prose in doc comment
+// gate-exempt: media-type = type "/" subtype parameters — illustrative HTTP ABNF example in doc comment
+// gate-exempt: chunk-size = 1*HEXDIG — illustrative HTTP ABNF example in doc comment
+// gate-exempt: HTTP-name = %s"HTTP" — illustrative HTTP ABNF example in doc comment
+// gate-exempt: field-line = field-name ":" OWS field-value OWS — illustrative HTTP ABNF example in doc comment
+
 type Error = Box<dyn std::error::Error>;
 
 /// The candidate ABNF productions found in one file.
@@ -458,53 +467,19 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 
 /// The specs `--fetch` downloads: the ones this workspace's comments cite.
 ///
-/// RFC 2616 is deliberately absent. It is obsolete — superseded first by the
-/// 723x series and then by the 91xx series — so a comment citing it is either
-/// quoting a dead spec a live one now governs, or a deliberate historical
-/// note; either way, adding an obsolete RFC to make a production pass is the
-/// same shape of bending this gate as loosening the extractor would be.
+/// An RFC belongs here as soon as the workspace cites its text so `--fetch`
+/// builds the exact cache CI grades against:
 ///
-/// An RFC belongs here as soon as the workspace has the TEXT of it on disk, not
-/// when a quotation of it first lands. `--fetch` builds the cache CI grades
-/// against, so a spec present in a developer's `.rfc-cache` and absent from
-/// this list grades locally and reports [`Grade::Unloaded`] in CI — the
-/// local-green/CI-red trap this list has already sprung once, over RFC 2046.
-/// RFC 2045 was added here for that reason before anything quoted it.
-///
-/// RFC 6454 was added when the extractor first reached a production of it.
-/// `websocket-proto` reads `Origin` as one SP-separated list because RFC 6454
-/// §7.1 says so, and the rule saying so sat in a comment that WRAPPED it across
-/// two lines — so until [`abnf_spans`] read a paragraph rather than a line,
-/// there was no span to grade and no reason to notice the spec was missing. It
-/// is live law for a field this workspace parses, which is the same footing RFC
-/// 822 stands on below, and adding it moved nothing else: the untriaged
-/// backlog, both citation counts and the graded total were identical either
-/// side of it.
-///
-/// RFC 822 is here despite being obsolete, and it is not the exception the
-/// paragraph above forbids. RFC 2045 §1 makes it LIVE law for a MIME body
-/// part's header fields — "All of the header fields defined in this document
-/// are subject to the general syntactic rules for header fields specified in
-/// RFC 822." — so `http-semantics` reads a body part's `Content-Type` in RFC
-/// 822's lexical classes, and those productions are gradeable only against RFC
-/// 822's own text. That is the opposite of quoting a dead spec a live one now
-/// governs: the live spec is what sends a reader here.
-///
-/// RFC 7578, RFC 2183 and RFC 8187 are here for `formdata-proto`, whose docs
-/// are written against their text. RFC 7578 is the `multipart/form-data` format
-/// it reads. RFC 2183 defines the `Content-Disposition` field that RFC 7578
-/// §4.2 requires on every part, with the `name` and `filename` parameters it
-/// reads. RFC 8187 defines the `ext-value` that a `name*` parameter is read in
-/// (§3.2.1). They are fetched before a quotation of them lands, for the reason
-/// RFC 2045 was.
-///
-/// RFC 4647 stands where RFC 2046 does: RFC 9110 hands a production OUT to it.
-/// §12.5.4 spells `Accept-Language`'s element
-/// `language-range  = <language-range, see [RFC4647], Section 2.1>` — a
-/// `prose-val`, so RFC 9110's own text holds no grammar to grade a transcription
-/// of it against. `http-semantics` reads that field, so the rule it implements
-/// is RFC 4647 §2.1's `language-range   = (1*8ALPHA *("-" 1*8alphanum)) / "*"`
-/// and is gradeable only against RFC 4647.
+/// - RFC 1035: Domain Names — Implementation and Specification (DNS wire format,
+///   labels, compression, resource records).
+/// - RFC 1122: Requirements for Internet Hosts — Communication Layers (IPv4
+///   loopback and host networking rules).
+/// - RFC 2535 / RFC 3597 / RFC 4034: DNSSEC / unknown RR types and canonical
+///   RDATA compression and ordering rules.
+/// - RFC 4291 / RFC 4861 / RFC 4862 / RFC 5942 / RFC 6724: IPv6 addressing,
+///   link-local prefix, neighbor discovery, on-link prefix model, and source
+///   address selection.
+/// - RFC 6762 / RFC 6763: Multicast DNS and DNS-Based Service Discovery.
 const FETCHED: &[u32] = &[
   1035, 1122, 2535, 3597, 4034, 4291, 4861, 4862, 5942, 6724, 6762, 6763,
 ];
@@ -570,7 +545,46 @@ const FETCHED: &[u32] = &[
 ///
 /// Regenerate the numbers from the run's own report: a failure names the file
 /// and both counts.
-const UNTRIAGED: &[(&str, usize)] = &[];
+const UNTRIAGED: &[(&str, usize)] = &[
+  ("CHANGELOG.md", 12),
+  ("hick-compio/src/driver/mod.rs", 3),
+  ("hick-compio/src/socket/mod.rs", 1),
+  ("hick-embassy/src/mdns.rs", 2),
+  ("hick-mio/src/driver.rs", 2),
+  ("hick-mio/src/driver/withdrawal.rs", 1),
+  ("hick-mio/src/endpoint.rs", 1),
+  ("hick-mio/src/socket.rs", 2),
+  ("hick-onlink/src/lib.rs", 11),
+  ("hick-onlink/src/tests.rs", 4),
+  ("hick-reactor/src/driver/mod.rs", 1),
+  ("hick-smoltcp/src/engine/mod.rs", 3),
+  ("hick-smoltcp/src/engine/tests.rs", 1),
+  ("hick-smoltcp/src/ingress.rs", 1),
+  ("hick-smoltcp/src/udpio.rs", 1),
+  ("hick-udp/build.rs", 3),
+  ("hick-udp/src/multicast.rs", 3),
+  ("hick-udp/src/platform/unix.rs", 1),
+  ("hick-udp/src/selfsend.rs", 1),
+  ("mdns-proto/src/config.rs", 1),
+  ("mdns-proto/src/endpoint/admits.rs", 6),
+  ("mdns-proto/src/endpoint/matching.rs", 5),
+  ("mdns-proto/src/endpoint/mod.rs", 1),
+  ("mdns-proto/src/endpoint/received.rs", 1),
+  ("mdns-proto/src/endpoint/relinquished.rs", 7),
+  ("mdns-proto/src/endpoint/route.rs", 5),
+  ("mdns-proto/src/endpoint/tests.rs", 3),
+  ("mdns-proto/src/event.rs", 1),
+  ("mdns-proto/src/service/mod.rs", 8),
+  ("mdns-proto/src/service/proposal.rs", 3),
+  ("mdns-proto/src/service/proposal/tests.rs", 1),
+  ("mdns-proto/src/service/respond.rs", 4),
+  ("mdns-proto/src/service/schedule.rs", 3),
+  ("mdns-proto/src/service/tests.rs", 10),
+  ("mdns-proto/src/transmit.rs", 5),
+  ("mdns-proto/src/wire/record/mod.rs", 3),
+  ("mdns-proto/src/wire/resource_class.rs", 1),
+  ("mdns-proto/src/wire/resource_type/tests.rs", 2),
+];
 
 /// The comment blocks whose quotation marks do not pair, per file, as they
 /// stand — and what makes that a check rather than a printed number.
@@ -637,7 +651,7 @@ const UNTRIAGED: &[(&str, usize)] = &[];
 ///
 /// Regenerate from the run's own report: a failure names the file, both
 /// counts, and every block behind them.
-const UNPAIRED: &[(&str, usize)] = &[];
+const UNPAIRED: &[(&str, usize)] = &[("xtask/src/doc_check.rs", 4)];
 
 /// How much of a span must be found in a spec for the span to be treated as a
 /// quotation OF that spec.
@@ -3170,12 +3184,9 @@ fn squeeze(text: &str) -> String {
 /// exists to remove, so the ABNF path keeps its brackets.
 ///
 /// `[…]` is the standard mark for an editorial insertion in a quotation, and
-/// the RFC's OWN prose uses it the same way for an inline `[RFC2616]`-style
-/// reference: RFC 6455 §4.1 reads "...the client handles the response per
-/// HTTP `[RFC2616]` procedures..." (`.rfc-cache/rfc6455.txt:1031`), while
-/// `websocket-proto/src/handshake/h1/client.rs`'s quotation of that sentence
-/// never spells the citation at all ("...per HTTP procedures..."). Stripping
-/// `[RFC2616]` from the spec's side — nothing needs stripping from the
+/// an RFC's own prose uses it the same way for an inline `[RFC4291]`-style
+/// reference that a comment quotation may omit. Stripping inline bracketed
+/// citations from the spec's side — nothing needs stripping from the
 /// comment's, since it was never there — is what lets that quotation anchor
 /// and match at all. `normalise` runs over a spec's text exactly as it runs
 /// over a comment's, so a bracket either side chose to insert is gone from

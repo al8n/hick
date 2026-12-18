@@ -32,8 +32,8 @@
 //! # The `mdns-proto` boundary
 //!
 //! This module reports the honest per-family shape of the fan-out and makes
-//! **no** protocol decision. [`TransmitDelivery::any_delivered`] is the §10.1
-//! goodbye-ownership fact and [`TransmitDelivery::all_delivered`] is the
+//! **no** protocol decision. `TransmitDelivery::any_delivered` is the §10.1
+//! goodbye-ownership fact and `TransmitDelivery::all_delivered` is the
 //! lifecycle fact; the core owns both, and it owns its own patience for a family
 //! that keeps missing. There is no driver-side partial-round bound here and
 //! there must not be one: laundering a partial into an all-delivered confirm
@@ -69,10 +69,10 @@ use crate::socket::{Family, FamilyAdmission, SendOutcome, SendReport, Sockets};
 /// The driver reports honest per-family facts and owns LINK HEALTH. The core
 /// owns PATIENCE and decides when a family stops holding a phase back. This
 /// constant is the seam, and the seam is structural: [`summarize`] does not take
-/// a [`SendHealth`], so no degradation can turn one [`FamilyDelivery`] into
-/// another. A present-but-failing family is [`FamilyDelivery::Missed`] on its
+/// a [`SendHealth`], so no degradation can turn one `FamilyDelivery` into
+/// another. A present-but-failing family is `FamilyDelivery::Missed` on its
 /// thousandth consecutive failure exactly as on its first.
-/// [`FamilyDelivery::Unobligated`] means what the core says it means — no socket
+/// `FamilyDelivery::Unobligated` means what the core says it means — no socket
 /// for this family, or a datagram not addressed to it — and a wire that keeps
 /// refusing is neither.
 ///
@@ -80,7 +80,7 @@ use crate::socket::{Family, FamilyAdmission, SendOutcome, SendReport, Sockets};
 /// the core as "this family owes nothing", which is what an ABSENT socket
 /// reports. The core's `classify_advance` then clears that family's missed
 /// count, marks it covered, and the round satisfies
-/// [`TransmitDelivery::all_delivered`] on the strength of the one family that
+/// `TransmitDelivery::all_delivered` on the strength of the one family that
 /// did deliver. That is the `Delivered` advance, which sets
 /// [`Service::has_fully_announced`](mdns_proto::Service::has_fully_announced),
 /// counts a delivered datagram, and resets the RFC 6762 §8.3 ladder.
@@ -417,7 +417,7 @@ impl FamilyAdmission for WireGate<'_> {
 /// stage 4's own walk; handing it to the gate charges none of that elapsed time,
 /// so a gap the wire has genuinely paid reads as unpaid and the family is
 /// withheld. That is not a harmless conservatism: the family is reported
-/// [`FamilyDelivery::Missed`], which spends the core's own partial-round
+/// `FamilyDelivery::Missed`, which spends the core's own partial-round
 /// patience and delays the §8 phase for a wire that was ready.
 ///
 /// # One read per family, and the older rule this overturns
@@ -444,7 +444,7 @@ impl FamilyAdmission for WireGate<'_> {
 ///    bound is this defect class stated in its own words.
 /// 3. **The error was one-directional and landed on the expensive side.** A
 ///    frozen mask can only report a *ready* family gated, never a gated family
-///    ready. `Gated` maps to [`FamilyDelivery::Missed`], which is no free
+///    ready. `Gated` maps to `FamilyDelivery::Missed`, which is no free
 ///    deferral: it spends the core's `MAX_PARTIAL_ROUNDS`, holds the §8 phase,
 ///    and on an announce round withholds the reclaim-cancel gate.
 ///

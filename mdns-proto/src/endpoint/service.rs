@@ -291,7 +291,7 @@ where
     // afterwards.
     //
     // `self.flood` is what makes this registration's FIRST probe subject to
-    // §8.1's floor. "Each successive additional probe attempt" is the host's
+    // §8.1's floor. The phrase "each successive additional probe attempt" is the host's
     // obligation, and a record set registered into an active flood is making
     // one — which is precisely the bypass a per-record-set counter could not
     // close, since every fresh `Service` started with an empty history.

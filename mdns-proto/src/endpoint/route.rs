@@ -67,7 +67,7 @@ where
   pub(crate) is_response: bool,
   /// Identifies THIS datagram, stamped on every conflict it raises so a
   /// service keeps one query's proposal separate from the next. See
-  /// [`DatagramId`].
+  /// [`crate::event::DatagramId`].
   pub(crate) datagram: crate::event::DatagramId,
   /// Cursor for the one-proposal-per-service fan-out of `AuthorityProposals`.
   pub(crate) proposal_service_cursor: Option<usize>,
@@ -1305,7 +1305,7 @@ where
           // conflict helper (name + rtype + class gates centralized there).
           //
           // The QR bit is what makes it §8.2's input or not. §8.2 consults "the
-          // Authority Section of that QUERY", so only QR=0 carries a tentative
+          // Authority Section of that query", so only QR=0 carries a tentative
           // proposal. An authority record riding on a QR=1 response is not a
           // proposal at all — it comes from a host that is answering, not
           // probing — so it is classed with the responses.
