@@ -822,7 +822,7 @@ pub struct Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> {
   /// degrades HERE, per identity, rather than endpoint-wide.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   relinquished_identities: std::vec::Vec<RelinquishedIdentity<I>>,
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: std::sync::Arc<hick_trace::stats::Stats>,
   /// Real time to burn inside the next [`Self::poll_query_transmit`], between
   /// the pool scan that resolves the handle and the poll that reads the clock.
@@ -853,13 +853,13 @@ where
   pub fn try_new(config: EndpointConfig, mut rng: R) -> Self {
     let raw_txid = rng.next_u32() as u16;
     let next_txid = if raw_txid == 0 { 1 } else { raw_txid };
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     let stats = std::sync::Arc::new(hick_trace::stats::Stats::default());
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     let mut cache = Cache::new();
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     cache.set_stats(stats.clone());
-    #[cfg(not(feature = "stats"))]
+    #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
     let cache = Cache::new();
     Self {
       config,
@@ -887,7 +887,7 @@ where
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished_identities: std::vec::Vec::new(),
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats,
       #[cfg(all(test, feature = "std"))]
       query_resolve_stall: None,

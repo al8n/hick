@@ -98,7 +98,7 @@ pub struct Cache<I, P> {
   entries: P,
   max_entries: usize,
   _phantom: core::marker::PhantomData<I>,
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: Option<std::sync::Arc<hick_trace::stats::Stats>>,
 }
 
@@ -113,7 +113,7 @@ where
       entries: P::new(),
       max_entries: DEFAULT_MAX_ENTRIES,
       _phantom: core::marker::PhantomData,
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
     }
   }
@@ -129,7 +129,7 @@ where
       entries: P::new(),
       max_entries: max,
       _phantom: core::marker::PhantomData,
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
     }
   }
@@ -140,13 +140,13 @@ where
   /// the `Endpoint` so that all per-cache counters accumulate into the
   /// endpoint-level stats. Before this is called, stats bumps are no-ops
   /// (the field is `None`).
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   pub(crate) fn set_stats(&mut self, stats: std::sync::Arc<hick_trace::stats::Stats>) {
     self.stats = Some(stats);
   }
 
   /// Borrow the stats handle if one has been attached.
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   #[inline]
   fn stat(&self) -> Option<&hick_trace::stats::Stats> {
     self.stats.as_deref()
@@ -317,7 +317,7 @@ where
         rtype = ?rtype,
         "cache: refreshed existing entry (dedup)"
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       if let Some(s) = self.stat() {
         s.cache_refreshes(1);
         s.set_cache_size(self.entries.len() as u64);
@@ -335,7 +335,7 @@ where
         rtype = ?rtype,
         "cache: inserted new entry"
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       if let Some(s) = self.stat() {
         s.cache_inserts(1);
         s.set_cache_size(self.entries.len() as u64);
@@ -370,7 +370,7 @@ where
           target: "mdns_proto::cache",
           "cache: proactive eviction (cap reached)"
         );
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           s.cache_evictions(1);
         }
@@ -395,7 +395,7 @@ where
             target: "mdns_proto::cache",
             "cache: reactive eviction (pool capacity error)"
           );
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             s.cache_evictions(1);
           }
@@ -425,7 +425,7 @@ where
         removed,
         "cache: swept expired entries"
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       if let Some(s) = self.stat() {
         #[allow(clippy::cast_possible_truncation)]
         s.cache_expirations(removed as u64);

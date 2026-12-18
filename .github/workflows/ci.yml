@@ -700,6 +700,13 @@ jobs:
       - run: cargo check -p hick-smoltcp -p hick-embassy --features defmt,stats --target thumbv7em-none-eabihf
       # Valid bare-metal observability (stats without metrics facade).
       - run: cargo build -p hick --no-default-features --features embassy,stats
+      # Bare `no_std` + `no_alloc` tier: zero-copy parsing and bounded-buffer
+      # encoding must compile with no allocator and no native atomic CAS on
+      # embedded and wasm targets, and execute its unit suite on the host.
+      - run: cargo check -p mdns-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p mdns-proto --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check -p mdns-proto --no-default-features --target wasm32-unknown-unknown
+      - run: cargo test -p mdns-proto --no-default-features
       # `mdns-proto` no_std + alloc + stats must check on embedded.
       - run: cargo check -p mdns-proto --no-default-features --features alloc,stats --target thumbv7em-none-eabihf
       # `hick --features embassy,metrics` must FAIL on bare-metal because
@@ -716,6 +723,10 @@ jobs:
       # `critical-section` impl the binary provides) while keeping the alloc-backed
       # Endpoint. thumbv7em above HAS atomics, so it does not exercise this path.
       - run: cargo check -p mdns-proto --no-default-features --features no-atomic,slab --target thumbv6m-none-eabi
+      # MUST-FAIL: `no-atomic` + `alloc` (without `std`) is a contradictory combo
+      # because `alloc` pulls `smol_str`/`bytes` (native atomic CAS), defeating
+      # the `no-atomic` tier. `lib.rs` raises a `compile_error!`; pin that it fires.
+      - run: "! cargo check -p mdns-proto --no-default-features --features no-atomic,alloc 2>/dev/null"
       - run: cargo check -p hick-smoltcp --no-default-features --features no-atomic --target thumbv6m-none-eabi
       - run: cargo check -p hick-embassy --no-default-features --features no-atomic --target thumbv6m-none-eabi
       # The `hick` umbrella crate must also reach the no-atomic tier on thumbv6m

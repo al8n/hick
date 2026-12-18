@@ -7181,7 +7181,7 @@ fn duplicate_legacy_question_is_deduped() {
 /// 5. Re-encode a second response cycle and call
 ///    confirm it fully delivered → counter must be 1 (the one
 ///    suppressed SRV).
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn partial_kas_suppression_counter_is_delivery_gated() {
   use crate::{
@@ -7287,7 +7287,7 @@ fn partial_kas_suppression_counter_is_delivery_gated() {
 /// Full KAS suppression (`Ok(None)`): every record was suppressed, so no
 /// datagram is produced. The counter must be bumped immediately at the point
 /// of suppression (no AwaitingConfirm token is ever produced for Ok(None)).
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn full_kas_suppression_counts_at_suppression_not_delivery() {
   use crate::{
@@ -7410,7 +7410,7 @@ fn full_kas_suppression_counts_at_suppression_not_delivery() {
 
 /// Helper: build a raw §9 meta-query question (for _services._dns-sd._udp.local.)
 /// and return the encoded bytes.  The caller parses it via `QuestionRef::try_parse`.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 fn build_meta_question_bytes() -> std::vec::Vec<u8> {
   let mut qbuf: std::vec::Vec<u8> = std::vec::Vec::new();
   for label in "_services._dns-sd._udp.local."
@@ -7428,7 +7428,7 @@ fn build_meta_question_bytes() -> std::vec::Vec<u8> {
 
 /// Multicast meta-response: `responses_tx` stays 0 on `delivered=false`,
 /// then bumps to 1 on `delivered=true`.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn multicast_meta_response_counts_responses_tx() {
   use crate::{event::ServiceQuestion, wire::QuestionRef};
@@ -7498,7 +7498,7 @@ fn multicast_meta_response_counts_responses_tx() {
 
 /// Legacy unicast meta-response: `responses_tx` stays 0 on `delivered=false`,
 /// then bumps to 1 on `delivered=true`.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn legacy_meta_response_counts_responses_tx() {
   use crate::{event::ServiceQuestion, wire::QuestionRef};
