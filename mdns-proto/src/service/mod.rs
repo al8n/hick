@@ -1224,7 +1224,7 @@ cfg_heap! {
   /// §8.3's "increases by at least a factor of two with every response sent";
   /// a fully-failed send reaches no wire and so neither uses nor advances this.
   partial_announce_streak: u8,
-  /// Per family ([0] = v4, [1] = v6): consecutive LIFECYCLE confirms (§8.1 probe
+  /// Per family (`[0]` = v4, `[1]` = v6): consecutive LIFECYCLE confirms (§8.1 probe
   /// or §8.3 announcement) in which THAT family was obligated and missed a
   /// datagram some other family carried — the core's own patience, bounded by
   /// `MAX_PARTIAL_ROUNDS`. Reaching the bound EXCUSES that family, so the phase
@@ -1250,7 +1250,7 @@ cfg_heap! {
   /// zeroed wherever the lifecycle regresses to `Init`, which starts a fresh
   /// §8.1 sequence.
   partial_rounds: [FamilyPatience; 2],
-  /// Per family ([0] = v4, [1] = v6): when this family last had an ANNOUNCEMENT
+  /// Per family (`[0]` = v4, `[1]` = v6): when this family last had an ANNOUNCEMENT
   /// delivered to it — the event that refreshes the record TTLs in that family's
   /// peer caches. `None` means the family is not obligated (no socket for it).
   ///

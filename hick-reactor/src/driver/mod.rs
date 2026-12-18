@@ -1894,7 +1894,7 @@ const MDNS_V4_DST: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
   std::net::Ipv4Addr::new(224, 0, 0, 251),
   5353,
 ));
-/// IPv6 mDNS multicast destination ([ff02::fb]:5353).
+/// IPv6 mDNS multicast destination (`[ff02::fb]:5353`).
 const MDNS_V6_DST: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
   std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
   5353,
@@ -2065,7 +2065,7 @@ impl Fanout {
 const SEND_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// One PRODUCER's per-family earliest-next-send gate: when each address family
-/// ([0] = v4, [1] = v6) last carried a datagram from this service or query.
+/// (`[0]` = v4, `[1]` = v6) last carried a datagram from this service or query.
 ///
 /// The rule it enforces is RFC 6762's, on the wire: §6 and §8.3 forbid
 /// re-multicasting a record on an interface inside one second of the last time it
@@ -2144,7 +2144,7 @@ impl FamilyWireGate {
 }
 
 /// Index of the IPv4 family in every per-family array, matching
-/// [`mdns_proto::TransmitDelivery`]'s own ordering.
+/// `mdns_proto::TransmitDelivery`'s own ordering.
 const FAMILY_V4: usize = 0;
 /// Index of the IPv6 family.
 const FAMILY_V6: usize = 1;

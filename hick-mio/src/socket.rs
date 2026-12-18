@@ -120,14 +120,14 @@ pub(crate) static BIND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// tracker it keys credits on lives there too — one definition, so a credit
 /// recorded on this crate's IPv4 and one claimed on the tracker's cannot drift
 /// apart. [`Family::index`] fixes the per-family array order, and it matches
-/// [`mdns_proto::TransmitDelivery`]'s own so a driver-side array and a confirm
+/// `mdns_proto::TransmitDelivery`'s own so a driver-side array and a confirm
 /// can never be indexed differently.
 pub(crate) use hick_udp::Family;
 
 /// What one receive attempt produced.
 ///
 /// A step rather than an outcome, because the retry loop this is stepped by
-/// lives in [`Mdns::drain_recv`](crate::driver::Mdns) rather than here. That is
+/// lives in [`Mdns::drain_recv`](crate::Mdns) rather than here. That is
 /// a borrow-checking necessity, not a preference: a minted [`RxDatagram`]
 /// borrows the receive buffer for the CALLER's lifetime, which is a free region
 /// and therefore live at every point of whatever function returns it — so a loop
@@ -265,7 +265,7 @@ impl SendStamps {
 /// Outcome of one family's send.
 ///
 /// The five are the whole vocabulary, and none may be collapsed into another:
-/// the driver maps them one-to-one onto [`mdns_proto::FamilyDelivery`], and the
+/// the driver maps them one-to-one onto `mdns_proto::FamilyDelivery`, and the
 /// §10.1 withdrawal pump maps them onto per-family goodbye debt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendOutcome {
@@ -381,7 +381,7 @@ pub(crate) enum SendOutcome {
   /// Every one of them is a **may-clear** failure, and that is what separates
   /// this from [`SendOutcome::TooLarge`]: a route comes back, a buffer drains, a
   /// firewall rule is withdrawn. Nothing may read this variant as evidence that
-  /// a datagram can never be sent — see [`SendReport::undeliverable`].
+  /// a datagram can never be sent — see `SendReport::undeliverable`.
   ///
   /// The §10.1 withdrawal pump maps this to a retry, never a write-off: see
   /// [`SendOutcome::NoSocket`], which exists precisely so the two can differ.
@@ -436,7 +436,7 @@ pub(crate) enum SendOutcome {
   ///
   /// What it costs the PRODUCER depends on whether the core will re-offer the
   /// datagram, which is [`Transmit::obligation`](mdns_proto::Transmit::obligation)'s
-  /// question and not this layer's. See [`SendReport::undeliverable`] for the
+  /// question and not this layer's. See `SendReport::undeliverable` for the
   /// aggregate, and `Mdns::drain_transmits` for the asymmetry it feeds.
   ///
   /// [`ServerOptions::with_max_payload_size`]: crate::ServerOptions::with_max_payload_size
@@ -482,7 +482,7 @@ impl SendOutcome {
   ///
   /// The **wire gate's** anchor, read after the syscall succeeded.
   ///
-  /// Never fold this into [`SendOutcome::confirm_anchor`]. The two answer
+  /// Never fold this into `SendOutcome::confirm_anchor`. The two answer
   /// different questions — "when may the core assume peers heard us" versus
   /// "when did this wire last carry bytes" — and they are wrong in opposite
   /// directions, so each consumer can absorb only its own.
@@ -847,10 +847,10 @@ impl BoundSocket {
   /// One `recvmsg`/`WSARecvMsg` on this family's socket, minting the
   /// [`RxDatagram`] the self-send claim is made against.
   ///
-  /// Wraps the free [`raw_recv`] purely so a test can inject what no healthy
+  /// Wraps the free `raw_recv` purely so a test can inject what no healthy
   /// loopback socket will produce: the transient, non-consuming receive error of
-  /// [`BoundSocket::forced_recv_errors`], and the mid-drain stall of
-  /// [`BoundSocket::forced_recv_delays`].
+  /// `BoundSocket::forced_recv_errors`, and the mid-drain stall of
+  /// `BoundSocket::forced_recv_delays`.
   fn raw_recv<'b>(
     &mut self,
     buf: &'b mut [u8],
@@ -941,9 +941,9 @@ impl BoundSocket {
   /// stamp's documented direction true of the syscall it actually describes.
   ///
   /// Also the seam for what no healthy loopback socket will produce: the
-  /// `WouldBlock` of [`BoundSocket::forced_send_wouldblock`], and the refusals of
-  /// [`BoundSocket::forced_payload_ceiling`] and
-  /// [`BoundSocket::forced_send_emsgsize`].
+  /// `WouldBlock` of `BoundSocket::forced_send_wouldblock`, and the refusals of
+  /// `BoundSocket::forced_payload_ceiling` and
+  /// `BoundSocket::forced_send_emsgsize`.
   fn raw_send(&mut self, body: &[u8], dst: SocketAddr) -> io::Result<SendStamps> {
     #[cfg(test)]
     if self.forced_send_wouldblock {
@@ -967,7 +967,7 @@ impl BoundSocket {
 
   /// The largest body this family will accept, which is
   /// [`max_udp_payload`] unless a test has lowered it. See
-  /// [`BoundSocket::forced_payload_ceiling`].
+  /// `BoundSocket::forced_payload_ceiling`.
   fn payload_ceiling(&self, family: Family) -> usize {
     #[cfg(test)]
     if let Some(ceiling) = self.forced_payload_ceiling {
@@ -986,8 +986,8 @@ impl BoundSocket {
   /// for and the one direction each may be wrong in.
   ///
   /// Also the seam for the two things no healthy loopback socket will produce:
-  /// the pre-syscall stall of [`BoundSocket::forced_send_delays`] and the
-  /// interruption of [`BoundSocket::forced_send_eintr`]. Both are consumed
+  /// the pre-syscall stall of `BoundSocket::forced_send_delays` and the
+  /// interruption of `BoundSocket::forced_send_eintr`. Both are consumed
   /// **per attempt**, exactly as the real conditions occur.
   fn send_attempt(&mut self, body: &[u8], dst: SocketAddr) -> io::Result<SendStamps> {
     let submitted_wall = SystemTime::now();
@@ -1020,7 +1020,7 @@ impl BoundSocket {
   ///
   /// Wraps `Registry::deregister` purely so a test can inject the partial
   /// failure that leaves a ghost registration behind. See
-  /// [`BoundSocket::forced_deregister_error`].
+  /// `BoundSocket::forced_deregister_error`.
   fn raw_deregister(&mut self, registry: &Registry) -> io::Result<()> {
     #[cfg(test)]
     if self.forced_deregister_error {
@@ -1043,7 +1043,7 @@ impl BoundSocket {
   }
 
   /// Stop reading this family and re-arm it, recording a failed re-arm as a
-  /// stale registration so the next [`Sockets::sync_interests`] retries it.
+  /// stale registration so the next `Sockets::sync_interests` retries it.
   ///
   /// **Called only from the `WouldBlock` arm of [`Sockets::recv_once`]**, and that
   /// restriction is the invariant: readiness is cleared exactly when the kernel
@@ -1299,7 +1299,7 @@ impl Sockets {
   /// capability plus `MSG_CTRUNC` — so this crate declares no capability of its
   /// own and cannot get one wrong. The `#[cfg(test)]` override is the only way
   /// to present a datagram from an interface this host does not deliver on. See
-  /// [`Sockets::forced_rx_iface`].
+  /// `Sockets::forced_rx_iface`.
   pub(crate) fn rx_iface_witness(&self, meta: &RecvMeta) -> IfaceWitness {
     #[cfg(test)]
     if let Some(witness) = self.forced_rx_iface {
@@ -1318,13 +1318,13 @@ impl Sockets {
   ///
   /// Production reads it straight off the cmsg metadata; the `#[cfg(test)]`
   /// override is the only way to present a peer from a link this host is not on.
-  /// See [`Sockets::forced_rx_peer`].
+  /// See `Sockets::forced_rx_peer`.
   /// The IP header destination a datagram carried, as §11 selects its arms by.
   ///
   /// Production reads it straight off the cmsg metadata; the `#[cfg(test)]`
   /// override is the only way to present a UNICAST arrival to a loopback
   /// fixture, which otherwise only ever sees its own multicast. See
-  /// [`Sockets::forced_rx_destination`].
+  /// `Sockets::forced_rx_destination`.
   pub(crate) fn rx_destination_witness(&self, meta: &RecvMeta) -> DestinationWitness {
     #[cfg(test)]
     if let Some(dst) = self.forced_rx_destination {
@@ -2087,7 +2087,7 @@ impl Sockets {
   }
 
   /// Report `peer` as the source of every subsequent receive, scope id and all.
-  /// See [`Sockets::forced_rx_peer`].
+  /// See `Sockets::forced_rx_peer`.
   #[cfg(test)]
   pub(crate) const fn force_rx_peer_for_test(&mut self, peer: Option<SocketAddr>) {
     self.forced_rx_peer = peer;

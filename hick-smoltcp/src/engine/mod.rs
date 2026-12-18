@@ -186,7 +186,7 @@ struct SelfSend<I> {
   /// What this datagram asserts, and therefore whether a publication change can
   /// retire it. Derived from the bytes at record time; see [`SendClass`].
   class: SendClass,
-  /// Which families ([0] = v4, [1] = v6) this datagram was actually TRANSMITTED
+  /// Which families (`[0]` = v4, `[1]` = v6) this datagram was actually TRANSMITTED
   /// on — every family whose socket ACCEPTED it — and IMMUTABLE for the entry's
   /// life.
   ///
@@ -209,7 +209,7 @@ struct SelfSend<I> {
   /// longer than its whole probing window, so it finishes probing unopposed and
   /// both hosts end up owning the same records. See [`Multicaster::claim`].
   sent_on: [bool; 2],
-  /// Whether each family ([0] = v4, [1] = v6) is still OWED a loopback copy of
+  /// Whether each family (`[0]` = v4, `[1]` = v6) is still OWED a loopback copy of
   /// this datagram: starts as a copy of [`Self::sent_on`], cleared by the CURRENT
   /// claim that spends it, and never cleared by a superseded one.
   ///
@@ -490,7 +490,7 @@ struct QuerySlot<I> {
 }
 
 /// One PRODUCER's per-family earliest-next-send gate: when each address family
-/// ([0] = v4, [1] = v6) last carried a datagram from this service or query.
+/// (`[0]` = v4, `[1]` = v6) last carried a datagram from this service or query.
 ///
 /// The rule it enforces is RFC 6762's — §6 and §8.3 forbid re-multicasting a
 /// record on an interface inside one second of the last time it went out on that
@@ -646,7 +646,7 @@ enum FamilySend<I> {
   Busy,
   /// A present socket was NOT offered an RFC 6762 §10.1 goodbye because the
   /// core's [`FamilyDebt`] says this family has already paid every round it owed.
-  /// Withdrawal-only ([`Tx::burst`]): the positive-TTL path has no per-family
+  /// Withdrawal-only (`Tx::burst`): the positive-TTL path has no per-family
   /// debt, so nothing there can produce it.
   ///
   /// Distinct from every other variant because each of the others is a claim
@@ -880,7 +880,7 @@ fn record_into<I: Instant>(
 /// constrained transport does not starve one family) and owns the self-loopback
 /// fingerprint store.
 struct Multicaster<I> {
-  /// When each family ([0] = v4, [1] = v6) started its current failing streak, so
+  /// When each family (`[0]` = v4, `[1]` = v6) started its current failing streak, so
   /// [`family_order`] serves the longest-waiting family first. `None` when the
   /// family last succeeded.
   failing_since: [Option<I>; 2],

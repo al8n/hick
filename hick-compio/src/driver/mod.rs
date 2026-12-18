@@ -45,7 +45,7 @@ pub(crate) const MAX_TRANSMIT_CREDITS_PER_PASS: usize = 64;
 pub(crate) const MDNS_V4_DST: SocketAddr =
   SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 5353));
 
-/// IPv6 mDNS multicast destination ([ff02::fb]:5353). Used by the transmit
+/// IPv6 mDNS multicast destination (`[ff02::fb]:5353`). Used by the transmit
 /// pump's dual-stack fan-out and the endpoint-owned withdrawal pump.
 pub(crate) const MDNS_V6_DST: SocketAddr = SocketAddr::V6(SocketAddrV6::new(
   Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
@@ -612,14 +612,14 @@ impl State {
   }
 
   /// Begin the endpoint-owned withdrawal for every service flagged `cancelled` by
-  /// [`Service::drop`], via [`Self::begin_service_withdrawal`]. Returns `true` if
+  /// `Service::drop`, via [`Self::begin_service_withdrawal`]. Returns `true` if
   /// at least one service was swept.
   ///
   /// The driver calls this AFTER the transmit pump, never from `Service::drop`
   /// directly. The ordering is load-bearing: a service whose announce/response was
   /// in flight (mid-`send_to().await`) when its handle dropped only latches those
   /// records as advertised once the send completes and the pump calls
-  /// [`Self::note_service_transmit_result`]. Sweeping after the pump guarantees the
+  /// `Self::note_service_transmit_result`. Sweeping after the pump guarantees the
   /// withdrawal snapshot sees the latched records and includes them in the goodbye.
   /// Snapshotting synchronously in `Drop` — before the await completed — would miss
   /// the just-sent record and leak a positive-TTL entry into peer caches with no
@@ -1552,7 +1552,7 @@ impl EndpointInner {
 }
 
 /// Spawned driver future. Owns the compio sockets and runs until the last
-/// external [`Endpoint`] / [`Service`] / [`Query`] clone is dropped — detected
+/// external [`crate::Endpoint`] / [`crate::Service`] / [`crate::Query`] clone is dropped — detected
 /// by `Rc::strong_count(&inner) == 1`, meaning only this future's own Rc
 /// remains.
 ///
@@ -2217,7 +2217,7 @@ impl SendDatagram for Socket {
 }
 
 /// One PRODUCER's per-family earliest-next-send gate: when each address family
-/// ([0] = v4, [1] = v6) last carried a datagram from this service or query.
+/// (`[0]` = v4, `[1]` = v6) last carried a datagram from this service or query.
 ///
 /// The rule it enforces is RFC 6762's, on the wire: §6 and §8.3 forbid
 /// re-multicasting a record on an interface inside one second of the last time it
@@ -2294,7 +2294,7 @@ impl FamilyWireGate {
 }
 
 /// Index of the IPv4 family in every per-family array, matching
-/// [`mdns_proto::TransmitDelivery`]'s own ordering.
+/// `mdns_proto::TransmitDelivery`'s own ordering.
 const FAMILY_V4: usize = 0;
 /// Index of the IPv6 family.
 const FAMILY_V6: usize = 1;
