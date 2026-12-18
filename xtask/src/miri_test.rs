@@ -1263,7 +1263,6 @@ jobs:
   }
 
   #[test]
-  #[ignore = "enabled once ci.yml miri job switches to xtask miri-test"]
   fn the_job_runs_the_crates_the_budget_was_divided_among() {
     let root = crate::workspace_root().expect("workspace root");
     let workflow = std::fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
@@ -1276,7 +1275,6 @@ jobs:
   }
 
   #[test]
-  #[ignore = "enabled once ci.yml miri job switches to xtask miri-test"]
   fn miri_jobs_cover_every_crate_the_single_job_ran() {
     let root = crate::workspace_root().expect("workspace root");
     let workflow = std::fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
@@ -1284,11 +1282,21 @@ jobs:
     let mut crates = Vec::new();
     for (_, steps) in &steps_by_job {
       for &run in steps {
-        let crate_name = run
+        let mut tokens = run
           .split_whitespace()
           .skip_while(|&token| token != "miri-test")
-          .nth(1)
-          .unwrap_or_else(|| panic!("missing crate argument in miri-test step: {run}"));
+          .skip(1);
+        let mut crate_name = None;
+        while let Some(tok) = tokens.next() {
+          if tok == "--borrows" || tok == "--canary" {
+            let _ = tokens.next();
+            continue;
+          }
+          crate_name = Some(tok);
+          break;
+        }
+        let crate_name =
+          crate_name.unwrap_or_else(|| panic!("missing crate argument in miri-test step: {run}"));
         crates.push(crate_name);
       }
     }
@@ -1436,6 +1444,7 @@ jobs:
     let crates = crate::unsafe_check::allowlisted_crates(&root)
       .expect("the allowlist")
       .len();
+    assert!(crates >= 1, "expected allowlisted socket crates");
     assert!(gate_cell_fits(crates), "{crates} allowlisted crate(s)");
   }
 

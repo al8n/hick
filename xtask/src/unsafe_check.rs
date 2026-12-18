@@ -1861,10 +1861,9 @@ jobs:
     let root = crate::workspace_root().expect("workspace root");
     let real = fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
     let dirs = fuzzed_dirs(&real, FUZZ_JOB);
-    assert!(
-      dirs.iter().any(|found| found == "mdns-proto"),
-      "mdns-proto: {dirs:?}"
-    );
+    for dir in ["mdns-proto", "hick-udp", "hick-compio"] {
+      assert!(dirs.iter().any(|found| found == dir), "{dir}: {dirs:?}");
+    }
   }
 
   #[test]
@@ -1891,10 +1890,8 @@ path = \"fuzz_targets/b.rs\"
     assert!(fuzz_paths("[package]\nname = \"x\"\npath = \"not-a-bin.rs\"\n").is_empty());
   }
 
-  // The whole check against the real tree. Enabled once the workspace
-  // allowlist and socket-layer root lints are wired into CI.
+  // The whole check against the real tree.
   #[test]
-  #[ignore = "enabled once workspace unsafe allowlist is configured"]
   fn this_workspace_meets_its_own_unsafe_policy() {
     let root = crate::workspace_root().expect("workspace root");
     let packages = packages(&root).expect("cargo metadata");
@@ -1904,5 +1901,8 @@ path = \"fuzz_targets/b.rs\"
     let mut report = Report::new("unsafe-check");
     check(&root, &packages, &entries, &simd, &workflow, &mut report).expect("the check runs");
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
+    let sets = gate_sets(&packages, &entries, &simd);
+    assert!(sets.miri.iter().any(|name| name == "hick-udp"));
+    assert!(sets.miri.iter().any(|name| name == "hick-compio"));
   }
 }

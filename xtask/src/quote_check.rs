@@ -505,7 +505,9 @@ pub const DEFAULT_DIR: &str = ".rfc-cache";
 /// of it against. `http-semantics` reads that field, so the rule it implements
 /// is RFC 4647 §2.1's `language-range   = (1*8ALPHA *("-" 1*8alphanum)) / "*"`
 /// and is gradeable only against RFC 4647.
-const FETCHED: &[u32] = &[1035, 6762, 6763];
+const FETCHED: &[u32] = &[
+  1035, 1122, 2535, 3597, 4034, 4291, 4861, 4862, 5942, 6724, 6762, 6763,
+];
 
 /// The untriaged backlog, per file, as it stands — and the whole of what makes
 /// that backlog a check rather than a number.

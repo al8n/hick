@@ -16,6 +16,7 @@
 //! [`metrics`] facade (requires `std`).
 
 #![cfg_attr(not(feature = "metrics"), no_std)]
+#![forbid(unsafe_code)]
 
 // ── Tracing shim ────────────────────────────────────────────────────────────
 

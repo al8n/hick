@@ -40,6 +40,9 @@
 //! If a future rustix adds these, the `libc` dependency can be dropped on Linux
 //! (rustix's `linux_raw` backend is libc-free; on macOS/BSD rustix uses the
 //! libc backend regardless, so the direct dep costs nothing extra there).
+// Module-level allowlist entry (`xtask/unsafe-allowlist.txt`): raw `setsockopt`
+// / `getsockopt` chokepoints live here.
+#![allow(unsafe_code)]
 
 use std::{
   net::{Ipv4Addr, SocketAddrV4, SocketAddrV6, UdpSocket},
@@ -477,7 +480,6 @@ fn set_int_sockopt(
   // is a live `c_int` parameter, so a pointer to it paired with a matching
   // `optlen` is sound, and we read no memory back. setsockopt does not retain
   // the pointer past the call.
-  #[allow(unsafe_code)]
   let rc = unsafe {
     libc::setsockopt(
       sock.as_raw_fd(),
@@ -545,7 +547,6 @@ fn get_int_sockopt(
   // them are sound. `getsockopt` writes at most `len` bytes into `value` and
   // overwrites `len` with the size it actually wrote, both confined to the
   // buffer we handed it, and it retains neither pointer past the call.
-  #[allow(unsafe_code)]
   let rc = unsafe {
     libc::getsockopt(
       sock.as_raw_fd(),

@@ -1,0 +1,29 @@
+[package]
+name = "perf"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.91.0"
+license = "MIT OR Apache-2.0"
+publish = false
+# Every target is declared below. Files under `benches/` are modules of the two
+# harness binaries, never standalone targets.
+autobenches = false
+
+[dependencies]
+mdns-proto = { workspace = true, features = ["std", "slab"] }
+bytes = { workspace = true, features = ["std"] }
+rand = { workspace = true, features = ["std_rng"] }
+slab = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "peak_alloc"
+path = "benches/peak_alloc.rs"
+harness = false
+
+[[bench]]
+name = "wall_clock"
+path = "benches/wall_clock.rs"
+harness = false
+
+[lints]
+workspace = true
