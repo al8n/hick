@@ -11,12 +11,12 @@
 //!   that is up but has no carrier — a Wi-Fi NIC with no association, a NIC
 //!   with its cable out. `RUNNING` is "resources allocated" (Linux
 //!   `IFF_RUNNING`), i.e. the link actually has a carrier. The strict link
-//!   filter — [`interfaces::is_acceptable_mdns_interface`] and
-//!   [`interfaces::acceptable_mdns_interfaces`] — requires both, the
+//!   filter — [`is_acceptable_mdns_interface`] and
+//!   [`acceptable_mdns_interfaces`] — requires both, the
 //!   `FlagRunning` check Syncthing added to its beacon's multicast listener
 //!   (syncthing/syncthing#10504): `FlagUp` alone admits interfaces that can
 //!   never complete the join. The default interface picker
-//!   ([`interfaces::pick_default_interface_index`]) treats `RUNNING` as a
+//!   ([`pick_default_interface_index`]) treats `RUNNING` as a
 //!   **rank** instead: a link with a carrier outranks one without, but one
 //!   without is still a candidate, so a host whose links are up but not
 //!   running gets a default bind instead of "no multicast-capable interface
@@ -24,9 +24,9 @@
 //! * **Multicast-capable, and NOT loopback.** mDNS is multicast; an interface
 //!   without multicast support cannot participate, and loopback is not a link
 //!   peers are ever on. Loopback exists only as the default picker's last-resort
-//!   fallback — see [`interfaces::is_loopback_fallback_interface`] — so a
+//!   fallback — see [`is_loopback_fallback_interface`] — so a
 //!   responder can still run on a host with no real NIC; it is deliberately
-//!   absent from [`interfaces::acceptable_mdns_interfaces`].
+//!   absent from [`acceptable_mdns_interfaces`].
 //! * **Not point-to-point on Android.** Cellular (LTE/5G) interfaces are
 //!   point-to-point on Android, and binding mDNS to one wakes the cellular
 //!   radio, which drains battery. This is the other half of

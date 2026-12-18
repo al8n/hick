@@ -1,4 +1,4 @@
-//! Records published by a registered [`Service`].
+//! Records published by a registered [`Service`](crate::Service).
 //!
 //! `ServiceRecords` is the durable, post-validation bundle: a name, A/AAAA
 //! addresses, the SRV target/port, and the TXT segments. Building the wire

@@ -192,30 +192,56 @@ fn name_too_long_detail_accessors() {
   }
 }
 
-/// `Name` canonicalises case but PRESERVES the optional trailing root dot, so
-/// derived `PartialEq` says `device.local` and `device.local.` are different —
-/// while the wire encoder and the routing path both strip it and treat them as
-/// one owner. `same_owner` is the equality that agrees with the wire.
+fn hash_of(name: &Name) -> u64 {
+  use core::hash::{Hash, Hasher};
+  struct Fnv(u64);
+  impl Hasher for Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+      for &b in bytes {
+        self.0 ^= u64::from(b);
+        self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+      }
+    }
+    fn finish(&self) -> u64 {
+      self.0
+    }
+  }
+  let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+  name.hash(&mut h);
+  h.finish()
+}
+
+/// Both `try_from_str` and `from_wire_labels` canonicalize case and trailing
+/// root dot, so `PartialEq`, `Hash`, `as_str()`, and `same_owner()` agree
+/// unconditionally across dotted, bare, mixed-case, and wire-decoded forms.
 #[test]
 fn same_owner_ignores_the_optional_root_dot() {
   let dotted = Name::try_from_str("device.local.").unwrap();
   let bare = Name::try_from_str("device.local").unwrap();
-  assert_ne!(dotted, bare, "the stored strings genuinely differ");
+  let upper = Name::try_from_str("DEVICE.LOCAL").unwrap();
+  let wire = Name::from_wire_labels::<core::convert::Infallible, _>([
+    Ok(b"Device".as_slice()),
+    Ok(b"LOCAL".as_slice()),
+  ])
+  .unwrap();
+
+  assert_eq!(dotted, bare);
+  assert_eq!(dotted, upper);
+  assert_eq!(dotted, wire);
+  assert_eq!(bare.as_str(), "device.local.");
+  assert_eq!(upper.as_str(), "device.local.");
+  assert_eq!(wire.as_str(), "device.local.");
+  assert_eq!(hash_of(&dotted), hash_of(&bare));
+  assert_eq!(hash_of(&dotted), hash_of(&upper));
+  assert_eq!(hash_of(&dotted), hash_of(&wire));
   assert!(dotted.same_owner(&bare));
   assert!(bare.same_owner(&dotted));
   assert!(dotted.same_owner(&dotted));
-
-  // Case is already folded at construction; assert the comparison does not
-  // depend on that holding.
-  assert!(
-    Name::try_from_str("DEVICE.LOCAL")
-      .unwrap()
-      .same_owner(&dotted)
-  );
+  assert!(upper.same_owner(&dotted));
+  assert!(wire.same_owner(&dotted));
 
   // The root is spelled "" and ONLY "": `validate_name` rejects "." for the
-  // empty label the trailing dot leaves behind, which is also why exactly one
-  // dot is ever trimmable.
+  // empty label the trailing dot leaves behind.
   assert!(matches!(
     Name::try_from_str("."),
     Err(NameError::EmptyLabel)
@@ -230,6 +256,49 @@ fn same_owner_ignores_the_optional_root_dot() {
   assert!(!bare.same_owner(&other));
   // …and a shorter name is not a prefix match.
   assert!(!dotted.same_owner(&Name::try_from_str("local.").unwrap()));
+}
+
+#[test]
+fn try_from_str_fast_paths_and_utf8_canonicalization() {
+  // Already-lowercase dotted fast path.
+  let fast = Name::try_from_str("café.local.").unwrap();
+  // Uppercase + missing trailing dot stack path.
+  let slow = Name::try_from_str("Caf\u{00e9}.LOCAL").unwrap();
+  // Non-ASCII uppercase is preserved (RFC 4343 ASCII-only case folding).
+  let non_ascii_upper = Name::try_from_str("\u{00c9}t\u{00e9}.Local").unwrap();
+
+  assert_eq!(fast, slow);
+  assert_eq!(fast.as_str(), "café.local.");
+  assert_eq!(non_ascii_upper.as_str(), "Été.local.");
+}
+
+#[test]
+fn from_wire_labels_root_empty_label_and_max_wire_boundary() {
+  // Empty label sequence represents the DNS root "".
+  let empty: [Result<&[u8], core::convert::Infallible>; 0] = [];
+  let root = Name::from_wire_labels(empty).unwrap();
+  assert_eq!(root.as_str(), "");
+  assert_eq!(root, Name::try_from_str("").unwrap());
+
+  // An explicit empty label is rejected.
+  let empty_lbl: [Result<&[u8], core::convert::Infallible>; 1] = [Ok(b"")];
+  assert!(Name::from_wire_labels(empty_lbl).is_none());
+
+  // Exact 255-octet wire boundary: 63 + 63 + 63 + 61 -> 1 + 64 + 64 + 64 + 62 = 255.
+  let l63 = [b'A'; 63];
+  let l61 = [b'B'; 61];
+  let at_limit: [Result<&[u8], core::convert::Infallible>; 4] =
+    [Ok(&l63[..]), Ok(&l63[..]), Ok(&l63[..]), Ok(&l61[..])];
+  let name = Name::from_wire_labels(at_limit).unwrap();
+  assert_eq!(name.len(), 254);
+  assert!(name.as_str().ends_with('.'));
+  assert!(name.as_str().bytes().all(|b| !b.is_ascii_uppercase()));
+
+  // One byte past the 255-octet wire boundary: 63 + 63 + 63 + 62 -> 256 -> None.
+  let l62 = [b'B'; 62];
+  let over_limit: [Result<&[u8], core::convert::Infallible>; 4] =
+    [Ok(&l63[..]), Ok(&l63[..]), Ok(&l63[..]), Ok(&l62[..])];
+  assert!(Name::from_wire_labels(over_limit).is_none());
 }
 
 /// RFC 6763 §4.1: a Service Instance Name is

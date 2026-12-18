@@ -43,6 +43,7 @@ mod reader;
 pub use reader::{MessageReader, Questions, Records};
 
 mod builder;
-cfg_heap! {
-  pub use builder::{BuilderCheckpoint, CompressionTable, DEFAULT_COMPRESSION_TABLE, MessageBuilder};
-}
+pub use builder::{
+  BuilderCheckpoint, CompressionTable, DEFAULT_COMPRESSION_TABLE, MAX_COMPRESSION_OFFSET,
+  MessageBuilder,
+};

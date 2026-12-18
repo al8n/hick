@@ -170,30 +170,12 @@ impl Name {
 
   /// Do `self` and `other` name the same DNS owner?
   ///
-  /// THE equality every guard that decides "are these two registrations the
-  /// same name" must ask, and the only copy of the rule.
-  ///
-  /// [`Self::try_from_str`] canonicalises CASE but deliberately preserves the
-  /// optional trailing root dot, which is not part of the name: `device.local`
-  /// and `device.local.` are one owner, encode to the same wire bytes (see
-  /// `write_canonical_wire_name`) and match the same records at routing time
-  /// (`names_match_str` strips it before comparing labels). Derived
-  /// `PartialEq`, and any `eq_ignore_ascii_case` over [`Self::as_str`], compare
-  /// the STORED strings and so answer `false` for that pair — which is how one
-  /// spelling registers past a guard and then collides on the wire anyway.
-  ///
-  /// Only ONE trailing dot is trimmed, because only one is representable:
-  /// `validate_name` rejects the empty label a second dot would create. The
-  /// case fold is belt-and-braces — both sides are already lowercase — and is
-  /// kept so the answer does not depend on that invariant holding elsewhere.
+  /// Both [`Self::try_from_str`] and [`Self::from_wire_labels`] canonicalize
+  /// case (ASCII lowercase, RFC 4343) and trailing root dot (every non-empty
+  /// name ends with `.`; the DNS root is `""`), so `PartialEq`, `Hash`,
+  /// [`Self::as_str`], and `same_owner` agree unconditionally.
   pub fn same_owner(&self, other: &Self) -> bool {
-    fn trim(s: &str) -> &str {
-      match s.strip_suffix('.') {
-        Some(rest) => rest,
-        None => s,
-      }
-    }
-    trim(self.as_str()).eq_ignore_ascii_case(trim(other.as_str()))
+    self == other
   }
 
   /// Is `self` the immediate PARENT label sequence of `other` — does `other`
@@ -257,85 +239,111 @@ impl core::fmt::Display for Name {
 }
 
 // Heap-backed construction: active for the `SmolStr` (alloc/std) and the
-// no-atomic `Arc<str>` backings. Both build `NameInner` from an owned `String`
-// (`std` is the `extern crate alloc as std` alias under `no-atomic`), so a
-// single body serves both.
+// no-atomic `Arc<str>` backings. Both implement `From<&str>`, so a stack
+// `[u8; MAX_NAME_BYTES]` fast path serves both with zero temporary `String`.
 cfg_heap! {
-const _: () = {
-  use std::string::String;
-
-  impl Name {
-    /// Constructs a [`Name`] from a string, validating label lengths and
-    /// total length, normalizing to canonical lowercase.
-    pub fn try_from_str(s: &str) -> Result<Self, NameError> {
-      validate_name(s)?;
-      // Case-fold ASCII only (DNS case-insensitivity is ASCII-only, RFC 4343)
-      // and iterate CHARS so non-ASCII UTF-8 — DNS-SD instance names are UTF-8
-      // (RFC 6763 §4.1) — is preserved. `byte as char` would Latin-1-reinterpret
-      // each byte and double-encode multi-byte sequences.
-      let mut buf = String::with_capacity(s.len());
-      for ch in s.chars() {
-        buf.push(ch.to_ascii_lowercase());
-      }
-      Ok(Self(NameInner::from(buf)))
+impl Name {
+  /// Constructs a [`Name`] from a string, validating label lengths and total
+  /// length, normalizing to canonical lowercase FQDN form (a trailing `.` is
+  /// ensured for every non-empty name; the DNS root stays `""`).
+  pub fn try_from_str(s: &str) -> Result<Self, NameError> {
+    validate_name(s)?;
+    if s.is_empty() {
+      return Ok(Self(NameInner::from("")));
     }
-
-    /// Builds a canonical [`Name`] directly from a sequence of raw wire labels
-    /// (each the decompressed bytes of one DNS label, no length prefix),
-    /// joining them with `.` plus a trailing `.`. Labels are ASCII case-folded
-    /// (RFC 4343); non-ASCII bytes are preserved, and the assembled name must
-    /// be valid UTF-8 — DNS-SD names are UTF-8 (RFC 6763 §4.1). Returns `None`
-    /// on a malformed label (`Err` item), a label containing the `.` separator
-    /// byte, non-UTF-8 bytes, or a label/total length violation.
-    ///
-    /// This is the wire-decode counterpart to [`Name::try_from_str`]: it skips
-    /// the throwaway presentation `String` a caller would otherwise assemble
-    /// and — unlike a `byte as char` join — never Latin-1-reinterprets a
-    /// multi-byte UTF-8 sequence into mojibake.
-    ///
-    /// Length limits are checked incrementally, before each label is decoded or
-    /// pushed, so an oversized iterator is rejected without unbounded allocation.
-    pub fn from_wire_labels<'a, E, I>(labels: I) -> Option<Self>
-    where
-      I: IntoIterator<Item = Result<&'a [u8], E>>,
-    {
-      // `from_wire_labels` is public and accepts ANY iterator, so the length
-      // limits must be enforced incrementally, BEFORE decoding or pushing each
-      // label — otherwise a hostile caller could drive allocation proportional
-      // to the input for a name that is ultimately rejected (OOM). The bounded
-      // `NameRef::labels()` the endpoint passes always satisfies these, so this
-      // only rejects out-of-spec callers.
-      let mut buf = String::with_capacity(MAX_NAME_BYTES);
-      let mut wire_len: usize = 1; // terminating root label (RFC 1035 §3.1)
-      for label in labels {
-        let label = label.ok()?;
-        if label.len() > MAX_LABEL_BYTES as usize {
-          return None;
-        }
-        wire_len = wire_len.saturating_add(1).saturating_add(label.len());
-        if wire_len > MAX_NAME_BYTES {
-          return None;
-        }
-        // A wire label may legally carry a literal '.' byte, but `Name` joins
-        // labels with '.' as the separator — so a dot-bearing label would alias
-        // a different label sequence to the same string (["a.b","local"] would
-        // equal ["a","b","local"]) and poison cache identity (insert / TTL=0
-        // removal / cache-flush clamp all key on this `Name`). Reject it — the
-        // same contract the discovery layer enforces, since `Name` cannot
-        // represent a dot-bearing label faithfully.
-        if label.contains(&b'.') {
-          return None;
-        }
-        for ch in core::str::from_utf8(label).ok()?.chars() {
-          buf.push(ch.to_ascii_lowercase());
-        }
-        buf.push('.');
-      }
-      validate_name(&buf).ok()?;
-      Some(Self(NameInner::from(buf)))
+    let has_trailing_dot = s.ends_with('.');
+    if has_trailing_dot && s.bytes().all(|b| !b.is_ascii_uppercase()) {
+      return Ok(Self(NameInner::from(s)));
     }
+    // `validate_name` guarantees the wire form is <= `MAX_NAME_BYTES` (255),
+    // so the canonical dotted form (`wire_len - 1`) is at most 254 bytes and
+    // always fits on the stack without allocating a temporary `String`.
+    let mut buf = [0u8; MAX_NAME_BYTES];
+    let src = s.as_bytes();
+    let mut len = src.len();
+    let total = if has_trailing_dot {
+      len
+    } else {
+      len.saturating_add(1)
+    };
+    let dest = buf
+      .get_mut(..len)
+      .ok_or_else(|| NameError::NameTooLong(NameTooLongDetail::new(total)))?;
+    dest.copy_from_slice(src);
+    // ASCII case-folding (RFC 4343) only mutates bytes in `b'A'..=b'Z'`, so
+    // multi-byte UTF-8 sequences (RFC 6763 §4.1) stay intact and valid UTF-8.
+    dest.make_ascii_lowercase();
+    if !has_trailing_dot {
+      if let Some(dot_slot) = buf.get_mut(len) {
+        *dot_slot = b'.';
+        len = total;
+      } else {
+        return Err(NameError::NameTooLong(NameTooLongDetail::new(total)));
+      }
+    }
+    let written = buf
+      .get(..len)
+      .ok_or_else(|| NameError::NameTooLong(NameTooLongDetail::new(len)))?;
+    let canonical = core::str::from_utf8(written).map_err(|_| NameError::EmptyLabel)?;
+    Ok(Self(NameInner::from(canonical)))
   }
-};
+
+  /// Builds a canonical [`Name`] directly from a sequence of raw wire labels
+  /// (each the decompressed bytes of one DNS label, no length prefix),
+  /// joining them with `.` plus a trailing `.` (or `""` for the empty root).
+  /// Labels are ASCII case-folded (RFC 4343); non-ASCII bytes are preserved,
+  /// and the assembled name must be valid UTF-8 — DNS-SD names are UTF-8
+  /// (RFC 6763 §4.1). Returns `None` on a malformed label (`Err` item), an
+  /// empty label, a label containing the `.` separator byte, non-UTF-8 bytes,
+  /// or a label/total length violation.
+  ///
+  /// Assembles into a fixed `[u8; MAX_NAME_BYTES]` stack buffer and constructs
+  /// the backing storage directly (zero heap allocation for inline names).
+  /// Length limits are checked incrementally before copying each label so an
+  /// oversized iterator is rejected without unbounded work.
+  pub fn from_wire_labels<'a, E, I>(labels: I) -> Option<Self>
+  where
+    I: IntoIterator<Item = Result<&'a [u8], E>>,
+  {
+    // Every valid non-empty wire name (<= 255 wire octets, RFC 1035 §3.1) has
+    // canonical dotted length `wire_len - 1 <= 254`, so `[u8; MAX_NAME_BYTES]`
+    // always suffices with zero temporary heap allocation.
+    let mut buf = [0u8; MAX_NAME_BYTES];
+    let mut len: usize = 0;
+    let mut wire_len: usize = 1; // terminating root label (RFC 1035 §3.1)
+    for label in labels {
+      let label = label.ok()?;
+      if label.is_empty() || label.len() > usize::from(MAX_LABEL_BYTES) {
+        return None;
+      }
+      wire_len = wire_len.saturating_add(1).saturating_add(label.len());
+      if wire_len > MAX_NAME_BYTES {
+        return None;
+      }
+      // A wire label may legally carry a literal '.' byte, but `Name` joins
+      // labels with '.' as the separator — so a dot-bearing label would alias
+      // a different label sequence to the same string (["a.b","local"] would
+      // equal ["a","b","local"]) and poison cache identity (insert / TTL=0
+      // removal / cache-flush clamp all key on this `Name`). Reject it — the
+      // same contract the discovery layer enforces, since `Name` cannot
+      // represent a dot-bearing label faithfully.
+      if label.contains(&b'.') {
+        return None;
+      }
+      core::str::from_utf8(label).ok()?;
+      let label_end = len.checked_add(label.len())?;
+      let dest = buf.get_mut(len..label_end)?;
+      dest.copy_from_slice(label);
+      dest.make_ascii_lowercase();
+      let dot_slot = buf.get_mut(label_end)?;
+      *dot_slot = b'.';
+      len = label_end.saturating_add(1);
+    }
+    let written = buf.get(..len)?;
+    let canonical = core::str::from_utf8(written).ok()?;
+    Some(Self(NameInner::from(canonical)))
+  }
+}
 }
 
 #[cfg(all(test, any(feature = "alloc", feature = "std", feature = "no-atomic")))]

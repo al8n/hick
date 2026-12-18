@@ -156,97 +156,18 @@ impl Header {
   /// Parse a 12-byte DNS header from the start of `buf`. Returns the header
   /// and a slice of the bytes following it.
   pub fn try_parse(buf: &[u8]) -> Result<(Self, &[u8]), ParseError> {
-    if buf.len() < HEADER_SIZE {
-      return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-        HEADER_SIZE,
-        0,
-        buf.len(),
-      )));
-    }
-    let (head, rest) = match buf.split_at_checked(HEADER_SIZE) {
-      Some(parts) => parts,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          HEADER_SIZE,
-          0,
-          buf.len(),
-        )));
-      }
-    };
-
-    let id_arr: &[u8; 2] = match head.first_chunk::<2>() {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          0,
-          head.len(),
-        )));
-      }
-    };
-    let id = u16::from_be_bytes(*id_arr);
-
-    let flags_arr: &[u8; 2] = match head.get(2..4).and_then(|s| s.first_chunk::<2>()) {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          2,
-          head.len().saturating_sub(2),
-        )));
-      }
-    };
-    let flags = Flags::from_u16(u16::from_be_bytes(*flags_arr));
-
-    let qd_arr: &[u8; 2] = match head.get(4..6).and_then(|s| s.first_chunk::<2>()) {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          4,
-          head.len().saturating_sub(4),
-        )));
-      }
-    };
-    let an_arr: &[u8; 2] = match head.get(6..8).and_then(|s| s.first_chunk::<2>()) {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          6,
-          head.len().saturating_sub(6),
-        )));
-      }
-    };
-    let ns_arr: &[u8; 2] = match head.get(8..10).and_then(|s| s.first_chunk::<2>()) {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          8,
-          head.len().saturating_sub(8),
-        )));
-      }
-    };
-    let ar_arr: &[u8; 2] = match head.get(10..12).and_then(|s| s.first_chunk::<2>()) {
-      Some(a) => a,
-      None => {
-        return Err(ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          10,
-          head.len().saturating_sub(10),
-        )));
-      }
-    };
-
+    let (head, rest) = buf.split_first_chunk::<HEADER_SIZE>().ok_or_else(|| {
+      ParseError::BufferTooShort(BufferTooShortDetail::new(HEADER_SIZE, 0, buf.len()))
+    })?;
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11] = *head;
     Ok((
       Self {
-        id,
-        flags,
-        question_count: u16::from_be_bytes(*qd_arr),
-        answer_count: u16::from_be_bytes(*an_arr),
-        authority_count: u16::from_be_bytes(*ns_arr),
-        additional_count: u16::from_be_bytes(*ar_arr),
+        id: u16::from_be_bytes([b0, b1]),
+        flags: Flags::from_u16(u16::from_be_bytes([b2, b3])),
+        question_count: u16::from_be_bytes([b4, b5]),
+        answer_count: u16::from_be_bytes([b6, b7]),
+        authority_count: u16::from_be_bytes([b8, b9]),
+        additional_count: u16::from_be_bytes([b10, b11]),
       },
       rest,
     ))
@@ -255,46 +176,17 @@ impl Header {
   /// Write a 12-byte DNS header into the start of `out`. Returns the number
   /// of bytes written (always [`HEADER_SIZE`] on success).
   pub fn write(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
-    if out.len() < HEADER_SIZE {
-      return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-        HEADER_SIZE,
-        out.len(),
-      )));
-    }
-    let head = match out.get_mut(..HEADER_SIZE) {
-      Some(s) => s,
-      None => {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          HEADER_SIZE,
-          out.len(),
-        )));
-      }
-    };
-
-    let pairs: [u16; 6] = [
-      self.id,
-      self.flags.to_u16(),
-      self.question_count,
-      self.answer_count,
-      self.authority_count,
-      self.additional_count,
-    ];
-    let mut cursor = 0usize;
-    for value in pairs {
-      let bytes = value.to_be_bytes();
-      let slot = match head.get_mut(cursor..cursor.saturating_add(2)) {
-        Some(s) => s,
-        None => {
-          return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-            HEADER_SIZE,
-            out.len(),
-          )));
-        }
-      };
-      slot.copy_from_slice(&bytes);
-      cursor = cursor.saturating_add(2);
-    }
-
+    let out_len = out.len();
+    let head = out.first_chunk_mut::<HEADER_SIZE>().ok_or_else(|| {
+      EncodeError::BufferTooSmall(BufferTooSmallDetail::new(HEADER_SIZE, out_len))
+    })?;
+    let [id0, id1] = self.id.to_be_bytes();
+    let [fl0, fl1] = self.flags.to_u16().to_be_bytes();
+    let [qd0, qd1] = self.question_count.to_be_bytes();
+    let [an0, an1] = self.answer_count.to_be_bytes();
+    let [ns0, ns1] = self.authority_count.to_be_bytes();
+    let [ar0, ar1] = self.additional_count.to_be_bytes();
+    *head = [id0, id1, fl0, fl1, qd0, qd1, an0, an1, ns0, ns1, ar0, ar1];
     Ok(HEADER_SIZE)
   }
 }

@@ -1,10 +1,327 @@
-use super::{CompressionTable, DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+use super::{
+  CompressionTable, DEFAULT_COMPRESSION_TABLE, MAX_COMPRESSION_OFFSET, MessageBuilder, hash_suffix,
+};
+#[cfg(any(feature = "alloc", feature = "std"))]
+use crate::Name;
 use crate::{
-  Name,
   error::EncodeError,
-  wire::{Header, MessageReader, ResourceClass, ResourceType},
+  wire::{HEADER_SIZE, Header, MessageReader, NameRef, Rdata, ResourceClass, ResourceType},
 };
 
+fn assert_labels(name: NameRef<'_>, expected: &[&[u8]]) {
+  let mut got = name.labels();
+  for &exp in expected {
+    assert_eq!(got.next().unwrap().unwrap(), exp);
+  }
+  assert!(got.next().is_none());
+}
+
+#[test]
+fn compression_table_default_equals_new() {
+  // `Default::default()` must delegate to `new()` and yield an empty table
+  // whose `lookup` finds nothing.
+  let from_default: CompressionTable<DEFAULT_COMPRESSION_TABLE> = CompressionTable::default();
+  assert_eq!(from_default.lookup(0), None);
+  assert_eq!(from_default.lookup(0xdead_beef), None);
+  // An inserted-then-looked-up entry confirms the defaulted table is usable,
+  // not merely constructed.
+  let mut t: CompressionTable<4> = CompressionTable::default();
+  assert_eq!(t.lookup(42), None);
+  t.insert(42, 12);
+  assert_eq!(t.lookup(42), Some(12));
+}
+
+#[test]
+fn compression_table_ignores_offsets_above_max_compression_offset() {
+  let mut t: CompressionTable<4> = CompressionTable::new();
+  #[allow(clippy::cast_possible_truncation)]
+  let max_u16 = MAX_COMPRESSION_OFFSET as u16;
+  t.insert(1, max_u16);
+  t.insert(2, max_u16.saturating_add(1)); // 0x4000
+  t.insert(3, u16::MAX);
+  assert_eq!(t.lookup(1), Some(0x3FFF));
+  assert_eq!(t.lookup(2), None);
+  assert_eq!(t.lookup(3), None);
+}
+
+#[test]
+fn compression_pointer_boundary_0x3fff_compresses_and_0x4000_writes_uncompressed() {
+  // Part A: a name starting at exact offset 0x3FFF (16_383) is representable in
+  // 14 bits and MUST compress to `[0xFF, 0xFF]`.
+  let seg255 = [b'p'; 255];
+  let seg231 = [b'q'; 231];
+  let mut pad_3fff: [&[u8]; 64] = [&seg255[..]; 64];
+  pad_3fff[63] = &seg231[..];
+
+  let mut buf = [0u8; 0x4100];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  // Header (12) + root owner (1) + RR header (10) + 63*256 (16_128) + 232 = 16_383 = 0x3FFF.
+  b.push_txt_answer_str("", 120, pad_3fff, false).unwrap();
+  assert_eq!(b.cursor, MAX_COMPRESSION_OFFSET);
+
+  b.push_a_answer_str(
+    "edge3fff.local.",
+    120,
+    core::net::Ipv4Addr::LOCALHOST,
+    false,
+  )
+  .unwrap();
+  let second_start = b.cursor;
+  b.push_a_answer_str(
+    "edge3fff.local.",
+    120,
+    core::net::Ipv4Addr::LOCALHOST,
+    false,
+  )
+  .unwrap();
+  // Compressed name (2 bytes) + TYPE/CLASS/TTL/RDLEN (10) + IPv4 (4) = 16 bytes.
+  assert_eq!(b.cursor, second_start + 16);
+  let n = b.finish().unwrap();
+
+  assert_eq!(&buf[second_start..second_start + 2], &[0xFF, 0xFF]);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().answer_count(), 3);
+  let mut ans = reader.answers();
+  let _pad = ans.next().unwrap().unwrap();
+  let a1 = ans.next().unwrap().unwrap();
+  let a2 = ans.next().unwrap().unwrap();
+  assert_labels(*a1.name(), &[b"edge3fff", b"local"]);
+  assert_labels(*a2.name(), &[b"edge3fff", b"local"]);
+  assert!(ans.next().is_none());
+
+  // Part B: a name starting at exact offset 0x4000 (16_384) exceeds the 14-bit
+  // pointer limit and MUST NOT be inserted or truncated modulo 16_384.
+  let seg232 = [b'q'; 232];
+  let mut pad_4000: [&[u8]; 64] = [&seg255[..]; 64];
+  pad_4000[63] = &seg232[..];
+
+  let mut buf2 = [0u8; 0x4100];
+  let mut b2: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf2, Header::new()).unwrap();
+  b2.push_txt_answer_str("", 120, pad_4000, false).unwrap();
+  assert_eq!(b2.cursor, MAX_COMPRESSION_OFFSET + 1);
+
+  b2.push_a_answer_str("at4000.other.", 120, core::net::Ipv4Addr::LOCALHOST, false)
+    .unwrap();
+  assert_eq!(b2.compression.used, 0);
+  let second_start_2 = b2.cursor;
+  b2.push_a_answer_str("at4000.other.", 120, core::net::Ipv4Addr::LOCALHOST, false)
+    .unwrap();
+  // Uncompressed name (1+6+1+5+1 = 14 bytes) + 10 + 4 = 28 bytes.
+  assert_eq!(b2.cursor, second_start_2 + 28);
+  let n2 = b2.finish().unwrap();
+
+  // First byte at second_start_2 is literal label length 6, never a 0xC0 pointer.
+  assert_eq!(buf2[second_start_2], 6);
+  let reader2 = MessageReader::try_parse(&buf2[..n2]).unwrap();
+  assert_eq!(reader2.header().answer_count(), 3);
+  let mut ans2 = reader2.answers();
+  let _pad2 = ans2.next().unwrap().unwrap();
+  let r1 = ans2.next().unwrap().unwrap();
+  let r2 = ans2.next().unwrap().unwrap();
+  assert_labels(*r1.name(), &[b"at4000", b"other"]);
+  assert_labels(*r2.name(), &[b"at4000", b"other"]);
+  assert!(ans2.next().is_none());
+}
+
+#[test]
+fn forced_hash_collision_in_compression_table_is_rejected() {
+  let mut buf = [0u8; 512];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+
+  // Write "alpha.local." at offset HEADER_SIZE (12).
+  b.push_question_str("alpha.local.", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+
+  // Force-inject a bogus hash collision: map the hash of "beta.other." to the
+  // wire offset of "alpha.local." (12).
+  let beta_hash = hash_suffix(&[b"beta", b"other"]);
+  #[allow(clippy::cast_possible_truncation)]
+  b.compression.insert(beta_hash, HEADER_SIZE as u16);
+
+  // Writing "beta.other." MUST reject the colliding slot via byte verification
+  // and write "beta.other." inline, recording its real offset in the table.
+  let q2_start = b.cursor;
+  b.push_question_str("beta.other.", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+
+  // Writing "beta.other." a second time MUST skip the earlier colliding slot
+  // and still compress against the real "beta.other." entry at `q2_start`.
+  let q3_start = b.cursor;
+  b.push_question_str("beta.other.", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let n = b.finish().unwrap();
+
+  assert_eq!(buf[q2_start], 4); // inline label length for "beta", not a pointer
+  #[allow(clippy::cast_possible_truncation)]
+  let expected_ptr = [((q2_start >> 8) as u8) | 0xC0, (q2_start & 0xFF) as u8];
+  assert_eq!(&buf[q3_start..q3_start + 2], &expected_ptr);
+
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().question_count(), 3);
+  let mut qs = reader.questions();
+  assert_labels(*qs.next().unwrap().unwrap().qname(), &[b"alpha", b"local"]);
+  assert_labels(*qs.next().unwrap().unwrap().qname(), &[b"beta", b"other"]);
+  assert_labels(*qs.next().unwrap().unwrap().qname(), &[b"beta", b"other"]);
+  assert!(qs.next().is_none());
+}
+
+#[test]
+fn bare_builder_roundtrips_all_record_types() {
+  let mut buf = [0u8; 1024];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new().with_id(0x4242)).unwrap();
+
+  b.push_question_str(
+    "_http._tcp.local.",
+    ResourceType::Ptr,
+    ResourceClass::In,
+    true,
+  )
+  .unwrap();
+  b.push_a_answer_str(
+    "Host.Local.",
+    120,
+    core::net::Ipv4Addr::new(10, 0, 0, 1),
+    true,
+  )
+  .unwrap();
+  b.push_aaaa_answer_str("Host.Local.", 120, core::net::Ipv6Addr::LOCALHOST, true)
+    .unwrap();
+  b.push_srv_answer_str(
+    "Dev._http._tcp.local.",
+    120,
+    0,
+    0,
+    8080,
+    "host.local.",
+    true,
+  )
+  .unwrap();
+  b.push_txt_answer_str("Dev._http._tcp.local.", 120, [b"k=v".as_slice()], true)
+    .unwrap();
+  b.push_ptr_answer_str("_http._tcp.local.", 120, "Dev._http._tcp.local.")
+    .unwrap();
+  b.push_a_authority_str("auth.local.", 120, core::net::Ipv4Addr::LOCALHOST)
+    .unwrap();
+  b.push_aaaa_authority_str("auth.local.", 120, core::net::Ipv6Addr::LOCALHOST)
+    .unwrap();
+  b.push_srv_authority_str("s._http._tcp.local.", 120, 1, 2, 80, "auth.local.")
+    .unwrap();
+  let empty_txt: [&[u8]; 0] = [];
+  b.push_txt_authority_str("s._http._tcp.local.", 120, empty_txt)
+    .unwrap();
+  b.push_ptr_authority_str("_http._tcp.local.", 120, "s._http._tcp.local.")
+    .unwrap();
+
+  // Checkpoint + rollback discards speculative record cleanly.
+  let cp = b.checkpoint();
+  b.push_nsec_additional_str("discard.local.", 120, &[1], true)
+    .unwrap();
+  b.restore(cp);
+
+  b.push_nsec_additional_str("host.local.", 120, &[1, 28], true)
+    .unwrap();
+
+  let n = b.finish().unwrap();
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().id(), 0x4242);
+  assert_eq!(reader.header().question_count(), 1);
+  assert_eq!(reader.header().answer_count(), 5);
+  assert_eq!(reader.header().authority_count(), 5);
+  assert_eq!(reader.header().additional_count(), 1);
+
+  let q = reader.questions().next().unwrap().unwrap();
+  assert!(q.unicast_response_requested());
+  assert_labels(*q.qname(), &[b"_http", b"_tcp", b"local"]);
+
+  let mut ans = reader.answers();
+  let a = ans.next().unwrap().unwrap();
+  assert!(a.cache_flush());
+  assert_labels(*a.name(), &[b"host", b"local"]);
+  assert!(matches!(
+    a.rdata_view().unwrap(),
+    Rdata::A(v) if v.addr() == core::net::Ipv4Addr::new(10, 0, 0, 1)
+  ));
+  let aaaa = ans.next().unwrap().unwrap();
+  assert!(matches!(
+    aaaa.rdata_view().unwrap(),
+    Rdata::AAAA(v) if v.addr() == core::net::Ipv6Addr::LOCALHOST
+  ));
+  let srv = ans.next().unwrap().unwrap();
+  match srv.rdata_view().unwrap() {
+    Rdata::Srv(s) => {
+      assert_eq!(s.port(), 8080);
+      assert_labels(*s.target(), &[b"host", b"local"]);
+    }
+    other => panic!("expected SRV, got {other:?}"),
+  }
+  let txt = ans.next().unwrap().unwrap();
+  match txt.rdata_view().unwrap() {
+    Rdata::Txt(t) => {
+      let mut segs = t.segments();
+      assert_eq!(segs.next().unwrap().unwrap(), b"k=v");
+      assert!(segs.next().is_none());
+    }
+    other => panic!("expected TXT, got {other:?}"),
+  }
+  let ptr = ans.next().unwrap().unwrap();
+  match ptr.rdata_view().unwrap() {
+    Rdata::Ptr(p) => assert_labels(*p.target(), &[b"dev", b"_http", b"_tcp", b"local"]),
+    other => panic!("expected PTR, got {other:?}"),
+  }
+
+  let nsec = reader.additional().next().unwrap().unwrap();
+  assert_labels(*nsec.name(), &[b"host", b"local"]);
+}
+
+#[test]
+fn bare_write_name_str_without_trailing_dot_root_and_validation() {
+  // Trailing dot vs bare string produce identical wire bytes.
+  let mut buf_dotted = [0u8; 64];
+  let mut bd: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf_dotted, Header::new()).unwrap();
+  bd.push_question_str("foo.local.", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let nd = bd.finish().unwrap();
+
+  let mut buf_bare = [0u8; 64];
+  let mut bb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf_bare, Header::new()).unwrap();
+  bb.push_question_str("foo.local", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let nb = bb.finish().unwrap();
+  assert_eq!(&buf_dotted[..nd], &buf_bare[..nb]);
+
+  // Both "" and "." encode as a single 0x00 root label.
+  let mut buf_root = [0u8; 64];
+  let mut br: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf_root, Header::new()).unwrap();
+  br.push_ptr_answer_str("_svc._tcp.local.", 120, ".")
+    .unwrap();
+  let nr = br.finish().unwrap();
+  let reader = MessageReader::try_parse(&buf_root[..nr]).unwrap();
+  let rec = reader.answers().next().unwrap().unwrap();
+  assert_eq!(rec.rdata(), &[0u8]);
+
+  // Invalid inputs (empty internal label, >63-byte label) are rejected cleanly.
+  let mut err_buf = [0u8; 512];
+  let mut be: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut err_buf, Header::new()).unwrap();
+  let err_empty = be
+    .push_question_str("a..b.local.", ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(err_empty, EncodeError::BufferTooSmall(_)));
+  let long_label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 64 bytes
+  let err_long = be
+    .push_question_str(long_label, ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(err_long, EncodeError::BufferTooSmall(_)));
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn builds_minimal_query() {
   let mut buf = [0u8; 512];
@@ -25,6 +342,7 @@ fn builds_minimal_query() {
   assert!(q.qclass().is_in());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn builds_ptr_txt_authority_and_nsec_additional() {
   let mut buf = [0u8; 512];
@@ -47,6 +365,7 @@ fn builds_ptr_txt_authority_and_nsec_additional() {
   assert_eq!(reader.header().additional_count(), 1); // NSEC
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_txt_authority_rejects_oversized_segment() {
   let mut buf = [0u8; 512];
@@ -58,6 +377,7 @@ fn push_txt_authority_rejects_oversized_segment() {
   assert!(b.push_txt_authority(&name, 120, [big.as_slice()]).is_err());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_txt_authority_empty_writes_single_zero_segment() {
   // RFC 6763 §6.1: no segments -> the "no information" single zero-length
@@ -73,29 +393,13 @@ fn push_txt_authority_empty_writes_single_zero_segment() {
   assert_eq!(reader.header().authority_count(), 1);
 }
 
-#[test]
-fn compression_table_default_equals_new() {
-  // `Default::default()` must delegate to `new()` and yield an empty table
-  // whose `lookup` finds nothing.
-  let from_default: CompressionTable<DEFAULT_COMPRESSION_TABLE> = CompressionTable::default();
-  assert_eq!(from_default.lookup(0), None);
-  assert_eq!(from_default.lookup(0xdead_beef), None);
-  // An inserted-then-looked-up entry confirms the defaulted table is usable,
-  // not merely constructed.
-  let mut t: CompressionTable<4> = CompressionTable::default();
-  assert_eq!(t.lookup(42), None);
-  t.insert(42, 12);
-  assert_eq!(t.lookup(42), Some(12));
-}
-
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn write_name_without_trailing_dot_canonicalizes_like_dotted() {
-  // `write_name` takes the `None => s` arm of `strip_suffix('.')` for a name
-  // with no trailing dot; the encoded bytes must match the dotted form, since
-  // a presentation trailing dot is not part of the wire encoding.
   let dotted = Name::try_from_str("foo.local.").unwrap();
   let bare = Name::try_from_str("foo.local").unwrap();
-  assert_eq!(bare.as_str(), "foo.local"); // the no-dot arm is what we exercise
+  assert_eq!(bare, dotted);
+  assert_eq!(bare.as_str(), "foo.local.");
 
   let mut buf_dotted = [0u8; 64];
   let mut bd: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -120,11 +424,12 @@ fn write_name_without_trailing_dot_canonicalizes_like_dotted() {
   assert!(q.qtype().is_a());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn write_name_empty_emits_root_label() {
-  // An empty `Name` (`""` is accepted by `validate_name`) drives the
-  // `s.is_empty()` arm of `write_name`, which writes a single 0x00 root label.
-  // Use it as a PTR target so the emitted root label lands in the rdata.
+  // An empty `Name` (`""` is accepted by `validate_name`) drives the empty-name
+  // arm of `write_name_str`, which writes a single 0x00 root label. Use it as a
+  // PTR target so the emitted root label lands in the rdata.
   let empty = Name::try_from_str("").unwrap();
   assert!(empty.as_str().is_empty());
   let owner = Name::try_from_str("_svc._tcp.local.").unwrap();
@@ -144,6 +449,7 @@ fn write_name_empty_emits_root_label() {
   assert_eq!(rec.rdata(), &[0u8]);
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_nsec_additional_without_cache_flush_sets_bitmap() {
   // Exercises the `cache_flush == false` arm (class field has no flush bit) and
@@ -176,6 +482,7 @@ fn push_nsec_additional_without_cache_flush_sets_bitmap() {
   );
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_a_answer_into_undersized_buffer_errors() {
   // A buffer with room for only the 12-byte header cannot hold any record;
@@ -192,6 +499,7 @@ fn push_a_answer_into_undersized_buffer_errors() {
   assert!(err.is_buffer_too_small());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_srv_answer_truncated_rdata_errors() {
   // Enough room for the name + type/class/ttl + rdlen placeholder, but not for
@@ -211,6 +519,7 @@ fn push_srv_answer_truncated_rdata_errors() {
   assert!(err.is_buffer_too_small());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn push_nsec_additional_into_undersized_buffer_errors() {
   // The NSEC writer must surface `BufferTooSmall` when the buffer cannot hold
@@ -223,6 +532,7 @@ fn push_nsec_additional_into_undersized_buffer_errors() {
   assert!(err.is_buffer_too_small());
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn finish_propagates_record_buffer_error_late() {
   // After a record fails to fit, `finish` still writes the header into the
