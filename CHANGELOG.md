@@ -225,7 +225,7 @@
 
 ## A conflict flood no longer drives an endpoint's rename loops unthrottled
 
-- `mdns-proto`: an `Endpoint` applies RFC 6762 §8.1's flood limit — "if fifteen
+- `mdns-proto`: an `Endpoint` applies RFC 6762 §8.1's flood limit — "If fifteen
   conflicts occur within any ten-second period, then the host MUST wait at least
   five seconds before each successive additional probe attempt" — **across every
   record set it routes for**. Every conflict-driven probe sequence was scheduled

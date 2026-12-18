@@ -6,6 +6,9 @@
 //! the RFC 6762 §11 bound-interface scoping for link-local sources on Windows
 //! (a wildcard-bound socket receives from every interface). `recv_with_meta`
 //! delivers that index so the §11 fallback is properly scoped here too.
+// Module-level allowlist entry (`xtask/unsafe-allowlist.txt`): Winsock
+// `setsockopt` / `WSAIoctl` / `WSARecvMsg` FFI calls live here.
+#![allow(unsafe_code)]
 
 use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
@@ -131,7 +134,6 @@ fn set_bool_sockopt(sock: &UdpSocket, level: i32, optname: i32) -> std::io::Resu
   // SAFETY: `s` is a live socket (borrowed for the call). `optval` points to a
   // 4-byte `i32` living for the duration of the call, and `optlen` matches its
   // size. setsockopt only reads `optlen` bytes from `optval`.
-  #[allow(unsafe_code)]
   let rc = unsafe {
     setsockopt(
       s,
@@ -241,7 +243,6 @@ pub fn resolve_recv_with_meta(socket: BorrowedSocket<'_>) -> std::io::Result<Rec
   // `func` (sized exactly). WSAIoctl writes at most
   // `size_of::<LPFN_WSARECVMSG>()` bytes into `func` and the byte count into
   // `returned`. A null overlapped/completion routine performs a blocking ioctl.
-  #[allow(unsafe_code)]
   let rc = unsafe {
     WSAIoctl(
       s,
@@ -323,7 +324,6 @@ fn recv_with_meta_on(f: &RecvMsgFn<'_>, buf: &mut [u8], is_v4: bool) -> std::io:
   // WSARecvMsg writes at most the lengths we supplied and updates
   // `received`, `msg.Control.len`, and `msg.dwFlags` in place. The
   // overlapped/completion pointers are null (synchronous receive).
-  #[allow(unsafe_code)]
   let rc = unsafe {
     recvmsg(
       s,
@@ -484,10 +484,7 @@ fn zeroed_sockaddr_storage() -> SOCKADDR_STORAGE {
   // SAFETY: `SOCKADDR_STORAGE` is a plain-old-data struct whose all-zero bit
   // pattern is a valid (empty) value; WSARecvMsg overwrites the meaningful
   // bytes before we read them.
-  #[allow(unsafe_code)]
-  unsafe {
-    core::mem::zeroed()
-  }
+  unsafe { core::mem::zeroed() }
 }
 
 /// Parse a filled `SOCKADDR_STORAGE` into a `SocketAddr`. Reads the family and
@@ -496,7 +493,6 @@ fn sockaddr_storage_to_socketaddr(storage: &SOCKADDR_STORAGE) -> Option<SocketAd
   // SAFETY: reinterpreting the POD storage as bytes for read-only,
   // bounds-checked field extraction. The slice borrows `storage` and does not
   // outlive it.
-  #[allow(unsafe_code)]
   let bytes = unsafe {
     core::slice::from_raw_parts(
       core::ptr::addr_of!(*storage).cast::<u8>(),

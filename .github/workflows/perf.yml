@@ -1,0 +1,195 @@
+name: perf
+
+# Performance measurement lane: peak allocation, wall clock, and Callgrind
+# instruction counts (`icount`) over `perf/benches/workloads/`.
+# Every job is informational (`continue-on-error: true`) and writes its
+# comparison table to the step summary.
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "COPYRIGHT"
+      - "LICENSE*"
+      - "README.md"
+      - "**/CHANGELOG.md"
+      - "art/**"
+  pull_request:
+    paths-ignore:
+      - "COPYRIGHT"
+      - "LICENSE*"
+      - "README.md"
+      - "**/CHANGELOG.md"
+      - "art/**"
+  workflow_dispatch:
+    inputs:
+      base:
+        description: >-
+          Compare the dispatched ref against this revision itself: a hash, a tag
+          or a branch. Empty runs the self-comparison.
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  perf:
+    name: perf
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/hick-perf/target-head
+            ${{ runner.temp }}/hick-perf/target-base
+      - name: ci/perf/run.sh ${{ github.base_ref }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          status=0
+          ci/perf/run.sh "origin/$BASE_REF" || status=$?
+          if [ "$status" -ne 0 ] \
+            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
+            echo "perf: the merge-base predates the perf member; reading the head against itself"
+            ci/perf/run.sh --self || true
+          fi
+          exit "$status"
+
+  perf-floor:
+    name: perf-floor
+    if: >-
+      github.event_name != 'pull_request'
+      && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/hick-perf/target-head
+            ${{ runner.temp }}/hick-perf/target-base
+      - name: ci/perf/run.sh --self
+        env:
+          PERF_ROUNDS: 6
+        run: ci/perf/run.sh --self
+
+  perf-against:
+    name: perf-against
+    if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/hick-perf/target-head
+            ${{ runner.temp }}/hick-perf/target-base
+      - name: ci/perf/run.sh --against "$PERF_BASE"
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+
+  icount:
+    name: instruction counts (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu-24.04
+    runs-on: ${{ matrix.image }}
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      PERF_ONLY: icount
+      PERF_RUNNER_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: compare.py and the callgrind reader, self-test before anything is built
+        run: bash ci/perf/compare_selftest.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-icount-${{ matrix.image }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-targets: false
+          cache-directories: |
+            ${{ runner.temp }}/hick-perf/target-head
+            ${{ runner.temp }}/hick-perf/target-base
+      - name: ci/perf/run.sh ${{ github.base_ref }}, counts only
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          status=0
+          ci/perf/run.sh "origin/$BASE_REF" || status=$?
+          if [ "$status" -ne 0 ] \
+            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
+            echo "perf: the merge-base predates the perf member; reading the head against itself"
+            ci/perf/run.sh --self || true
+          fi
+          exit "$status"
+      - name: ci/perf/run.sh --self, counts only
+        if: >-
+          github.event_name != 'pull_request'
+          && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        run: ci/perf/run.sh --self
+      - name: ci/perf/run.sh --against "$PERF_BASE", counts only
+        if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+      - name: Keep both sides' readings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: icount-readings-${{ matrix.image }}
+          path: ${{ runner.temp }}/hick-perf/icount/*.json
+          if-no-files-found: warn

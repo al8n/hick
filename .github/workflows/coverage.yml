@@ -18,6 +18,13 @@ on:
       - "art/**"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -34,23 +41,24 @@ jobs:
   coverage-report:
     name: Coverage (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           # The Linux leg is the hard gate: it builds the platform-agnostic bulk
           # plus the Linux socket paths, and must stay >= 90% line coverage.
-          # `xtask` is a CI helper binary tested directly in `ci.yml` (`check`),
-          # not a shipped library crate, so exclude it from library coverage.
+          # `xtask` and `perf` are CI/benchmark helpers rather than shipped
+          # library crates, so exclude them from library coverage.
           - os: ubuntu-latest
             gate: "--fail-under-lines 90"
-            exclude: "--exclude xtask"
+            exclude: "--exclude xtask --exclude perf"
           # macOS / Windows add their platform-specific lines to the merge but do
           # not hard-gate: merging surfaces cfg'd-out code that a single host can
           # never count, so the per-OS number is not directly comparable to 90%.
           - os: macos-latest
             gate: ""
-            exclude: "--exclude xtask"
+            exclude: "--exclude xtask --exclude perf"
           # The bare-metal crates (hick-smoltcp, hick-embassy) and the hick facade
           # (whose embassy + defmt features pull them in) reference embassy-time,
           # critical-section, and defmt symbols whose providers only exist on an
@@ -62,13 +70,15 @@ jobs:
           # legs, so skip all three here.
           - os: windows-latest
             gate: ""
-            exclude: "--exclude xtask --exclude hick --exclude hick-smoltcp --exclude hick-embassy"
+            exclude: "--exclude xtask --exclude perf --exclude hick --exclude hick-smoltcp --exclude hick-embassy"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
@@ -122,6 +132,7 @@ jobs:
   coverage-linux-musl:
     name: Coverage (linux-musl)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -131,6 +142,8 @@ jobs:
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
@@ -159,6 +172,7 @@ jobs:
     needs: [coverage-report, coverage-linux-musl]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Download all coverage reports

@@ -11637,7 +11637,7 @@ fn register_probing_successor(
 /// and RFC 6762 §9 protects it: "resource records with identical rdata are never
 /// considered inconsistent … to permit use of proxies and other fault-tolerance
 /// mechanisms that may cause more than one responder to be capable of issuing
-/// identical answers." `A` then relinquishes, so `R1` enters this endpoint's
+/// identical answers on the network." `A` then relinquishes, so `R1` enters this endpoint's
 /// history, and successor `B` probes the SAME owner name with different rdata
 /// `R2`.
 ///
@@ -13662,7 +13662,7 @@ fn an_identical_relinquished_generation_merges_by_extending_its_window() {
 // the probe it caused.
 
 /// Register a service that owns `instance` at host `host` with `addr`, and get
-/// one probe onto the wire so RFC 6762 §8.1's window is OPEN for it: "apparently
+/// one probe onto the wire so RFC 6762 §8.1's window is OPEN for it: "Apparently
 /// conflicting Multicast DNS responses received *before* the first probe packet
 /// is sent MUST be silently ignored".
 fn flood_victim(
@@ -14476,7 +14476,7 @@ fn a_queued_first_probe_is_held_by_a_latch_that_engaged_after_it_was_queued() {
 /// that instant. Nothing about that needs a misbehaving clock: it is one
 /// ordinary monotonic timeline.
 ///
-/// "The host MUST wait at least five seconds before each successive additional
+/// The rule "the host MUST wait at least five seconds before each successive additional
 /// probe attempt" is owed from when the condition started holding, so the floor
 /// is `T + 11 s` and the boundary is checked on both sides of it.
 #[test]

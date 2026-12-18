@@ -436,7 +436,7 @@ pub(crate) fn emitted_nsec_identity(records: &ServiceRecords) -> std::vec::Vec<u
 /// one from the classifier's list converts semantic compatibility into false
 /// wire provenance: a GENUINE peer's conforming NSEC reads as an old self-echo,
 /// and the decisive §8.1 / §9 conflict against a successor is withheld for the
-/// whole retention window. See [`crate::endpoint::relinquished::asserts`].
+/// whole retention window. See `crate::endpoint::relinquished::asserts`.
 ///
 /// # The arms
 ///

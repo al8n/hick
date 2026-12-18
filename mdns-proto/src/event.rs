@@ -167,7 +167,7 @@ pub enum ConflictRole {
 /// Identifies the datagram a [`ProbeConflict`] arrived in.
 ///
 /// RFC 6762 §8.2's tiebreak input is one query's proposal — "the Authority
-/// Section of THAT query", and §8.2 requires that section to "contain *all* the
+/// Section of that query", and §8.2 requires that section to "contain *all* the
 /// records and proposed rdata being probed for uniqueness". So a proposal is a
 /// per-DATAGRAM list, and records from two datagrams are two proposals even when
 /// they share a source address.

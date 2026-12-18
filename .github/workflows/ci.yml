@@ -21,6 +21,13 @@ on:
   schedule:
     - cron: "0 1 1 * *"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
@@ -29,6 +36,7 @@ env:
 jobs:
   fmt:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -38,13 +46,17 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --tests -- -D warnings
+      - run: cargo clippy -p perf --benches -- -D warnings
       - run: cargo clippy -p mdns-proto --no-default-features -- -D warnings
       - run: cargo clippy -p mdns-proto --no-default-features --features alloc -- -D warnings
       # Observability feature legs: verify tracing + metrics + stats compile clean.
@@ -60,10 +72,13 @@ jobs:
   # there is no reason to wait for a cross leg to find it.
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets
       - run: cargo test -p xtask --no-fail-fast
 
@@ -76,12 +91,15 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
   # Cross-compile-check the supported non-host targets so a libc-constant /
@@ -118,6 +136,7 @@ jobs:
   # has no rustup std and NetBSD is its proxy here, exactly as for hick-udp.
   cross-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -134,6 +153,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check ${{ matrix.scope }} --all-targets --target ${{ matrix.target }}
 
   # FreeBSD has no lint coverage anywhere else: `os-clippy` above is macOS and
@@ -152,6 +173,7 @@ jobs:
   # cheap.
   freebsd-clippy:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -159,6 +181,8 @@ jobs:
           targets: x86_64-unknown-freebsd
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --all-targets --target x86_64-unknown-freebsd -- -D warnings
 
   # The first NATIVE execution of this workspace's tests on a BSD. `cross-check`
@@ -689,12 +713,15 @@ jobs:
   # link, so no embedded runtime or cross-linker is required.
   embedded:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check -p hick-smoltcp -p hick-embassy --target thumbv7em-none-eabihf
       - run: cargo check -p hick-trace --features stats --target thumbv7em-none-eabihf
       # Verify defmt + stats compile together on embedded target.
@@ -745,15 +772,27 @@ jobs:
 
   doc:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       # nightly: the crates gate `feature(doc_cfg)` behind `--cfg docsrs`, and
       # that feature (like docs.rs itself) is nightly-only.
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
-      - env:
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build documentation (default features)
+        env:
+          RUSTDOCFLAGS: -D warnings --cfg docsrs
+        run: cargo doc --workspace --no-deps
+      - name: Build documentation (all features)
+        env:
           RUSTDOCFLAGS: -D warnings --cfg docsrs
         run: cargo doc --workspace --all-features --no-deps
+      - name: Documentation checks (private intra-doc links, snapshots, callees)
+        run: cargo run -p xtask -- doc-check --require-all
+      - name: Unsafe-code policy and allowlist check
+        run: cargo run -p xtask -- unsafe-check
 
   # Re-run the RFC 6762 §11 mutation probes. Each one applies a defect this gate
   # actually had — or was argued into having — and requires the ONE named
@@ -767,18 +806,24 @@ jobs:
   # or the assertion stopped catching the defect.
   onlink-probes:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ./hick-onlink/probes/mutations.py
 
   hack:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
@@ -824,10 +869,13 @@ jobs:
   # close that, and this job is deliberately per-crate.
   test-observability:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p mdns-proto --features tracing,stats --no-fail-fast
       - run: cargo test -p mdns-proto --all-features --no-fail-fast
       - run: cargo test -p hick-reactor --features stats --no-fail-fast
@@ -902,66 +950,40 @@ jobs:
           fi
 
   miri:
+    strategy:
+      fail-fast: false
+      matrix:
+        borrows: [stacked, tree]
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri-${{ matrix.borrows }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo miri setup
-      # `--no-fail-fast` for the reason every other test step here has it, and
-      # this is the step where the evidence is hardest to come by: `cargo miri
-      # test -p mdns-proto` selects the library plus seven integration binaries,
-      # and without the flag the first one to report undefined behaviour or a
-      # strict-provenance violation hides whatever the other seven would have
-      # found. Miri costs more per run than the rest of CI, which is an argument
-      # for learning everything a red run has to teach on the first attempt
-      # rather than serialising the fixes one binary at a time.
-      - env:
-          MIRIFLAGS: -Zmiri-strict-provenance
-        run: cargo miri test -p mdns-proto --all-features --no-fail-fast
-      # `-p mdns-proto` cannot reach the ONE parser in this workspace that walks
-      # kernel-supplied memory with raw pointers: `hick-compio`'s `CMsgIter` /
-      # `CMsgRef`, where `data::<T>()` hands callers a pointer PAST the header it
-      # was minted from. That shipped for months as a Stacked Borrows violation
-      # — the payload pointer was derived from a `&cmsghdr`, whose retag narrows
-      # provenance to the header — and no CI step could see it, because the only
-      # tool that can see it was pointed at a different crate. The filter selects
-      # the `socket::unix` cmsg tests and skips the two that bind a real socket
-      # (Miri has no kernel to `setsockopt` against).
-      #
-      # NOT `-Zmiri-strict-provenance`, unlike the step above: `libc::CMSG_NXTHDR`
-      # computes the next header as `cmsg as usize + CMSG_ALIGN(..)` and casts the
-      # sum back, and strict provenance rejects that inside libc before any of
-      # this workspace's code runs. `CMsgIter::anchor` re-derives libc's answer
-      # from the control buffer's own base pointer, which is what puts a real,
-      # bounds-checkable tag back on the walk; `-Zmiri-permissive-provenance` only
-      # silences libc's warning about libc's own cast.
+      # Run `mdns-proto` through `xtask miri-test` under both Stacked and Tree
+      # Borrows with strict provenance, per-test/per-crate watchdogs, and
+      # `PROPTEST_CASES=8`.
+      - name: mdns-proto under ${{ matrix.borrows }} borrows and strict provenance
+        env:
+          BORROWS: ${{ matrix.borrows }}
+        run: cargo run -p xtask -- miri-test --borrows "$BORROWS" mdns-proto
+      # `hick-compio` Linux + Android ABI cmsg Miri steps (run once on the
+      # stacked cell; see comments above on why permissive provenance is used
+      # for libc's own `CMSG_NXTHDR` cast).
       - name: hick-compio cmsg parser under Miri
+        if: matrix.borrows == 'stacked'
         env:
           MIRIFLAGS: -Zmiri-permissive-provenance
-        # Block scalar, not a plain one: the filter ends `socket::unix:: ` and a
-        # colon-space inside an unquoted YAML scalar is a mapping indicator, so
-        # the plain form makes this FILE unparseable. GitHub then reports
-        # "This run likely failed because of a workflow file issue" and, far
-        # worse, contributes NO checks at all — a PR's check list simply goes
-        # short while every check present says pass. That shipped: #89 and #90
-        # both merged with this file never running, 10 checks apiece where the
-        # PR before them had 25, and nothing red anywhere.
         run: |
           cargo miri test -p hick-compio --lib --no-fail-fast -- socket::unix:: --skip from_std
-      # The SAME tests again, interpreted for Android. Miri executes no machine
-      # code, so a foreign target costs a sysroot and nothing else — and this is
-      # not redundancy. `cmsghdr` layout, `CMSG_ALIGN` and libc's own macro
-      # bodies all differ per target, and Android's `CMSG_NXTHDR` evaluates
-      # `next.offset(1)` in order to decide whether `next` was in range, which
-      # is undefined the moment `next` is the end of the allocation — something
-      # an ordinary FULL control buffer produces from well-formed ancillary
-      # data. The x86_64-linux leg above stayed green on exactly that code;
-      # only this one was red. `cross-check` compiles Android and never runs it,
-      # so no other job in this workflow could have seen it.
       - name: hick-compio cmsg parser under Miri (Android ABI)
+        if: matrix.borrows == 'stacked'
         env:
           MIRIFLAGS: -Zmiri-permissive-provenance
         run: |
@@ -1027,6 +1049,8 @@ jobs:
           workspaces: |
             .
             mdns-proto/fuzz
+            hick-udp/fuzz
+            hick-compio/fuzz
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
@@ -1035,6 +1059,28 @@ jobs:
         # Pinned to gnu: recent cargo-fuzz defaults to musl on Linux where ASan
         # is incompatible with statically linked libc. Writable corpus directory
         # comes first so committed seed vectors stay untouched.
+        run: |
+          for target in $(cargo fuzz list); do
+            if [ -d "fuzz/seeds/$target" ]; then
+              mkdir -p "fuzz/corpus/$target"
+              cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            else
+              cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            fi
+          done
+      - name: Fuzz all targets — hick-udp (bounded smoke)
+        working-directory: hick-udp
+        run: |
+          for target in $(cargo fuzz list); do
+            if [ -d "fuzz/seeds/$target" ]; then
+              mkdir -p "fuzz/corpus/$target"
+              cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            else
+              cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            fi
+          done
+      - name: Fuzz all targets — hick-compio (bounded smoke)
+        working-directory: hick-compio
         run: |
           for target in $(cargo fuzz list); do
             if [ -d "fuzz/seeds/$target" ]; then

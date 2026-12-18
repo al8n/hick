@@ -5,3 +5,8 @@
 # `xtask unsafe-check` fails on any `allow`, `expect`, or `warn` of
 # `unsafe_code` sitting on a module this file does not name, and on any entry
 # that no attribute uses. See `xtask/src/unsafe_check.rs` for the rules.
+hick-udp multicast
+hick-udp multicast::tests
+hick-udp platform::unix
+hick-udp platform::windows
+hick-compio socket::unix

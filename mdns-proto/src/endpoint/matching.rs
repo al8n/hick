@@ -393,7 +393,7 @@ pub(crate) struct QuestionsUnreadable;
 /// the RR types a host name is authoritative for — the address
 /// records (A / AAAA). Only these constitute a host-name conflict; a record of
 /// any other type owned by the host name is not a claim on the host's unique
-/// RRset and must not trigger a [`HostConflict`].
+/// RRset and must not trigger a [`crate::event::HostConflict`].
 pub(crate) fn is_host_conflict_rtype(rt: ResourceType) -> bool {
   matches!(rt, ResourceType::A | ResourceType::AAAA)
 }

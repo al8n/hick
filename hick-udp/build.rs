@@ -40,6 +40,9 @@
 //! exemption justified on "the platform provably cannot answer" is unearned
 //! when the real gap is a binding this crate has not reached for.
 
+// gate-exempt: ifp = m_get_rcvif_psref(m, &psref); if (ifp == NULL) return; — NetBSD C kernel snippet from sys/netinet/ip_input.c, not an RFC ABNF production
+// gate-exempt: optval = OPTBIT(INP_RECVDSTADDR) — FreeBSD C kernel snippet from sys/netinet/ip_output.c, not an RFC ABNF production
+
 fn main() {
   println!("cargo:rerun-if-changed=build.rs");
 

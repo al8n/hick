@@ -3,12 +3,12 @@
 cfg_heap! {
   use crate::trace::*;
 
-  /// `pub(crate)` for the PATH only. The seal this module keeps is that nothing
-  /// outside it picks an `RdataForm` for §8.2 — see its own documentation — and
-  /// that is enforced by what it exports (a finished `Verdict`), not by where it
-  /// can be named from. The endpoint's routing tests adjudicate real datagrams
-  /// through `adjudicate` rather than restating the fold, which is the whole
-  /// point of `routing_over_approximates_what_the_fold_adjudicates`.
+  // `pub(crate)` for the PATH only. The seal this module keeps is that nothing
+  // outside it picks an `RdataForm` for §8.2 — see its own documentation — and
+  // that is enforced by what it exports (a finished `Verdict`), not by where it
+  // can be named from. The endpoint's routing tests adjudicate real datagrams
+  // through `adjudicate` rather than restating the fold, which is the whole
+  // point of `routing_over_approximates_what_the_fold_adjudicates`.
   pub(crate) mod proposal;
   mod respond;
 }
@@ -1138,8 +1138,8 @@ cfg_heap! {
   /// link — i.e. whether RFC 6762 §8.1's conflict window has opened for it.
   ///
   /// §8.1: "Apparently conflicting Multicast DNS responses received *before* the
-  /// first probe packet is sent MUST be silently ignored (see discussion of
-  /// stale probe packets in Section 8.2)." Until this is set, an inbound
+  /// first probe packet is sent MUST be silently ignored" (see discussion of
+  /// stale probe packets in Section 8.2). Until this is set, an inbound
   /// `ProbeConflict` is dropped rather than buffered for the §8.2 tiebreak —
   /// otherwise a peer's probe (or a switch's echo of a probe sent moments ago)
   /// can decide a tiebreak against a name we have never once claimed on the
@@ -1224,7 +1224,7 @@ cfg_heap! {
   /// §8.3's "increases by at least a factor of two with every response sent";
   /// a fully-failed send reaches no wire and so neither uses nor advances this.
   partial_announce_streak: u8,
-  /// Per family ([0] = v4, [1] = v6): consecutive LIFECYCLE confirms (§8.1 probe
+  /// Per family (`[0]` = v4, `[1]` = v6): consecutive LIFECYCLE confirms (§8.1 probe
   /// or §8.3 announcement) in which THAT family was obligated and missed a
   /// datagram some other family carried — the core's own patience, bounded by
   /// `MAX_PARTIAL_ROUNDS`. Reaching the bound EXCUSES that family, so the phase
@@ -1250,7 +1250,7 @@ cfg_heap! {
   /// zeroed wherever the lifecycle regresses to `Init`, which starts a fresh
   /// §8.1 sequence.
   partial_rounds: [FamilyPatience; 2],
-  /// Per family ([0] = v4, [1] = v6): when this family last had an ANNOUNCEMENT
+  /// Per family (`[0]` = v4, `[1]` = v6): when this family last had an ANNOUNCEMENT
   /// delivered to it — the event that refreshes the record TTLs in that family's
   /// peer caches. `None` means the family is not obligated (no socket for it).
   ///
@@ -1308,7 +1308,7 @@ cfg_heap! {
   ///
   /// # Why the answer is per DATAGRAM and not per record
   ///
-  /// §8.1's gate on counting — "apparently conflicting Multicast DNS responses
+  /// §8.1's gate on counting — "Apparently conflicting Multicast DNS responses
   /// received *before* the first probe packet is sent MUST be silently ignored"
   /// — is a question about the instant the datagram ARRIVED. One datagram
   /// carries many records, and an earlier record of it can move the very state a
@@ -1410,7 +1410,7 @@ where
   ///
   /// `flood` is the endpoint's RFC 6762 §8.1 history, and it floors this
   /// service's FIRST probe exactly as it floors every restarted sequence's.
-  /// "Each successive additional probe attempt" belongs to the host, so a record
+  /// The phrase "each successive additional probe attempt" belongs to the host, so a record
   /// set registered while the limit is in force does not get to start at §8.1's
   /// ordinary 0-250 ms delay — that is the bypass a per-record-set counter could
   /// not close, since a fresh `Service` always began with an empty history.
@@ -2879,7 +2879,7 @@ where
       // `HostConflict` alone would not help: without per-address scope on OUR
       // side there is nothing to compare it against.
       //
-      // PER RRTYPE, because §9's conflict is "the same name, RRTYPE and rrclass,
+      // PER RRTYPE, because §9's conflict is "the same name, rrtype and rrclass,
       // but inconsistent rdata". An IPv4-only service holds no AAAA RRset at its
       // host name and an IPv6-only one holds no A RRset, so the other family's
       // record is not that service's record at all — `contains` over an empty
@@ -3455,7 +3455,7 @@ where
   /// as a LIST, and dropping members would hand the comparator a list the peer
   /// never proposed; the fold already answers "identical lists" with "no
   /// conflict". Host records have the same rule with a documented
-  /// exception — see [`Service::host_record_is_ours`], where a link-local
+  /// exception — see `Service::host_record_is_ours`, where a link-local
   /// address is scope-ambiguous and is surfaced rather than screened.
   ///
   /// # The §8 conflict matrix
@@ -3627,9 +3627,9 @@ where
   /// read as a lexicographic verdict about the WIRE. Capacity exhaustion is now
   /// unrepresentable rather than guarded against.
   fn handle_preauthoritative_conflict(&mut self, pc: &crate::event::ProbeConflict<'_>) {
-    // RFC 6762 §8.1: "Apparently conflicting Multicast DNS RESPONSES received
-    // *before* the first probe packet is sent MUST be silently ignored (see
-    // discussion of stale probe packets in Section 8.2)." Nothing of ours has
+    // RFC 6762 §8.1: "Apparently conflicting Multicast DNS responses received
+    // *before* the first probe packet is sent MUST be silently ignored" (see
+    // discussion of stale probe packets in Section 8.2). Nothing of ours has
     // been on the link, so nothing on the link can be a reply to us, and §8.2's
     // stale-packet discussion is explicit that what arrives may be a probe "sent
     // moments ago by this host itself ... echoed back after a short delay by
@@ -3665,7 +3665,7 @@ where
     // the twin's defence is byte-for-byte what the ghost's echo would be.
     //
     // Only FUTURE behaviour separates them, and §8.2 already knows how to ask.
-    // "It defers to the winning host by waiting one second, and then begins
+    // §8.2 says "it defers to the winning host by waiting one second, and then begins
     // probing for this record again" — and §8.2 names this very case as its
     // reason, a probe "maybe from the host itself … echoed back after a short
     // delay by some Ethernet switches and some 802.11 base stations". A GHOST
@@ -3710,7 +3710,7 @@ where
   /// The comparison itself lives in [`proposal`] — the module that owns BOTH
   /// sides' serializers, because §8.2 only resolves a name if the two hosts
   /// compute the same function over the same two lists, which makes them a
-  /// matched pair. This method's whole job is to turn its [`Verdict`] into
+  /// matched pair. This method's whole job is to turn its [`proposal::Verdict`] into
   /// lifecycle state and a trace: it does not, and cannot, serialize a record
   /// itself. That is the point of the split — reaching for the wrong
   /// canonicalizer is what silently broke the tiebreak twice, and outside
@@ -3967,7 +3967,7 @@ where
         // A RESPONSE is what §9 is about, and the definition is the whole
         // sentence: "A conflict occurs when a Multicast DNS responder has a
         // unique record for which it is currently authoritative, and it
-        // receives a Multicast DNS RESPONSE message containing a record with
+        // receives a Multicast DNS response message containing a record with
         // the same name, rrtype and rrclass, but inconsistent rdata." A peer
         // merely PROBING this name is not that, and needs no origin test to
         // exclude: it arrives as `ProbeProposal`, which this arm does not match,
@@ -3982,7 +3982,7 @@ where
         // that the re-probe runs.
         //
         // The rtype screen is §9's OWN — "a unique record for which it is
-        // CURRENTLY AUTHORITATIVE … with the same name, rrtype and rrclass" —
+        // currently authoritative … with the same name, rrtype and rrclass" —
         // and it is applied HERE rather than in the router because the router
         // cannot see lifecycle state. §8.1 needs every type at this name
         // delivered (a peer's existing A/AAAA/NSEC is a conflicting response for
@@ -4567,8 +4567,8 @@ where
     //
     // §8.1, `probe_defeated`: a conflicting authoritative RESPONSE arrived
     // inside the probing window, so an existing responder already owns this
-    // name. "The probing host MUST defer to the existing host, and SHOULD choose
-    // new names." Not a comparison — it outranks a pending tiebreak, because a
+    // name: "the probing host MUST defer to the existing host, and SHOULD choose
+    // new names for some or all of its resource records as appropriate." Not a comparison — it outranks a pending tiebreak, because a
     // host that owns the name outranks one still asking for it.
     //
     // §8.2, `tiebreak_lost`: another host is probing for the same name at the
@@ -4606,9 +4606,9 @@ where
       // Handled below WITHOUT renaming.
       //
       // §8.1 — `defeated_by_owner`: a conflicting authoritative response arrived
-      // inside the probing window, so someone already HOLDS the name. "The
+      // inside the probing window, so someone already HOLDS the name: "the
       // probing host MUST defer to the existing host, and SHOULD choose new
-      // names." That is a rename, and it outranks a tiebreak deferral: a host
+      // names for some or all of its resource records as appropriate." That is a rename, and it outranks a tiebreak deferral: a host
       // that owns the name outranks one still asking for it.
       if !defeated_by_owner && lost_tiebreak {
         // §8.2's deferral. The name is kept, the §8.1 sequence restarts from the
@@ -4616,7 +4616,7 @@ where
         // to the name until then because the classification is still unresolved.
         //
         // This TERMINATES, which is what makes the deferral safe: §8.2 explains
-        // that "if the winning simultaneous probe was from a real other host on
+        // that "If the winning simultaneous probe was from a real other host on
         // the network, then after one second it will have completed its probing,
         // and will answer subsequent probes." That answer is a RESPONSE, which
         // is `defeated_by_owner` above, which renames. Telling the two apart is

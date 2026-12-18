@@ -1,3 +1,7 @@
+// Module-level allowlist entry (`xtask/unsafe-allowlist.txt`): raw Unix cmsg
+// iteration (`CMsgIter`/`CMsgRef`) and `setsockopt` FFI live here.
+#![allow(unsafe_code)]
+
 use libc::cmsghdr;
 
 // Each address type is used only inside its matching capability-gated cmsg arm
@@ -1091,6 +1095,7 @@ fn cmsg_iter_walks_a_single_timestamp_cmsg() {
   let payload = ts_payload_bytes(1234, 56);
   let payload_bytes = payload.len();
   assert_eq!(payload_bytes, core::mem::size_of::<TsPayload>());
+  // SAFETY: `CMSG_SPACE` is pure length arithmetic over an integer; no pointers.
   let total = unsafe { libc::CMSG_SPACE(payload_bytes as u32) } as usize;
   // Use a u64-backed allocation to guarantee at least 8-byte alignment,
   // which covers every cmsghdr alignment on supported targets. A plain
@@ -1134,9 +1139,8 @@ fn cmsg_iter_walks_a_single_timestamp_cmsg() {
   let first = iter.next().expect("one cmsg");
   assert_eq!(first.level(), SOL_SOCKET);
   assert_eq!(first.ty(), TS_TYPE);
-  // CMSG_DATA is only guaranteed to satisfy cmsghdr's alignment, not the
-  // payload type's. On macOS `cmsghdr` is 4-byte aligned and `timeval`
-  // wants 8 — read unaligned to stay sound across all targets.
+  // SAFETY: `first` was just constructed above with a full `TsPayload`, and
+  // `read_unaligned` tolerates `cmsghdr`'s narrower alignment on targets like macOS.
   let got = unsafe { core::ptr::read_unaligned(first.data::<TsPayload>()) };
   assert_eq!(got.tv_sec, 1234);
   #[cfg(recv_timestamp_ns)]
@@ -1187,10 +1191,8 @@ fn cmsg_builder_emits_a_round_trippable_pktinfo() {
   let cmsg = iter.next().expect("round-tripped one cmsg");
   assert_eq!(cmsg.level(), IPPROTO_IP);
   assert_eq!(cmsg.ty(), IP_PKTINFO);
-  // CMSG_DATA is only guaranteed to satisfy cmsghdr's alignment; on macOS
-  // `cmsghdr` aligns to 4, and `in_pktinfo` also aligns to 4, so this is
-  // fine in practice — but use `read_unaligned` defensively to mirror the
-  // builder's `write_unaligned`.
+  // SAFETY: `cmsg` was just built with a full `in_pktinfo` payload above, and
+  // `read_unaligned` mirrors the builder's `write_unaligned`.
   let got = unsafe { core::ptr::read_unaligned(cmsg.data::<in_pktinfo>()) };
   assert_eq!(got.ipi_ifindex, 7);
   assert!(iter.next().is_none(), "no second cmsg");
@@ -1239,8 +1241,8 @@ fn cmsg_iter_reads_the_payload_of_every_cmsg_it_walks() {
         c.data_len() >= core::mem::size_of::<u32>(),
         "the builder wrote a full u32 payload"
       );
-      // CMSG_DATA guarantees only `cmsghdr` alignment, so read unaligned —
-      // the same rule `CMsgRef::data` documents for `timeval`/`timespec`.
+      // SAFETY: the assertion directly above guarantees `c` carries at least
+      // `size_of::<u32>()` payload bytes, and `read_unaligned` requires no alignment.
       let v = unsafe { core::ptr::read_unaligned(c.data::<u32>()) };
       (c.level(), c.ty(), v)
     })
@@ -1351,6 +1353,8 @@ fn a_cmsg_claiming_more_than_the_buffer_holds_is_refused_and_its_predecessor_kep
       c.data_len() >= payload,
       "every cmsg this walk yields must carry a payload the buffer backs"
     );
+    // SAFETY: the assertion directly above guarantees `c` carries at least
+    // `size_of::<u64>()` payload bytes, and `read_unaligned` requires no alignment.
     let v = unsafe { core::ptr::read_unaligned(c.data::<u64>()) };
     seen.push((c.level(), c.ty(), v));
   }
@@ -1512,6 +1516,7 @@ fn truncated_pktinfo_cmsg_is_skipped_not_read() {
   // large enough; only `cmsg_len` is shrunk to claim a 2-byte payload, which
   // is what makes the cmsg "truncated" from the decoder's point of view.
   let payload_bytes = core::mem::size_of::<libc::in_pktinfo>();
+  // SAFETY: `CMSG_SPACE` is pure length arithmetic over an integer; no pointers.
   let total = unsafe { libc::CMSG_SPACE(payload_bytes as u32) } as usize;
   // Back with a `Vec<u64>` for ≥8-byte alignment, mirroring the iterator
   // tests above; a plain `vec![0u8; total]` is only alignment 1 and would

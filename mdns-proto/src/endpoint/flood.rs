@@ -81,7 +81,7 @@ pub(crate) struct ConflictFlood<I> {
   /// only arrive that slowly too — so a condition re-derived purely from the
   /// fifteen-in-ten test would go false two probes later and hand the flood its
   /// speed back, oscillating between a fast burst and a clamped pair for as long
-  /// as the peer keeps answering. "Each successive additional probe attempt" is
+  /// as the peer keeps answering. The phrase "each successive additional probe attempt" is
   /// every one of them, not the next.
   ///
   /// It is released by the flood STOPPING and by nothing else — see

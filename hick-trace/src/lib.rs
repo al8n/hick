@@ -5,17 +5,18 @@
 //!
 //! The five macros `trace!`, `debug!`, `info!`, `warn!`, and `error!` are
 //! always available as `hick_trace::<name>!(...)`. When the `tracing` Cargo
-//! feature is enabled they delegate to the real [`tracing`] crate; otherwise
+//! feature is enabled they delegate to the real `tracing` crate; otherwise
 //! they discard every argument without emitting code.
 //!
 //! # `stats` / `metrics` feature
 //!
-//! Enabling `stats` unlocks [`stats::Stats`] and [`stats::StatsSnapshot`]: a
+//! Enabling `stats` unlocks `stats::Stats` and `stats::StatsSnapshot`: a
 //! set of atomic counters and gauges that are `no_std`-safe. Enabling
 //! `metrics` additionally forwards every counter/gauge update to the
-//! [`metrics`] facade (requires `std`).
+//! `metrics` facade (requires `std`).
 
 #![cfg_attr(not(feature = "metrics"), no_std)]
+#![forbid(unsafe_code)]
 
 // ── Tracing shim ────────────────────────────────────────────────────────────
 
