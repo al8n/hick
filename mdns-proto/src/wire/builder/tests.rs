@@ -146,7 +146,6 @@ fn forced_hash_collision_in_compression_table_is_rejected() {
   let q2_start = b.cursor;
   b.push_question_str("beta.other.", ResourceType::A, ResourceClass::In, false)
     .unwrap();
-  assert_eq!(buf[q2_start], 4); // inline label length for "beta", not a pointer
 
   // Writing "beta.other." a second time MUST skip the earlier colliding slot
   // and still compress against the real "beta.other." entry at `q2_start`.
@@ -155,6 +154,7 @@ fn forced_hash_collision_in_compression_table_is_rejected() {
     .unwrap();
   let n = b.finish().unwrap();
 
+  assert_eq!(buf[q2_start], 4); // inline label length for "beta", not a pointer
   #[allow(clippy::cast_possible_truncation)]
   let expected_ptr = [((q2_start >> 8) as u8) | 0xC0, (q2_start & 0xFF) as u8];
   assert_eq!(&buf[q3_start..q3_start + 2], &expected_ptr);
