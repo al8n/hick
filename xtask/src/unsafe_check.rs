@@ -1861,9 +1861,10 @@ jobs:
     let root = crate::workspace_root().expect("workspace root");
     let real = fs::read_to_string(root.join(WORKFLOW)).expect("the workflow");
     let dirs = fuzzed_dirs(&real, FUZZ_JOB);
-    for dir in ["mdns-proto"] {
-      assert!(dirs.iter().any(|found| found == dir), "{dir}: {dirs:?}");
-    }
+    assert!(
+      dirs.iter().any(|found| found == "mdns-proto"),
+      "mdns-proto: {dirs:?}"
+    );
   }
 
   #[test]
