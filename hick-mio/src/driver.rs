@@ -215,11 +215,11 @@ pub(crate) fn body_fingerprint(body: &[u8]) -> u64 {
   h
 }
 
-/// Per-family delivery reporting, the per-family wire gate, and the link-health
-/// signal — see the module's own docs.
+// Per-family delivery reporting, the per-family wire gate, and the link-health
+// signal — see the module's own docs.
 mod sends;
-/// The RFC 6762 §10.1 goodbye stage. A separate responsibility rather than
-/// another link in the tick chain — see the module's own docs.
+// The RFC 6762 §10.1 goodbye stage. A separate responsibility rather than
+// another link in the tick chain — see the module's own docs.
 mod withdrawal;
 
 /// Datagrams one [`Mdns::tick`] may ingest before handing control back.
