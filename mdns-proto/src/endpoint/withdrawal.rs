@@ -870,11 +870,11 @@ where
           .map(|(k, _)| k);
         if let Some(k) = key {
           let removed = self.services.try_remove(k).is_some();
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if removed {
             self.stats.decr_services_active(1);
           }
-          #[cfg(not(feature = "stats"))]
+          #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
           let _ = removed;
         }
         out.extend(core::iter::once(handle));

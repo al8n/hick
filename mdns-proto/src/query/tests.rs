@@ -1469,7 +1469,7 @@ fn retry_budget_exhaustion_retires_the_query() {
 ///      (verified via the Stats snapshot when the `stats` feature is on).
 #[test]
 fn duplicate_question_exhaustion_produces_timeout_and_correct_stats() {
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   use std::sync::Arc;
 
   let handle = QueryHandle::from_raw(0);
@@ -1486,9 +1486,9 @@ fn duplicate_question_exhaustion_produces_timeout_and_correct_stats() {
   );
 
   // Wire up a Stats instance so we can inspect the gauges/counters.
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   let stats: Arc<hick_trace::stats::Stats> = Arc::default();
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   {
     // Simulate what Endpoint::try_start_query does: bump active, attach stats.
     stats.queries_started(1);
@@ -1528,7 +1528,7 @@ fn duplicate_question_exhaustion_produces_timeout_and_correct_stats() {
   );
 
   // Verify stats are consistent (queries_active back to 0, queries_timeout = 1).
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   {
     let snap = stats.snapshot();
     assert_eq!(

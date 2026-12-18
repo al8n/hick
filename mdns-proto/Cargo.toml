@@ -12,7 +12,15 @@ categories = ["network-programming", "no-std", "embedded"]
 
 [features]
 default = ["std", "slab"]
-std = ["smol_str/std", "rand/std", "thiserror/std", "bytes/std"]
+std = [
+  "dep:smol_str",
+  "dep:rand",
+  "dep:bytes",
+  "smol_str?/std",
+  "rand?/std",
+  "bytes?/std",
+  "thiserror/std",
+]
 alloc = ["dep:smol_str", "dep:rand", "dep:bytes"]
 slab = ["dep:slab"]
 # `no-atomic`: the alloc tier for cores WITHOUT native atomic CAS (Cortex-M0+ /
@@ -20,7 +28,8 @@ slab = ["dep:slab"]
 # refcounted Name / rdata storage uses `portable_atomic_util::Arc` (cheap clone
 # via `portable-atomic` + a `critical-section` impl provided by the final
 # binary) instead of smol_str's `alloc::sync::Arc` + `bytes`. Mutually exclusive
-# with `alloc` / `std`; `stats` is not available on this tier.
+# with `alloc` without `std` (enforced by a `compile_error!` in `lib.rs`);
+# `stats` is not available on this tier.
 no-atomic = [
   "dep:portable-atomic",
   "dep:portable-atomic-util",
@@ -28,10 +37,11 @@ no-atomic = [
   "dep:rand",
 ]
 tracing = ["hick-trace/tracing"]
+stats = ["hick-trace/stats"]
 metrics = ["std", "stats", "hick-trace/metrics"]
-stats = ["hick-trace/stats", "alloc"]
 
-test-no-panic = []
+test-no-panic = ["std"]
+test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
 thiserror.workspace = true

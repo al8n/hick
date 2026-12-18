@@ -59,7 +59,7 @@ where
       spec.unicast_response(),
       timeout_deadline,
     );
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     q.set_stats(self.stats.clone());
     if let Some(m) = spec.max_answers() {
       q.set_max_answers(m);
@@ -77,7 +77,7 @@ where
       txid,
       "try_start_query: query started"
     );
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     {
       self.stats.queries_started(1);
       self.stats.incr_queries_active(1);
@@ -355,7 +355,7 @@ where
     // `Query::terminate` already performed both adjustments; do nothing here to
     // avoid double-counting.  This maintains the invariant:
     //   queries_started == queries_done + queries_timeout + queries_active
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     if let Some(q) = self.queries.get(key)
       && !q.is_done()
     {

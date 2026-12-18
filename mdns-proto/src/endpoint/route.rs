@@ -733,7 +733,7 @@ where
             "next_service_conflict: relinquished-history host match dropped — no \
              instance role to fall through to"
           );
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           self.endpoint.stats.relinquished_host_conflicts_suppressed(1);
           continue;
         }

@@ -118,7 +118,7 @@ impl CollectedAnswer {
 /// that contract in full.
 pub struct Query<I, AN, EV> {
   handle: QueryHandle,
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: Option<std::sync::Arc<hick_trace::stats::Stats>>,
   qname: Name,
   qtype: ResourceType,
@@ -230,7 +230,7 @@ where
   ) -> Self {
     Self {
       handle,
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
       qname,
       qtype,
@@ -321,13 +321,13 @@ where
   /// `Endpoint::try_start_query` so that all per-query counters accumulate into
   /// the endpoint-level stats. Before this is called, stats bumps are no-ops
   /// (the field is `None`).
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   pub(crate) fn set_stats(&mut self, stats: std::sync::Arc<hick_trace::stats::Stats>) {
     self.stats = Some(stats);
   }
 
   /// Borrow the stats handle if one has been attached.
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   #[inline]
   fn stat(&self) -> Option<&hick_trace::stats::Stats> {
     self.stats.as_deref()
@@ -578,7 +578,7 @@ where
             seq = new_seq,
             "query: answer collected"
           );
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             s.answers_collected(1);
           }
@@ -623,7 +623,7 @@ where
     let _ = self.pending_updates.insert(update);
     self.next_deadline = None;
     self.timeout_deadline = None;
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     if let Some(s) = self.stat() {
       match update {
         QueryUpdate::Timeout => s.queries_timeout(1),

@@ -316,7 +316,7 @@ where
         self.config.re_announce(),
         &self.flood,
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       s.set_stats(self.stats.clone());
       s
     };
@@ -363,7 +363,7 @@ where
       handle = handle.raw(),
       "try_register_service: service registered"
     );
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     {
       self.stats.services_registered(1);
       self.stats.incr_services_active(1);
@@ -1038,7 +1038,7 @@ where
         self.retain_relinquished(records, multicast, now);
       }
     }
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     if removed {
       self.stats.decr_services_active(1);
     }

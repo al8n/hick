@@ -53,7 +53,7 @@ fn len_and_is_empty_track_entry_count() {
   assert_eq!(cache.len(), 1);
 }
 
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn cache_insert_and_eviction_bump_stats() {
   use std::sync::Arc;
@@ -596,7 +596,7 @@ fn fallible_pool_capacity_error_triggers_reactive_eviction() {
   let mut c: Cache<Instant, crate::pool::FixedPool<CacheEntry<Instant>, 2>> =
     Cache::with_max_entries(100);
   // Attach stats so the reactive-eviction counter bump is exercised too.
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   c.set_stats(std::sync::Arc::new(hick_trace::stats::Stats::default()));
   let now = Instant::now();
   let name = Name::try_from_str("host.local.").unwrap();
