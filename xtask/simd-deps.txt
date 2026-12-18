@@ -1,0 +1,3 @@
+# External dependencies whose own `unsafe` puts a library crate in the
+# sanitizer and valgrind gate set, one package name per line.
+# See `xtask/src/unsafe_check.rs` for the rules.

@@ -163,4 +163,31 @@ cfg_heap! {
     Endpoint, EndpointEventEntry, FamilyDebt, Provenance, Received, RouteEvents, ServiceRoute,
     WithdrawalToken, WithdrawalTransmit,
   };
+
+  /// Internal wire canonicalization forwarders for fuzz targets.
+  ///
+  /// Hidden from the documented surface and exempt from semver.
+  #[doc(hidden)]
+  pub mod __fuzz_internals {
+    use crate::{
+      error::ParseError,
+      wire::{RdataForm, Ref},
+    };
+
+    /// Appends RFC 6762 §8.2 `AS_SENT` decompressed RDATA for `rec` to `out`.
+    pub fn write_canonical_rdata_as_sent(
+      rec: &Ref<'_>,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<(), ParseError> {
+      rec.write_canonical_rdata(RdataForm::AS_SENT, out)
+    }
+
+    /// Appends RFC 6762 §16 `FOLDED` case-folded canonical RDATA for `rec` to `out`.
+    pub fn write_canonical_rdata_folded(
+      rec: &Ref<'_>,
+      out: &mut std::vec::Vec<u8>,
+    ) -> Result<(), ParseError> {
+      rec.write_canonical_rdata(RdataForm::FOLDED, out)
+    }
+  }
 }

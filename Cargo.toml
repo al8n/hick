@@ -1,5 +1,5 @@
 [workspace]
-members = ["hick", "hick-trace", "mdns-proto", "hick-onlink", "hick-udp", "hick-reactor", "hick-compio", "hick-mio", "hick-smoltcp", "hick-embassy"]
+members = ["hick", "hick-trace", "mdns-proto", "hick-onlink", "hick-udp", "hick-reactor", "hick-compio", "hick-mio", "hick-smoltcp", "hick-embassy", "xtask"]
 resolver = "3"
 
 [workspace.dependencies]
