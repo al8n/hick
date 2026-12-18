@@ -16,17 +16,17 @@ on:
   push:
     branches: [main]
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   pull_request:
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   workflow_dispatch:
 

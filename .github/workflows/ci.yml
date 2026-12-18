@@ -4,17 +4,17 @@ on:
   push:
     branches: [main, refactor/sansio]
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   pull_request:
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   workflow_dispatch:
   # Monthly run catches toolchain / dependency drift even with no pushes.
@@ -65,6 +65,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace --all-targets
+      - run: cargo test -p xtask --no-fail-fast
 
   # Native compile coverage on the other two tier-1 host families so the
   # platform `cfg`s (Apple `target_vendor`, Windows) and the `hick-udp/build.rs`
@@ -967,23 +968,82 @@ jobs:
           cargo miri setup --target aarch64-linux-android
           cargo miri test --target aarch64-linux-android -p hick-compio --lib --no-fail-fast -- socket::unix:: --skip from_std
 
-  bloat-panic-scan:
+  # Link-time panic-freedom proof: `no-panic` fails the release + fat-LTO link
+  # if any reachable panic landing pad survives optimisation in a shimmed wire
+  # primitive. Three parts keep the proof non-vacuous:
+  #   1. `xtask shim-check` verifies every shim call passes opaque `black_box`
+  #      inputs, consumes its answer, and links a defined function symbol;
+  #   2. the release + fat-LTO test binary links and runs every real shim;
+  #   3. the must-fail `lie_check` builds `test-no-panic-lie` and requires
+  #      `no-panic`'s own link error naming `shim_lie`.
+  no-panic:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: no-panic shim structure and instantiation — written opaque, and actually linked
+        run: cargo run -p xtask -- shim-check
+      - name: no-panic link-time verification — mdns-proto (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p mdns-proto --release --features test-no-panic --test no_panic
+      - name: no-panic lie-check — mdns-proto link proof must not be vacuous (MUST FAIL)
+        run: |
+          lie_check() {
+            local crate="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            ! env "$@" cargo test -p "$crate" --release --features test-no-panic-lie \
+              --test no_panic >"$log" 2>&1 || {
+              echo "::error::$crate's lie-check BUILT — its no-panic link proof is vacuous"
+              exit 1
+            }
+            grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
+              echo "::error::$crate's lie-check failed to build, but not with no-panic's link error"
+              cat "$log"
+              exit 1
+            }
+            echo "$crate: lie-check refused to link, for the right reason"
+          }
+
+          lie_check mdns-proto CARGO_PROFILE_RELEASE_LTO=fat
+
+  # Bounded cargo-fuzz smoke run across every `mdns-proto` fuzz target under
+  # AddressSanitizer, seeded from committed deterministic corpora.
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            mdns-proto/fuzz
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-bloat
-      - name: Build optimized
-        run: cargo build -p mdns-proto --release --all-features
-      - name: Scan release symbols for panic landing pads
+          tool: cargo-fuzz
+      - name: Fuzz all targets — mdns-proto (bounded smoke)
+        working-directory: mdns-proto
+        # Pinned to gnu: recent cargo-fuzz defaults to musl on Linux where ASan
+        # is incompatible with statically linked libc. Writable corpus directory
+        # comes first so committed seed vectors stay untouched.
         run: |
-          if cargo bloat --release -n 0 -p mdns-proto 2>&1 | grep -E 'core::panicking::(panic|panic_fmt|panic_bounds_check)' ; then
-            echo "::error::Release binary contains panic-landing-pad symbols. mdns-proto must be panic-free."
-            exit 1
-          fi
+          for target in $(cargo fuzz list); do
+            if [ -d "fuzz/seeds/$target" ]; then
+              mkdir -p "fuzz/corpus/$target"
+              cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            else
+              cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=100000 -max_total_time=120
+            fi
+          done
 
   # Multi-platform coverage lives in its own workflow (`coverage.yml`): it runs
   # cargo-llvm-cov on a Linux/macOS/Windows matrix plus a linux-musl leg and

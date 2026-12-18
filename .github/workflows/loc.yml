@@ -5,20 +5,18 @@ on:
     branches:
       - main
     paths-ignore:
-      - "README.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.md"
-      - "**.txt"
-      - "art"
+      - "README.md"
+      - "**/CHANGELOG.md"
+      - "art/**"
   pull_request:
     paths-ignore:
-      - "README.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.md"
-      - "**.txt"
-      - "art"
+      - "README.md"
+      - "**/CHANGELOG.md"
+      - "art/**"
   workflow_dispatch:
 
 jobs:
