@@ -564,9 +564,11 @@ fn intra_doc_links(root: &Path, report: &mut Report) -> Result<(), Error> {
   let members = workspace_members(root)?;
   let output = Command::new("cargo")
     .current_dir(root)
+    .env("CARGO_TERM_COLOR", "never")
     .env("RUSTDOCFLAGS", PRIVATE_DOC_RUSTDOCFLAGS)
     .args([
       "doc",
+      "--color=never",
       "--workspace",
       "--all-features",
       "--no-deps",

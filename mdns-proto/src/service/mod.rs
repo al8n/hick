@@ -3455,7 +3455,7 @@ where
   /// as a LIST, and dropping members would hand the comparator a list the peer
   /// never proposed; the fold already answers "identical lists" with "no
   /// conflict". Host records have the same rule with a documented
-  /// exception — see [`Service::host_record_is_ours`], where a link-local
+  /// exception — see `Service::host_record_is_ours`, where a link-local
   /// address is scope-ambiguous and is surfaced rather than screened.
   ///
   /// # The §8 conflict matrix

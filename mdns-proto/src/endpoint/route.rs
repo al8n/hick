@@ -298,7 +298,7 @@ where
   /// requires the Authority Section to carry "*all* the records and proposed
   /// rdata being probed for uniqueness", so it is the sender's complete
   /// proposal, and narrowing it by the sender's own QTYPE compares a list that
-  /// host never made — see [`question_is_about`].
+  /// host never made — see [`matching::question_is_about`].
   ///
   /// # One predicate, one home
   ///
