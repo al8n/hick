@@ -57,7 +57,8 @@ impl<'a> Ref<'a> {
 
     // type (2) + class (2) + ttl (4) + rdlength (2) = 10 bytes
     let hdr = message
-      .get(after_name..after_name.saturating_add(10))
+      .get(after_name..)
+      .and_then(|rest| rest.first_chunk::<10>())
       .ok_or_else(|| {
         ParseError::BufferTooShort(BufferTooShortDetail::new(
           10,
@@ -65,49 +66,13 @@ impl<'a> Ref<'a> {
           message.len().saturating_sub(after_name),
         ))
       })?;
-
-    let rtype_arr: &[u8; 2] = hdr.first_chunk::<2>().ok_or_else(|| {
-      ParseError::BufferTooShort(BufferTooShortDetail::new(2, after_name, hdr.len()))
-    })?;
-    let rtype = ResourceType::from_u16(u16::from_be_bytes(*rtype_arr));
-
-    let rclass_raw_arr: &[u8; 2] = hdr
-      .get(2..4)
-      .and_then(|s| s.first_chunk::<2>())
-      .ok_or_else(|| {
-        ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          after_name.saturating_add(2),
-          hdr.len(),
-        ))
-      })?;
-    let rclass_raw = u16::from_be_bytes(*rclass_raw_arr);
+    let [t0, t1, c0, c1, ttl0, ttl1, ttl2, ttl3, l0, l1] = *hdr;
+    let rtype = ResourceType::from_u16(u16::from_be_bytes([t0, t1]));
+    let rclass_raw = u16::from_be_bytes([c0, c1]);
     let cache_flush = (rclass_raw & CACHE_FLUSH_BIT) != 0;
     let rclass = ResourceClass::from_u16(rclass_raw);
-
-    let ttl_arr: &[u8; 4] = hdr
-      .get(4..8)
-      .and_then(|s| s.first_chunk::<4>())
-      .ok_or_else(|| {
-        ParseError::BufferTooShort(BufferTooShortDetail::new(
-          4,
-          after_name.saturating_add(4),
-          hdr.len(),
-        ))
-      })?;
-    let ttl = u32::from_be_bytes(*ttl_arr);
-
-    let rdlen_arr: &[u8; 2] = hdr
-      .get(8..10)
-      .and_then(|s| s.first_chunk::<2>())
-      .ok_or_else(|| {
-        ParseError::BufferTooShort(BufferTooShortDetail::new(
-          2,
-          after_name.saturating_add(8),
-          hdr.len(),
-        ))
-      })?;
-    let rdlen = u16::from_be_bytes(*rdlen_arr);
+    let ttl = u32::from_be_bytes([ttl0, ttl1, ttl2, ttl3]);
+    let rdlen = u16::from_be_bytes([l0, l1]);
 
     let rdata_start = after_name.saturating_add(10);
     let rdata_end = rdata_start.saturating_add(rdlen as usize);

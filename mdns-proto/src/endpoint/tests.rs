@@ -9101,7 +9101,7 @@ fn registration_rejects_a_root_service_type() {
   assert!(
     matches!(
       &err,
-      RegisterServiceError::ServiceTypeIsRoot(instance) if instance.as_str() == "printer"
+      RegisterServiceError::ServiceTypeIsRoot(instance) if instance.as_str() == "printer."
     ),
     "expected ServiceTypeIsRoot, got {err:?}"
   );
