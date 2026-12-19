@@ -295,6 +295,7 @@ pub(crate) fn write_canonical_wire_name(name_str: &str, out: &mut std::vec::Vec<
       continue;
     }
     let len = label.len().min(63);
+    // Clamped to <= 63 above, so truncation to `u8` is impossible.
     #[allow(clippy::cast_possible_truncation)]
     out.push(len as u8);
     for &b in label.as_bytes().iter().take(63) {
@@ -398,11 +399,8 @@ impl ProposalFold {
 /// `service::tests` assert what a peer's records COMPARE AS, and a fixture that
 /// re-derived those bytes itself would be asserting its own arithmetic rather
 /// than the decoder's.
-// The only consumer is `service::tests`, which is gated on `std` + `slab`; under
-// a `cargo hack --each-feature` leg such as `--no-default-features --features
-// alloc` this module still compiles for test but that consumer does not exist.
-#[allow(dead_code)]
-#[cfg(test)]
+// Gated to match `service/tests`, its only consumer.
+#[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
 pub(crate) fn tiebreak_bytes_for_fixture(
   record: &crate::wire::Ref<'_>,
   out: &mut std::vec::Vec<u8>,

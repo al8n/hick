@@ -14,10 +14,8 @@ use crate::{
 pub(crate) mod rfc {
   use super::Duration;
   /// Maximum initial-probe random wait (RFC §8.1).
-  #[allow(dead_code)]
   pub const INITIAL_PROBE_WAIT_MAX_MS: u32 = 250;
   /// Inter-probe interval (RFC §8.1).
-  #[allow(dead_code)]
   pub const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
   /// RFC 6762 §8.2: a host that LOSES the simultaneous-probe tiebreak "defers to
@@ -29,15 +27,10 @@ pub(crate) mod rfc {
   /// packet on the network (maybe from the host itself), then when it retries
   /// its probing in one second, its probes will go unanswered, and it will
   /// successfully claim the name."
-  // Like its neighbours: the only reader is the `Service` state machine, which
-  // no-default-features does not compile.
-  #[allow(dead_code)]
   pub const TIEBREAK_DEFER_WAIT: Duration = Duration::from_secs(1);
   /// First announce delay after probing (RFC §8.3).
-  #[allow(dead_code)]
   pub const FIRST_ANNOUNCE_DELAY: Duration = Duration::from_secs(0);
   /// Inter-announce interval (RFC §8.3 — at least 1 s).
-  #[allow(dead_code)]
   pub const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 }
 
@@ -50,7 +43,8 @@ pub(crate) mod rfc {
 /// before sending the first probe packet" — so it belongs to a sequence that has
 /// put NO probe on any wire yet. Re-arming a probe the wire has already carried
 /// is [`probe_retry_deadline`]'s job instead.
-#[allow(clippy::arithmetic_side_effects, dead_code)]
+// Divisor is the non-zero constant `INITIAL_PROBE_WAIT_MAX_MS + 1` (251).
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn probe_deadline<I: Instant, R: Rng>(
   now: I,
   probe_count: u8,
@@ -80,13 +74,11 @@ pub(crate) fn probe_deadline<I: Instant, R: Rng>(
 /// it, so the spacing stays legal at whatever egress boundary that driver can
 /// observe ([`Transmit::min_family_gap`](crate::Transmit::min_family_gap)); the
 /// schedule is fixed here so the obligation is not one the driver has to absorb.
-#[allow(dead_code)]
 pub(crate) fn probe_retry_deadline<I: Instant>(now: I) -> Option<I> {
   now.checked_add_duration(rfc::PROBE_INTERVAL)
 }
 
 /// Compute the next announce deadline.
-#[allow(dead_code)]
 pub(crate) fn announce_deadline<I: Instant>(now: I, announce_count: u8) -> Option<I> {
   let wait = if announce_count == 0 {
     rfc::FIRST_ANNOUNCE_DELAY
@@ -105,7 +97,8 @@ const MAX_PARTIAL_ANNOUNCE_SHIFT: u32 = 6;
 ///
 /// Shared by [`re_announce_deadline`] and [`partial_announce_deadline`] so the
 /// cadence and the ladder cap that must never exceed it cannot drift apart.
-#[allow(clippy::integer_division, dead_code)]
+// Integer division by constant 100 computes the 80% TTL floor intentionally.
+#[allow(clippy::integer_division)]
 pub(crate) fn periodic_refresh_secs(ttl_secs: u32) -> u64 {
   u64::from(ttl_secs).saturating_mul(80) / 100
 }
@@ -158,7 +151,8 @@ pub(crate) fn periodic_refresh_secs(ttl_secs: u32) -> u64 {
 /// retired there entirely and the per-family refresh schedule governs alone, which
 /// is the same rate limit the cap was imposing and enforces it per link instead of
 /// per round.
-#[allow(clippy::arithmetic_side_effects, dead_code)]
+// Shift count is bounded by `.min(6)` so `1u64 << shift` never overflows.
+#[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn partial_announce_deadline<I: Instant>(
   now: I,
   streak: u8,
@@ -203,7 +197,6 @@ pub(crate) fn partial_announce_deadline<I: Instant>(
 /// That cap holds for the whole of one failure because the bound is spent ONCE per
 /// stretch, not once per phase: [`FamilyPatience::stalled`] records that it has
 /// been spent, and only the family's own delivery hands it back.
-#[allow(dead_code)]
 pub(crate) const MAX_PARTIAL_ROUNDS: u8 = 2;
 
 /// One address family's standing on the datagram the producer is currently
@@ -215,7 +208,6 @@ pub(crate) const MAX_PARTIAL_ROUNDS: u8 = 2;
 /// need opposite answers. The alternating pair is being served in full, one
 /// family per round; the dead one is not being served at all.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(crate) struct FamilyPatience {
   /// Consecutive rounds in which this family was obligated, still owed the
   /// current datagram, and missed it — reset by its own delivery, by the phase
@@ -289,7 +281,6 @@ pub(crate) struct FamilyPatience {
 
 impl FamilyPatience {
   /// Whether this family may still drive the per-family refresh schedule.
-  #[allow(dead_code)]
   pub(crate) const fn in_good_standing(&self) -> bool {
     !self.stalled
   }
@@ -309,7 +300,6 @@ impl FamilyPatience {
 ///
 /// The interval is [`re_announce_deadline`]'s, so the periodic cadence and the
 /// per-family deadline that must not exceed it cannot drift apart.
-#[allow(dead_code)]
 pub(crate) fn stalest_refresh_due<I: Instant>(
   last_delivered: &[Option<I>; 2],
   patience: &[FamilyPatience; 2],
@@ -344,7 +334,6 @@ pub(crate) fn stalest_refresh_due<I: Instant>(
 /// family is overdue, not a licence to re-announce continuously. Flooring at
 /// `now + ANNOUNCE_INTERVAL` turns "overdue" into "next round, one second out" and
 /// makes a permanently-past deadline unrepresentable.
-#[allow(dead_code)]
 pub(crate) fn compose_announce_deadline<I: Instant>(
   now: I,
   base: Option<I>,
@@ -365,7 +354,6 @@ pub(crate) fn compose_announce_deadline<I: Instant>(
 /// per-family patience ([`FamilyPatience`]) has been applied to the driver's
 /// honest [`TransmitDelivery`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[allow(dead_code)]
 pub(crate) enum PhaseAdvance {
   /// Every obligated family accepted the datagram, in THIS round. Advance the
   /// phase and take the full credit a delivery earns.
@@ -391,14 +379,13 @@ pub(crate) enum PhaseAdvance {
 
 impl PhaseAdvance {
   /// Whether the phase moves on this confirm.
-  #[allow(dead_code)]
+  #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   pub(crate) const fn advances(self) -> bool {
     matches!(self, Self::Delivered | Self::Covered | Self::Excused)
   }
 
   /// Whether the phase moves WITHOUT a single datagram having been confirmed by
   /// every obligated family — the shape that earns the advance and nothing else.
-  #[allow(dead_code)]
   pub(crate) const fn advances_without_delivery(self) -> bool {
     matches!(self, Self::Covered | Self::Excused)
   }
@@ -439,7 +426,6 @@ impl PhaseAdvance {
 /// make advancement harder, so it cannot reintroduce the silence hazard; a silent
 /// round still SETS nothing, which is what keeps coverage — and therefore a phase
 /// — unreachable from silence.
-#[allow(dead_code)]
 pub(crate) fn classify_advance(
   patience: &mut [FamilyPatience; 2],
   delivery: TransmitDelivery,
@@ -512,7 +498,6 @@ pub(crate) fn classify_advance(
 /// unsolicited response every tick, which §8.3 forbids outright. Registration
 /// rejects those TTLs ([`crate::constants::MIN_SERVICE_TTL_SECS`]); this floor is
 /// what keeps a future TTL path from reintroducing the zero interval behind it.
-#[allow(dead_code)]
 pub(crate) fn re_announce_deadline<I: Instant>(now: I, ttl_secs: u32) -> Option<I> {
   let secs = periodic_refresh_secs(ttl_secs).max(rfc::ANNOUNCE_INTERVAL.as_secs());
   now.checked_add_duration(Duration::from_secs(secs))

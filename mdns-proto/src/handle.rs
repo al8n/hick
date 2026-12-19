@@ -17,15 +17,15 @@ pub struct ServiceHandle(u32);
 impl ServiceHandle {
   /// Constructs a handle from a raw `u32`. Intended for internal crate use
   /// (e.g. rebuilding a handle from persisted state).
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn from_raw(raw: u32) -> Self {
     Self(raw)
   }
 
   /// Returns the raw `u32` representation. Stable across releases for the
   /// purpose of equality / hashing only.
-  #[inline(always)]
+  #[inline]
   pub const fn raw(self) -> u32 {
     self.0
   }
@@ -38,14 +38,14 @@ pub struct QueryHandle(u32);
 
 impl QueryHandle {
   /// Constructs a handle from a raw `u32`. Crate-internal.
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn from_raw(raw: u32) -> Self {
     Self(raw)
   }
 
   /// Returns the raw `u32` representation.
-  #[inline(always)]
+  #[inline]
   pub const fn raw(self) -> u32 {
     self.0
   }

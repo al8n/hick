@@ -11,11 +11,9 @@ cfg_heap! {
   // point of `routing_over_approximates_what_the_fold_adjudicates`.
   pub(crate) mod proposal;
   mod respond;
+  pub(crate) mod schedule;
 }
-pub(crate) mod schedule;
 mod state;
-
-cfg_heap! {}
 
 cfg_heap! {
   /// A single observed known-answer hint. §7.1 suppression checks each
@@ -139,19 +137,21 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  // Re-exported for `endpoint` (`EmittedRecords`, `write_goodbye`, etc.) and `service/tests`.
   #[allow(unused_imports)]
   pub(crate) use respond::{
     EmittedRecords, INSTANCE_CANONICAL_RTYPES, RecordSection, canonical_rdata_forms,
     instance_rtype_exposed, matches_transmitted_rdata_form, multicast_dst, transmitted_envelope,
     transmitted_rdata_forms, write_goodbye,
   };
+  // Re-exported for `query` (`FamilyPatience`, `PhaseAdvance`, `classify_advance`) and `service/tests`.
+  #[allow(unused_imports)]
+  pub(crate) use schedule::{
+    FamilyPatience, MAX_PARTIAL_ROUNDS, PhaseAdvance, announce_deadline, classify_advance,
+    compose_announce_deadline, partial_announce_deadline, probe_deadline, probe_retry_deadline,
+    re_announce_deadline, stalest_refresh_due,
+  };
 }
-#[allow(unused_imports)]
-pub(crate) use schedule::{
-  FamilyPatience, MAX_PARTIAL_ROUNDS, PhaseAdvance, announce_deadline, classify_advance,
-  compose_announce_deadline, partial_announce_deadline, probe_deadline, probe_retry_deadline,
-  re_announce_deadline, stalest_refresh_due,
-};
 pub use state::ServiceState;
 
 cfg_heap! {
@@ -198,7 +198,7 @@ cfg_heap! {
   impl<'a> NamesInUse<'a> {
     /// Every instance name this endpoint holds EXCEPT the renaming service's own
     /// — a route never collides with itself.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn new(names: &'a [crate::Name]) -> Self {
       Self { names }
     }
@@ -226,7 +226,7 @@ cfg_heap! {
     /// How many names must be stepped over at worst. Each rename attempt yields
     /// a distinct suffix, so one more attempt than this always reaches a free
     /// name — which is what makes the search terminate without a magic bound.
-    #[inline(always)]
+    #[inline]
     fn len(&self) -> usize {
       self.names.len()
     }
@@ -395,6 +395,7 @@ cfg_heap! {
   /// and `probes_tx` / `announcements_tx` mean "confirmed delivered by every
   /// obligated link" — neither of which says anything about which generation the
   /// datagram belonged to.
+  // `Response(u64)` payload is only read when the `stats` counter feature is enabled.
   #[cfg_attr(not(all(feature = "stats", any(feature = "alloc", feature = "std"))), allow(dead_code))]
   #[derive(Debug, Clone, Copy, Eq, PartialEq)]
   enum StaleWireFact {
@@ -1036,7 +1037,7 @@ cfg_heap! {
     /// Wrap the fact together with the service it is a fact ABOUT.
     /// Crate-internal: [`Service::has_fully_announced`] is the sole caller, which
     /// is what makes the type unforgeable outside this crate.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn new(handle: ServiceHandle, fully_announced: bool) -> Self {
       Self {
         handle,
@@ -1047,15 +1048,14 @@ cfg_heap! {
     /// The service this fact is about — the [`Service`] that minted it. The
     /// endpoint routes on this instead of a caller-supplied handle, so the fact
     /// and its subject cannot be separated.
-    #[inline(always)]
-    #[allow(dead_code)]
+    #[inline]
     pub(crate) const fn handle(self) -> ServiceHandle {
       self.handle
     }
 
     /// Whether a complete announcement of the service's current instance name has
     /// reached every obligated link.
-    #[inline(always)]
+    #[inline]
     pub const fn get(self) -> bool {
       self.fully_announced
     }
@@ -1414,7 +1414,6 @@ where
   /// set registered while the limit is in force does not get to start at §8.1's
   /// ordinary 0-250 ms delay — that is the bypass a per-record-set counter could
   /// not close, since a fresh `Service` always began with an empty history.
-  #[allow(dead_code)]
   pub(crate) fn try_new(
     handle: ServiceHandle,
     records: ServiceRecords,
@@ -1581,22 +1580,22 @@ where
   }
 
   /// Returns the handle assigned at registration.
-  #[inline(always)]
+  #[inline]
   pub const fn handle(&self) -> ServiceHandle {
     self.handle
   }
   /// Returns the current state.
-  #[inline(always)]
+  #[inline]
   pub const fn state(&self) -> ServiceState {
     self.state
   }
   /// Returns the canonical name of this service.
-  #[inline(always)]
+  #[inline]
   pub fn name(&self) -> &crate::Name {
     self.records.instance()
   }
   /// Returns the records this service advertises.
-  #[inline(always)]
+  #[inline]
   pub const fn records(&self) -> &ServiceRecords {
     &self.records
   }
@@ -1614,7 +1613,7 @@ where
   ///
   /// also requires the service to actually carry host A/AAAA — an
   /// address-less service advertises no host records and so owns none.
-  #[inline(always)]
+  #[inline]
   pub fn advertises_host(&self) -> bool {
     // per-address ownership is non-empty ONLY if we confirmed-emitted at
     // least one host address, which in turn requires the service to carry one —
@@ -1633,7 +1632,7 @@ where
   /// [`Self::has_fully_announced`], which requires EVERY obligated link to have
   /// heard a complete announcement. See that method for why substituting this one
   /// there is unsound, and why the fact is handed out wrapped so it cannot be.
-  #[inline(always)]
+  #[inline]
   pub fn advertises_instance(&self) -> bool {
     self.goodbye.any_instance()
   }
@@ -1665,7 +1664,7 @@ where
   /// between calls and cannot be paired with another service's handle at all.
   ///
   /// Reset by a §9 conflict rename: the new name has announced nothing.
-  #[inline(always)]
+  #[inline]
   pub const fn has_fully_announced(&self) -> FullyAnnounced {
     FullyAnnounced::new(self.handle, self.fully_announced)
   }
@@ -3378,7 +3377,7 @@ where
   ///
   /// It is the §8.1 defeat latch and nothing else: a §8.2 loss re-probes the
   /// SAME name and a §9 revert re-verifies it, so neither needs a free one.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn rename_imminent(&self) -> bool {
     self.probe_defeated
   }
@@ -4536,6 +4535,7 @@ where
   /// [`Self::poll_transmit`] for the full contract; debug builds assert it, and
   /// the lifecycle queue refuses to accept an entry under a live token in
   /// release.
+  // Random jitter modulo uses non-zero constants; deadline arithmetic uses `checked_add_duration`.
   #[allow(clippy::arithmetic_side_effects)]
   pub(crate) fn handle_timeout(
     &mut self,

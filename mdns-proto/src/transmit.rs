@@ -74,7 +74,7 @@ pub struct Transmit {
 
 impl Transmit {
   /// Creates a new transmit descriptor.
-  #[inline(always)]
+  #[inline]
   pub const fn new(
     dst: SocketAddr,
     src_ip: Option<IpAddr>,
@@ -92,20 +92,20 @@ impl Transmit {
   }
 
   /// Destination socket address (typically the mDNS multicast group).
-  #[inline(always)]
+  #[inline]
   pub const fn dst(&self) -> SocketAddr {
     self.dst
   }
 
   /// Source local IP, if the proto needs the caller to bind a specific
   /// interface for this send.
-  #[inline(always)]
+  #[inline]
   pub const fn src_ip(&self) -> Option<IpAddr> {
     self.src_ip
   }
 
   /// Number of bytes written into the caller-supplied buffer.
-  #[inline(always)]
+  #[inline]
   pub const fn size(&self) -> usize {
     self.size
   }
@@ -113,7 +113,7 @@ impl Transmit {
   /// Whether the core will re-arm this datagram until every obligated link
   /// accepts it, and therefore what a permanent send failure means for the
   /// producer. See [`TransmitObligation`].
-  #[inline(always)]
+  #[inline]
   pub const fn obligation(&self) -> TransmitObligation {
     self.obligation
   }
@@ -179,7 +179,7 @@ impl Transmit {
   /// waiting for the gate to open, and it has no way to report the deferral as an
   /// absent link even if it wanted to. The core re-arms losslessly, and the gate
   /// is open by the time the re-armed datagram is due.
-  #[inline(always)]
+  #[inline]
   pub const fn min_family_gap(&self) -> Duration {
     self.min_family_gap
   }
@@ -368,7 +368,7 @@ pub enum FamilyAttempt<I> {
 
 impl<I> FamilyAttempt<I> {
   /// Canonical lowercase slug, for a driver's own tracing.
-  #[inline(always)]
+  #[inline]
   pub const fn as_str(&self) -> &'static str {
     match self {
       Self::Accepted { .. } => "accepted",
@@ -399,8 +399,8 @@ impl<I> FamilyAttempt<I> {
   /// "and there is no point re-arming it" is a different question, answered by
   /// [`Self::undeliverable`] and weighed against the datagram's
   /// [`TransmitObligation`].
-  #[inline(always)]
-  #[allow(dead_code)]
+  #[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn delivery(&self) -> FamilyDelivery {
     match self {
       Self::Accepted { .. } => FamilyDelivery::Delivered,
@@ -411,13 +411,11 @@ impl<I> FamilyAttempt<I> {
 }
 
 /// The core-side half: the projection, the anchor fold, and the retirement
-/// predicate. `#[allow(dead_code)]` per item because the bare no-heap tier
-/// compiles the VOCABULARY but no state machine to read it with — the same
-/// reason `service::schedule` carries the attribute.
-#[allow(dead_code)]
+/// predicate.
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 impl<I: Instant> FamilyAttempt<I> {
   /// This family's acceptance instant, if it accepted.
-  #[inline(always)]
+  #[inline]
   const fn accepted_at(&self) -> Option<I> {
     match self {
       Self::Accepted { at } => Some(*at),
@@ -426,7 +424,8 @@ impl<I: Instant> FamilyAttempt<I> {
   }
 
   /// The core's per-family confirm, projected from one round's pair of attempts.
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn project(v4: Self, v6: Self) -> TransmitDelivery {
     TransmitDelivery::new(v4.delivery(), v6.delivery())
   }
@@ -445,7 +444,7 @@ impl<I: Instant> FamilyAttempt<I> {
   /// `fallback` is the driver's own instant for a round that reached no wire:
   /// there is no acceptance to anchor, so the re-arm is spaced from the attempt.
   /// The core reads no clock, so it cannot supply one itself.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn anchor(v4: Self, v6: Self, fallback: I) -> I {
     match (v4.accepted_at(), v6.accepted_at()) {
       (Some(a), Some(b)) => {
@@ -490,7 +489,7 @@ impl<I: Instant> FamilyAttempt<I> {
   /// question, and the querier re-asks — apart from a producer that can never
   /// make progress. The confirm weighs the two and answers with
   /// [`TransmitConfirm::retire_producer`].
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn undeliverable(v4: Self, v6: Self) -> bool {
     let mut any_permanent = false;
     // A `const fn` cannot iterate an array of a generic type here, so the pair is
@@ -528,11 +527,11 @@ pub struct TransmitConfirm {
 impl TransmitConfirm {
   /// Neither delivered nor retiring: the confirm resolved no commit token (the
   /// producer had none pending, or is already finished).
-  #[allow(dead_code)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   pub(crate) const NOTHING: Self = Self::new(false, false);
 
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(any_delivered: bool, retire_producer: bool) -> Self {
     Self {
       any_delivered,
@@ -549,7 +548,7 @@ impl TransmitConfirm {
   /// turns on — that one is
   /// [`Service::has_fully_announced`](crate::Service::has_fully_announced), which
   /// has no public constructor precisely so the substitution cannot compile.
-  #[inline(always)]
+  #[inline]
   pub const fn any_delivered(self) -> bool {
     self.any_delivered
   }
@@ -574,7 +573,7 @@ impl TransmitConfirm {
   /// What "retire" means is the driver's own: surface the terminal the caller
   /// can act on, stop driving the producer, and let the endpoint's withdrawal
   /// release the name.
-  #[inline(always)]
+  #[inline]
   pub const fn retire_producer(self) -> bool {
     self.retire_producer
   }
@@ -596,7 +595,7 @@ impl TransmitConfirm {
 /// crate: a driver able to name a `FamilyDelivery` is a driver able to launder
 /// one outcome into another, which is the whole class of defect the
 /// [`FamilyAttempt`] vocabulary exists to make unrepresentable.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, derive_more::Display)]
 #[display("{}", self.as_str())]
 pub(crate) enum FamilyDelivery {
@@ -610,10 +609,10 @@ pub(crate) enum FamilyDelivery {
   Missed,
 }
 
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 impl FamilyDelivery {
   /// Canonical lowercase slug for this result.
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn as_str(&self) -> &'static str {
     match self {
       Self::Unobligated => "unobligated",
@@ -651,7 +650,7 @@ cfg_heap! {
     /// THE inbound family question. A multicast datagram travels back over a
     /// socket of its own family, so this is what says which of our transmissions
     /// could possibly be an echo of it.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn of(src: core::net::SocketAddr) -> Self {
       match src {
         core::net::SocketAddr::V4(_) => Self::V4,
@@ -660,7 +659,7 @@ cfg_heap! {
     }
 
     /// This family's half of a `[v4, v6]` pair.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pick<T: Copy>(self, pair: [T; 2]) -> T {
       let [v4, v6] = pair;
       match self {
@@ -671,7 +670,7 @@ cfg_heap! {
 
     /// This family's half of a `[v4, v6]` pair, by reference — for the pairs whose
     /// members are not `Copy`.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn pick_ref<T>(self, pair: &[T; 2]) -> &T {
       let [v4, v6] = pair;
       match self {
@@ -806,6 +805,7 @@ cfg_heap! {
 ///   delivery latches the records the datagram carried, for every family. That is
 ///   the conservative direction — it can only make a withdrawal retract more than
 ///   strictly necessary — and splitting it per family would risk the opposite.
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TransmitDelivery {
   /// Indexed `[v4, v6]`. Private so the shape stays an implementation detail while
@@ -814,10 +814,10 @@ pub(crate) struct TransmitDelivery {
   families: [FamilyDelivery; 2],
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 impl TransmitDelivery {
   /// Report what each family did with this datagram.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn new(v4: FamilyDelivery, v6: FamilyDelivery) -> Self {
     Self { families: [v4, v6] }
   }
@@ -826,7 +826,7 @@ impl TransmitDelivery {
   /// reads the pair through [`Self::families`], and only the projection tests
   /// name one side of it.
   #[cfg(test)]
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn v4(&self) -> FamilyDelivery {
     self.families[0]
   }
@@ -835,7 +835,7 @@ impl TransmitDelivery {
   /// reads the pair through [`Self::families`], and only the projection tests
   /// name one side of it.
   #[cfg(test)]
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn v6(&self) -> FamilyDelivery {
     self.families[1]
   }
@@ -845,7 +845,7 @@ impl TransmitDelivery {
   ///
   /// This is the goodbye-ownership fact (RFC 6762 §10.1): ownership latches iff
   /// this is `true`.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn any_delivered(&self) -> bool {
     matches!(self.families[0], FamilyDelivery::Delivered)
       || matches!(self.families[1], FamilyDelivery::Delivered)
@@ -857,20 +857,21 @@ impl TransmitDelivery {
   /// This is the lifecycle fact: the §8.1 probe sequence, the §8.3 announcement
   /// phase, and the §5.2 query retry budget advance iff this is `true`, or iff
   /// every family that missed has already spent the core's patience.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn all_delivered(&self) -> bool {
     self.any_delivered() && !self.any_missed()
   }
 
   /// At least one obligated family did NOT accept the datagram.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn any_missed(&self) -> bool {
     matches!(self.families[0], FamilyDelivery::Missed)
       || matches!(self.families[1], FamilyDelivery::Missed)
   }
 
   /// The per-family results in index order, for the core's own per-family state.
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn families(&self) -> &[FamilyDelivery; 2] {
     &self.families
   }
@@ -882,7 +883,8 @@ impl TransmitDelivery {
   /// carried it, so "we advertised this record" is a per-family fact and
   /// collapsing it loses the only evidence that says an IPv6 arrival cannot be
   /// an echo of an IPv4-only transmission.
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn delivered_on(&self) -> [bool; 2] {
     [
       matches!(self.families[0], FamilyDelivery::Delivered),
@@ -905,7 +907,6 @@ pub(crate) const V6: usize = 1;
 /// Terse fixtures for the in-crate tests, which drive thousands of confirms and
 /// mostly care about the delivery SHAPE rather than which family carried what.
 #[cfg(test)]
-#[allow(dead_code)]
 impl TransmitDelivery {
   /// Both families obligated, both delivered.
   pub(crate) const ALL: Self = Self::new(FamilyDelivery::Delivered, FamilyDelivery::Delivered);
@@ -927,6 +928,7 @@ impl TransmitDelivery {
   /// absence is a missing socket, so no fixture can accidentally prove a datagram
   /// undeliverable or trip the retirement decision. Tests that are about the
   /// projection, the anchor fold, or retirement build their attempts explicitly.
+  #[cfg(all(any(feature = "alloc", feature = "std"), feature = "slab"))]
   pub(crate) const fn as_attempts<I: Instant>(self, at: I) -> (FamilyAttempt<I>, FamilyAttempt<I>) {
     const fn one<I: Instant>(d: FamilyDelivery, at: I) -> FamilyAttempt<I> {
       match d {
