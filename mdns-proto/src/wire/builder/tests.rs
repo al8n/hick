@@ -578,9 +578,10 @@ fn header_accessor_dotted_edge_cases_and_wire_name_fast_path() {
   assert_eq!(b.header().question_count(), 1);
   let _ = b.finish().unwrap();
 
-  // Overlong (>255 wire bytes) dotted name containing a literal backslash.
+  // Overlong (>255 wire bytes: 5 * 61 + 7 = 312) dotted name with literal `\`.
   let long_label = "a\\".repeat(30); // 60 bytes per label
-  let overlong = std::format!("{long_label}.{long_label}.{long_label}.{long_label}.local.");
+  let overlong =
+    std::format!("{long_label}.{long_label}.{long_label}.{long_label}.{long_label}.local.");
   let mut labels = [&[][..]; dns_proto::MAX_LABELS];
   assert!(matches!(
     crate::wire::collect_dotted_labels(&overlong, &mut labels),
