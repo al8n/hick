@@ -311,8 +311,10 @@ where
       // record in the same packet would consume the marker and the
       // subsequent IN cache_flush would be downgraded to non-flush,
       // leaving stale IN siblings alive past the §10.2 grace window.
-      let mut flushed_in_packet: std::vec::Vec<(Name, ResourceType, ResourceClass)> =
-        std::vec::Vec::new();
+      // Reuse per-packet cache-flush tracking scratch across datagrams so
+      // steady-state receives perform zero heap allocation.
+      self.flushed_scratch.clear();
+      self.flushed_names.clear();
       // process the ANSWER section AND the ADDITIONAL section
       // together. Standard DNS-SD responders carry the SRV/TXT/A/AAAA that
       // accompany a PTR answer in the Additional section (RFC 6763 §12); a
@@ -376,65 +378,53 @@ where
         if !populate_cache || !is_response {
           continue;
         }
-        // Build an owned Name directly from the wire label sequence. Bails
+        // Format the canonical lowercase FQDN directly on the stack. Bails
         // (drops the record) on a malformed label, non-UTF-8 bytes — DNS-SD
-        // names are UTF-8 (RFC 6763 §4.1) — or a length violation. Avoids the
-        // throwaway presentation `String` the old loop assembled, and unlike a
-        // `byte as char` join never Latin-1-mangles a multi-byte UTF-8 label.
-        let name = match Name::from_wire_labels(r.name().labels()) {
-          Some(n) => n,
-          None => continue,
-        };
-        // cache rdata in canonical, case-FOLDED,
-        // decompressed wire form. The cache's identity test (dedup, TTL=0
-        // goodbye removal, cache-flush sibling clamp) compares raw rdata bytes,
-        // so a PTR/SRV/NSEC stored with one compression pointer — or one case —
-        // would never match the same logical record re-encoded differently in a
-        // refresh or goodbye, leaving stale entries until TTL (and letting case
-        // variants bloat the bounded cache). Canonicalizing + case-folding both
-        // the stored and incoming bytes makes those comparisons encoding- and
-        // case-independent (the cache never surfaces rdata for display). A
-        // malformed / over-length name-bearing record is dropped, not cached.
-        let rdata = match crate::wire::canonical_rdata_folded(&r) {
-          Ok(v) => v,
-          Err(_) => continue,
+        // names are UTF-8 (RFC 6763 §4.1) — or a length violation. Owned `Name`
+        // storage is allocated only on a cache miss inside `try_insert_ref`.
+        let mut name_buf = [0u8; crate::constants::MAX_NAME_BYTES];
+        let Some(name_str) = Name::format_wire_labels_into(r.name().labels(), &mut name_buf) else {
+          continue;
         };
         let ttl = core::time::Duration::from_secs(u64::from(r.ttl()));
-
-        // dedup cache-flush within this packet.  Only the FIRST
-        // positive-TTL record per `(name, rtype)` with the cache-flush
-        // bit triggers eviction of pre-existing entries; subsequent
-        // records of the same RRSet insert with cache_flush=false so
-        // they land alongside the first.
-        //
-        // TTL=0 records must NOT consume the per-packet flush
-        // marker.  `Cache::try_insert` handles `ttl == 0` (goodbye /
-        // deletion) BEFORE its cache-flush branch — it removes only
-        // the exact rdata and performs no RRSet eviction.  If a TTL=0
-        // record set `flushed_in_packet[(name, rtype)]`, a subsequent
-        // positive-TTL cache_flush record for the same RRSet would be
-        // downgraded to `cache_flush=false`, leaving older siblings
-        // stale until expiry.  Gate on `ttl != 0`.
         let rtype = r.rtype();
         // Split the wire CLASS field via `mdns_class()` so bit 15 (RFC 6762
         // §10.2 cache-flush) is separated from the base 15-bit RR class.
         let mc = r.mdns_class();
         let rclass = mc.class();
-        // per-packet flush dedup keys on (name, rtype, rclass),
-        // not just (name, rtype) — otherwise a class-A flush record in
-        // the same packet would suppress a class-B flush record for
-        // the same name/type.
-        let do_flush = mc.high_bit()
-          && r.ttl() != 0
-          && !flushed_in_packet
-            .iter()
-            .any(|(n, t, c)| n.as_str() == name.as_str() && *t == rtype && *c == rclass);
-        let _ = self
-          .cache
-          .try_insert(name.clone(), rtype, rclass, rdata, ttl, now, do_flush);
-        if do_flush {
-          flushed_in_packet.push((name, rtype, rclass));
-        }
+
+        // cache rdata in canonical, case-FOLDED, decompressed wire form on the
+        // stack so steady-state dedup refreshes, TTL=0 goodbyes, and cache-flush
+        // clamps allocate zero bytes on the heap. A malformed / over-length
+        // name-bearing record is dropped, not cached.
+        let _ = crate::wire::with_canonical_rdata(
+          &r,
+          crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+          |rdata| {
+            // dedup cache-flush within this packet.  Only the FIRST
+            // positive-TTL record per `(name, rtype, rclass)` with the
+            // cache-flush bit triggers eviction of pre-existing entries;
+            // subsequent records of the same RRSet insert with
+            // cache_flush=false so they land alongside the first. TTL=0
+            // records must NOT consume the per-packet flush marker.
+            let do_flush = mc.high_bit()
+              && r.ttl() != 0
+              && !self.flushed_scratch.iter().any(|&(start, end, t, c)| {
+                t == rtype
+                  && c == rclass
+                  && self.flushed_names.get(start..end) == Some(name_str.as_bytes())
+              });
+            let _ = self
+              .cache
+              .try_insert_ref(name_str, rtype, rclass, rdata, ttl, now, do_flush);
+            if do_flush {
+              let start = self.flushed_names.len();
+              self.flushed_names.extend_from_slice(name_str.as_bytes());
+              let end = self.flushed_names.len();
+              self.flushed_scratch.push((start, end, rtype, rclass));
+            }
+          },
+        );
       }
     }
 

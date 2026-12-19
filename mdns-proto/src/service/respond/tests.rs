@@ -1294,3 +1294,45 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
     }
   }
 }
+
+#[test]
+fn zero_alloc_canonical_matchers_agree_with_allocated_forms() {
+  let mut large_txt_records = dual_stack_records();
+  // Exceed CANONICAL_FORM_STACK_CAP (512 B) to exercise the heap fallback in `matches_txt_form`.
+  let seg = std::vec![b'x'; 200];
+  large_txt_records.add_txt_segment(seg.clone());
+  large_txt_records.add_txt_segment(seg.clone());
+  large_txt_records.add_txt_segment(seg);
+
+  for recs in [
+    dual_stack_records(),
+    same_name_records(),
+    same_name_v4_only_records(),
+    large_txt_records,
+  ] {
+    for rtype in [
+      ResourceType::Srv,
+      ResourceType::Txt,
+      ResourceType::Nsec,
+      ResourceType::A,
+      ResourceType::Aaaa,
+      ResourceType::Ptr,
+    ] {
+      let canonical = super::canonical_rdata_forms(&recs, rtype);
+      let transmitted = super::transmitted_rdata_forms(&recs, rtype);
+      assert_eq!(
+        super::has_instance_canonical_form(rtype),
+        !canonical.is_empty()
+      );
+      for form in &canonical {
+        assert!(super::matches_canonical_rdata_form(&recs, rtype, form));
+        assert_eq!(
+          super::matches_transmitted_rdata_form(&recs, rtype, form),
+          transmitted.contains(form)
+        );
+      }
+      assert!(!super::matches_canonical_rdata_form(&recs, rtype, &[0xff]));
+      assert!(!super::matches_transmitted_rdata_form(&recs, rtype, &[0xff]));
+    }
+  }
+}

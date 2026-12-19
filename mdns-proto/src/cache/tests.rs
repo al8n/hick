@@ -664,3 +664,273 @@ fn fallible_pool_capacity_error_triggers_reactive_eviction() {
     "the newly inserted entry must be present after the retry"
   );
 }
+
+// ── CacheIndex: forced collisions, duplicates, backward-shift, wrap-around ──
+
+#[test]
+fn cache_index_forced_collisions_duplicates_and_wraparound() {
+  let mut idx = CacheIndex::new();
+  // Empty fast paths must be harmless no-ops.
+  assert!(!idx.remove(42, 0));
+  assert_eq!(idx.find_key(42, |_| true), None);
+
+  // Use a reference list of `(hash, key)` pairs so we can verify exact parity
+  // after every mutation. Pick hashes that force:
+  // - exact hash duplicates (multi-record RRsets sharing one hash);
+  // - distinct hashes landing on the SAME home bucket (`h & 15 == 15`), forcing
+  //   wrap-around past slot 15 -> 0 -> 1 -> 2;
+  // - adjacent buckets (`14`, `15`, `0`, `1`) colliding into one contiguous cluster.
+  let mut model: std::vec::Vec<(u64, usize)> = std::vec::Vec::new();
+  let check_parity = |idx: &CacheIndex, model: &[(u64, usize)]| {
+    assert_eq!(idx.len, model.len());
+    let mut distinct_hashes: std::vec::Vec<u64> = model.iter().map(|&(h, _)| h).collect();
+    distinct_hashes.sort_unstable();
+    distinct_hashes.dedup();
+    // Also probe an absent hash landing in the middle of the cluster.
+    distinct_hashes.push(0xdead_beef_0000_000f);
+    for h in distinct_hashes {
+      let mut got = std::vec::Vec::new();
+      idx.for_each_key(h, |k| got.push(k));
+      got.sort_unstable();
+      let mut want: std::vec::Vec<usize> = model
+        .iter()
+        .filter(|&&(mh, _)| mh == h)
+        .map(|&(_, mk)| mk)
+        .collect();
+      want.sort_unstable();
+      assert_eq!(got, want, "bucket parity mismatch for hash {h:#x}");
+      for &k in &want {
+        assert_eq!(
+          idx.find_key(h, |cand| cand == k),
+          Some(k),
+          "lost key {k} for hash {h:#x}"
+        );
+      }
+    }
+  };
+
+  let pairs: [(u64, usize); 11] = [
+    (15, 100),      // home 15
+    (15, 101),      // duplicate hash 15 (multi-record RRset)
+    (15, 102),      // third record at hash 15 (wraps to 1)
+    (15 + 16, 200), // distinct hash, same home bucket 15!
+    (15 + 32, 201), // distinct hash, same home bucket 15!
+    (0, 300),       // home 0 (displaced by wrap-around cluster!)
+    (0, 301),       // duplicate hash 0
+    (14, 400),      // home 14 (precedes 15)
+    (14 + 16, 401), // home 14 collision
+    (1, 500),       // home 1 (displaced by cluster!)
+    (2, 600),       // home 2
+  ];
+  for &(h, k) in &pairs {
+    idx.insert(h, k);
+    model.push((h, k));
+    check_parity(&idx, &model);
+  }
+  assert_eq!(idx.slots.len(), MIN_INDEX_CAP);
+
+  // Removing a missing key from an occupied cluster must return false and leave
+  // every live entry intact.
+  assert!(!idx.remove(15, 9999));
+  check_parity(&idx, &model);
+
+  // Delete entries from the front, middle, and wrap boundary of the cluster in
+  // adversarial order, verifying zero lost entries after each backward-shift.
+  let delete_order = [
+    (15, 100),
+    (14, 400),
+    (0, 300),
+    (15 + 16, 200),
+    (15, 102),
+    (1, 500),
+  ];
+  for (h, k) in delete_order {
+    assert!(idx.remove(h, k));
+    model.retain(|&(mh, mk)| !(mh == h && mk == k));
+    check_parity(&idx, &model);
+  }
+
+  // Trigger a rehash (grow past 75% load of 16 -> 32 -> 64) with mixed
+  // colliding and duplicate hashes, then clear and reinsert while verifying
+  // backing slot capacity is retained across clear.
+  for i in 0usize..30 {
+    let h = ((i % 7) as u64) | (((i / 7) as u64) << 8);
+    let k = 1000 + i;
+    idx.insert(h, k);
+    model.push((h, k));
+  }
+  check_parity(&idx, &model);
+  let cap_after_grow = idx.slots.len();
+  assert!(cap_after_grow >= 64);
+
+  idx.clear();
+  model.clear();
+  assert_eq!(idx.len, 0);
+  assert_eq!(
+    idx.slots.len(),
+    cap_after_grow,
+    "clear must retain slot table capacity across sweeps"
+  );
+  check_parity(&idx, &model);
+
+  for &(h, k) in &pairs {
+    idx.insert(h, k);
+    model.push((h, k));
+  }
+  check_parity(&idx, &model);
+  assert_eq!(
+    idx.slots.len(),
+    cap_after_grow,
+    "reinsert within warmed capacity must not reallocate"
+  );
+}
+
+#[test]
+fn cache_index_parity_across_rrsets_flush_goodbye_evict_and_sweep() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(24);
+  let base = Instant::now();
+
+  let assert_linear_parity = |c: &Cache<Instant, slab::Slab<CacheEntry<Instant>>>| {
+    let mut keys: std::vec::Vec<(Name, ResourceType, ResourceClass)> = c
+      .entries
+      .iter()
+      .map(|(_, e)| (e.name().clone(), e.rtype(), e.rclass()))
+      .collect();
+    keys.push((
+      Name::try_from_str("absent.local.").unwrap(),
+      ResourceType::A,
+      ResourceClass::In,
+    ));
+    for (name, rt, rc) in keys {
+      let linear_count = c
+        .entries
+        .iter()
+        .filter(|(_, e)| e.name() == &name && e.rtype() == rt && e.rclass() == rc)
+        .count();
+      assert_eq!(c.count_matching(&name, rt, rc), linear_count);
+      assert_eq!(c.contains(&name, rt, rc), linear_count > 0);
+    }
+    let linear_min = c.entries.iter().map(|(_, e)| e.expires_at()).min();
+    assert_eq!(c.next_expiration(), linear_min);
+  };
+
+  // Multi-record RRsets sharing `(name, rtype, rclass)` + multiple classes/types.
+  for host_i in 0u8..6 {
+    let host = std::format!("h{host_i}.local.");
+    for addr_i in 0u8..3 {
+      let ttl = Duration::from_secs(10 + u64::from(host_i) * 10 + u64::from(addr_i) * 5);
+      c.try_insert_ref(
+        &host,
+        ResourceType::A,
+        ResourceClass::In,
+        &[192, 0, 2, host_i * 10 + addr_i],
+        ttl,
+        base,
+        false,
+      )
+      .unwrap();
+    }
+  }
+  assert_eq!(c.len(), 18);
+  assert_linear_parity(&c);
+
+  // Dedup refresh raising the soonest expiry (marks min_expiry dirty -> exact recompute).
+  c.try_insert_ref(
+    "h0.local.",
+    ResourceType::A,
+    ResourceClass::In,
+    &[192, 0, 2, 0],
+    Duration::from_secs(500),
+    base,
+    false,
+  )
+  .unwrap();
+  assert_linear_parity(&c);
+
+  // Dedup refresh lowering an expiry below the current minimum.
+  c.try_insert_ref(
+    "h5.local.",
+    ResourceType::A,
+    ResourceClass::In,
+    &[192, 0, 2, 50],
+    Duration::from_secs(3),
+    base,
+    false,
+  )
+  .unwrap();
+  assert_linear_parity(&c);
+
+  // Sweep BEFORE min_expiry must be an O(1) no-op.
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(1)), 0);
+  assert_linear_parity(&c);
+
+  // TTL=0 goodbye shortens a long entry to `t1 + 1s`.
+  let t1 = base + Duration::from_secs(2);
+  c.try_insert_ref(
+    "h0.local.",
+    ResourceType::A,
+    ResourceClass::In,
+    &[192, 0, 2, 0],
+    Duration::ZERO,
+    t1,
+    false,
+  )
+  .unwrap();
+  assert_linear_parity(&c);
+
+  // Cache-flush after grace window clamps older siblings of `h1.local.`.
+  c.try_insert_ref(
+    "h1.local.",
+    ResourceType::A,
+    ResourceClass::In,
+    &[192, 0, 2, 99],
+    Duration::from_secs(120),
+    t1,
+    true,
+  )
+  .unwrap();
+  assert_linear_parity(&c);
+
+  // Insert past max_entries=24 to trigger proactive eviction + index removal.
+  for extra in 0u8..10 {
+    let host = std::format!("extra{extra}.local.");
+    c.try_insert_ref(
+      &host,
+      ResourceType::Txt,
+      ResourceClass::In,
+      &[1, extra],
+      Duration::from_secs(60),
+      t1,
+      false,
+    )
+    .unwrap();
+    assert_linear_parity(&c);
+  }
+  assert_eq!(c.len(), 24);
+
+  // Partial sweep (removes clamped + short entries), then full sweep to empty.
+  let swept_partial = c.sweep_expired(base + Duration::from_secs(25));
+  assert!(swept_partial > 0);
+  assert_linear_parity(&c);
+
+  let swept_rest = c.sweep_expired(base + Duration::from_secs(1000));
+  assert!(swept_rest > 0);
+  assert!(c.is_empty());
+  assert_eq!(c.next_expiration(), None);
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(2000)), 0);
+  assert_linear_parity(&c);
+
+  // Reinsert after sweeping to empty works cleanly with the retained index.
+  c.try_insert_ref(
+    "reborn.local.",
+    ResourceType::A,
+    ResourceClass::In,
+    &[10, 0, 0, 1],
+    Duration::from_secs(30),
+    base,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+  assert_linear_parity(&c);
+}

@@ -93,9 +93,230 @@ impl<I: Instant> CacheEntry<I> {
 /// Default maximum number of cache entries before eviction kicks in.
 const DEFAULT_MAX_ENTRIES: usize = 1024;
 
+/// Minimum power-of-two slot table capacity for [`CacheIndex`].
+const MIN_INDEX_CAP: usize = 16;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum IndexSlot {
+  Empty,
+  Occupied { hash: u64, key: usize },
+}
+
+/// Deterministic FNV-1a + SplitMix64 hash of the canonical `(name, rtype, rclass)`
+/// cache identity.
+///
+/// The index is strictly a hint: every lookup verifies full `(name, rtype, rclass)`
+/// equality against the live [`CacheEntry`] in the backing pool.
+#[inline]
+fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
+  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+  for &b in name.as_bytes() {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  let tag = (u64::from(rtype.to_u16()) << 16) | u64::from(rclass.to_u16());
+  h ^= tag;
+  h = h.wrapping_mul(0x0100_0000_01b3);
+  // SplitMix64 finalizer for uniform bit dispersion across low table-mask bits.
+  h ^= h >> 30;
+  h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  h ^= h >> 27;
+  h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+  h ^ (h >> 31)
+}
+
+/// Open-addressed secondary index mapping `(name, rtype, rclass)` hashes to
+/// backing pool keys, with backward-shift deletion and capacity retention across
+/// sweeps.
+///
+/// Multiple pool entries may share the same `(name, rtype, rclass)` (multi-record
+/// RRsets) or collide in hash; each live entry occupies one distinct slot in the
+/// contiguous probe run starting at its home bucket `(hash as usize) & mask`.
+struct CacheIndex {
+  slots: std::vec::Vec<IndexSlot>,
+  len: usize,
+}
+
+impl CacheIndex {
+  const fn new() -> Self {
+    Self {
+      slots: std::vec::Vec::new(),
+      len: 0,
+    }
+  }
+
+  #[inline]
+  fn home_slot(hash: u64, mask: usize) -> usize {
+    // Low bits of the 64-bit hash modulo the power-of-two table mask; truncation
+    // on 32-bit targets is intentional.
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = hash as usize;
+    raw & mask
+  }
+
+  fn insert(&mut self, hash: u64, key: usize) {
+    let cap = self.slots.len();
+    let next_len = self.len.saturating_add(1);
+    // Keep load factor <= 75% so at least 25% of slots stay empty and probe runs
+    // remain O(1) expected length.
+    if cap == 0 || next_len.saturating_mul(4) > cap.saturating_mul(3) {
+      let new_cap = if cap == 0 {
+        MIN_INDEX_CAP
+      } else {
+        cap.saturating_mul(2)
+      };
+      self.rehash(new_cap);
+    }
+    if self.insert_into_table(hash, key) {
+      self.len = self.len.saturating_add(1);
+    }
+  }
+
+  fn insert_into_table(&mut self, hash: u64, key: usize) -> bool {
+    let cap = self.slots.len();
+    if cap == 0 {
+      return false;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut idx = Self::home_slot(hash, mask);
+    for _ in 0..cap {
+      if let Some(slot) = self.slots.get_mut(idx)
+        && matches!(*slot, IndexSlot::Empty)
+      {
+        *slot = IndexSlot::Occupied { hash, key };
+        return true;
+      }
+      idx = idx.wrapping_add(1) & mask;
+    }
+    false
+  }
+
+  fn rehash(&mut self, new_cap: usize) {
+    let new_cap = new_cap.max(MIN_INDEX_CAP).next_power_of_two();
+    let old = core::mem::replace(&mut self.slots, std::vec![IndexSlot::Empty; new_cap]);
+    self.len = 0;
+    for slot in old {
+      if let IndexSlot::Occupied { hash, key } = slot
+        && self.insert_into_table(hash, key)
+      {
+        self.len = self.len.saturating_add(1);
+      }
+    }
+  }
+
+  fn remove(&mut self, hash: u64, key: usize) -> bool {
+    let cap = self.slots.len();
+    if cap == 0 || self.len == 0 {
+      return false;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut hole = Self::home_slot(hash, mask);
+    let mut found = false;
+    for _ in 0..cap {
+      match self.slots.get(hole).copied() {
+        Some(IndexSlot::Empty) | None => return false,
+        Some(IndexSlot::Occupied { hash: sh, key: sk }) if sh == hash && sk == key => {
+          found = true;
+          break;
+        }
+        Some(IndexSlot::Occupied { .. }) => {
+          hole = hole.wrapping_add(1) & mask;
+        }
+      }
+    }
+    if !found {
+      return false;
+    }
+    if let Some(slot) = self.slots.get_mut(hole) {
+      *slot = IndexSlot::Empty;
+    }
+    self.len = self.len.saturating_sub(1);
+
+    // Backward-shift displaced entries in the remainder of this probe cluster so
+    // every surviving entry (including hash collisions and duplicate RRset keys)
+    // stays in a contiguous non-empty run from its home bucket without tombstones.
+    let mut cursor = hole.wrapping_add(1) & mask;
+    for _ in 0..cap {
+      let (ch, ck) = match self.slots.get(cursor).copied() {
+        Some(IndexSlot::Occupied { hash: ch, key: ck }) => (ch, ck),
+        _ => break,
+      };
+      let ideal = Self::home_slot(ch, mask);
+      let dist_hole = hole.wrapping_sub(ideal) & mask;
+      let dist_cursor = cursor.wrapping_sub(ideal) & mask;
+      if dist_hole < dist_cursor {
+        if let Some(dst) = self.slots.get_mut(hole) {
+          *dst = IndexSlot::Occupied { hash: ch, key: ck };
+        }
+        if let Some(src) = self.slots.get_mut(cursor) {
+          *src = IndexSlot::Empty;
+        }
+        hole = cursor;
+      }
+      cursor = cursor.wrapping_add(1) & mask;
+    }
+    true
+  }
+
+  fn clear(&mut self) {
+    self.slots.fill(IndexSlot::Empty);
+    self.len = 0;
+  }
+
+  fn find_key(&self, hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    let cap = self.slots.len();
+    if cap == 0 || self.len == 0 {
+      return None;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut idx = Self::home_slot(hash, mask);
+    for _ in 0..cap {
+      match self.slots.get(idx).copied() {
+        Some(IndexSlot::Empty) | None => return None,
+        Some(IndexSlot::Occupied { hash: sh, key }) => {
+          if sh == hash && pred(key) {
+            return Some(key);
+          }
+        }
+      }
+      idx = idx.wrapping_add(1) & mask;
+    }
+    None
+  }
+
+  fn for_each_key(&self, hash: u64, mut f: impl FnMut(usize)) {
+    let cap = self.slots.len();
+    if cap == 0 || self.len == 0 {
+      return;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut idx = Self::home_slot(hash, mask);
+    for _ in 0..cap {
+      match self.slots.get(idx).copied() {
+        Some(IndexSlot::Empty) | None => return,
+        Some(IndexSlot::Occupied { hash: sh, key }) => {
+          if sh == hash {
+            f(key);
+          }
+        }
+      }
+      idx = idx.wrapping_add(1) & mask;
+    }
+  }
+}
+
+enum LookupOutcome<I> {
+  Done(Option<usize>),
+  Insert { hash: u64, expires_at: I },
+}
+
 /// Passive record cache.
 pub struct Cache<I, P> {
   entries: P,
+  index: CacheIndex,
+  min_expiry: Option<I>,
+  min_expiry_dirty: bool,
+  scratch_keys: std::vec::Vec<usize>,
   max_entries: usize,
   _phantom: core::marker::PhantomData<I>,
   #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
@@ -111,6 +332,10 @@ where
   pub fn new() -> Self {
     Self {
       entries: P::new(),
+      index: CacheIndex::new(),
+      min_expiry: None,
+      min_expiry_dirty: false,
+      scratch_keys: std::vec::Vec::new(),
       max_entries: DEFAULT_MAX_ENTRIES,
       _phantom: core::marker::PhantomData,
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
@@ -127,6 +352,10 @@ where
   pub fn with_max_entries(max: usize) -> Self {
     Self {
       entries: P::new(),
+      index: CacheIndex::new(),
+      min_expiry: None,
+      min_expiry_dirty: false,
+      scratch_keys: std::vec::Vec::new(),
       max_entries: max,
       _phantom: core::marker::PhantomData,
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
@@ -170,6 +399,16 @@ where
     self.entries.len() == 0
   }
 
+  #[inline]
+  fn note_min_expiry_lower_bound(&mut self, candidate: I) {
+    if !self.min_expiry_dirty {
+      self.min_expiry = Some(match self.min_expiry {
+        Some(prev) if prev <= candidate => prev,
+        _ => candidate,
+      });
+    }
+  }
+
   /// Insert (or update / remove) a record observation.
   ///
   /// Semantics:
@@ -202,115 +441,157 @@ where
     now: I,
     cache_flush: bool,
   ) -> Result<Option<usize>, P::Error> {
-    // max_entries == 0 means caching is disabled.  Honour it on every
-    // insert path (including cache_flush, which would otherwise insert a fresh
-    // entry after evicting matching ones).  Returning Ok(None) keeps the
-    // existing "no entry was inserted" semantic (same as the TTL=0 branch).
     if self.max_entries == 0 {
-      // Still honour TTL=0 removals so a zero-cap cache stays consistent if a
-      // caller is shrinking max_entries dynamically — but no entry to remove
-      // here (the cache is empty by construction), so just bail.
       return Ok(None);
     }
     let rdata: RdataBuf = rdata.into();
+    match self.lookup_or_update(
+      name.as_str(),
+      rtype,
+      rclass,
+      rdata.as_ref(),
+      ttl,
+      now,
+      cache_flush,
+    ) {
+      LookupOutcome::Done(res) => Ok(res),
+      LookupOutcome::Insert { hash, expires_at } => {
+        self.insert_fresh(hash, CacheEntry::new(name, rtype, rclass, rdata, expires_at, now))
+      }
+    }
+  }
+
+  /// Borrowed counterpart of [`Self::try_insert`] taking a canonical lowercase
+  /// owner name `&str` and canonical folded RDATA `&[u8]`.
+  ///
+  /// Allocates an owned [`Name`] and [`RdataBuf`] only when inserting a new
+  /// cache entry; steady-state dedup refreshes, TTL=0 goodbyes, and cache-flush
+  /// clamps perform zero heap allocations.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn try_insert_ref(
+    &mut self,
+    name: &str,
+    rtype: ResourceType,
+    rclass: ResourceClass,
+    rdata: &[u8],
+    ttl: Duration,
+    now: I,
+    cache_flush: bool,
+  ) -> Result<Option<usize>, P::Error> {
+    if self.max_entries == 0 {
+      return Ok(None);
+    }
+    match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {
+      LookupOutcome::Done(res) => Ok(res),
+      LookupOutcome::Insert { hash, expires_at } => {
+        let owned_name = Name::from_canonical_str(name);
+        let owned_rdata = crate::backend::rdata_from_slice(rdata);
+        self.insert_fresh(
+          hash,
+          CacheEntry::new(owned_name, rtype, rclass, owned_rdata, expires_at, now),
+        )
+      }
+    }
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn lookup_or_update(
+    &mut self,
+    name: &str,
+    rtype: ResourceType,
+    rclass: ResourceClass,
+    rdata: &[u8],
+    ttl: Duration,
+    now: I,
+    cache_flush: bool,
+  ) -> LookupOutcome<I> {
+    let hash = hash_key(name, rtype, rclass);
+
     // TTL=0 → goodbye (RFC 6762 §10.1). Do NOT delete immediately: shorten the
-    // matching entry to expire in ONE SECOND. This gives any responder still
-    // using the record a window to rescue it (a positive-TTL re-announce before
-    // then refreshes it via the dedup path below), and bounds the disruption of
-    // an accidental or malicious on-link goodbye to a brief disappearance window
-    // rather than instant deletion. Only ever SHORTENS — never extends a sooner
-    // natural expiry. (mirrors the cache-flush deferred-expiry below.)
+    // matching entry to expire in ONE SECOND. Only ever SHORTENS — never extends
+    // a sooner natural expiry.
     if ttl == Duration::ZERO {
       if let Some(deadline) = now.checked_add_duration(Duration::from_secs(1)) {
-        let mut victim: Option<usize> = None;
-        for (key, entry) in self.entries.iter() {
-          if entry.rtype() == rtype
-            && entry.rclass() == rclass
-            && entry.name().as_str() == name.as_str()
-            && entry.rdata_slice() == rdata.as_ref()
-          {
-            victim = Some(key);
-            break;
-          }
-        }
+        let entries = &self.entries;
+        let victim = self.index.find_key(hash, |key| {
+          entries.get(key).is_some_and(|entry| {
+            entry.rtype() == rtype
+              && entry.rclass() == rclass
+              && entry.name().as_str() == name
+              && entry.rdata_slice() == rdata
+          })
+        });
         if let Some(key) = victim
           && let Some(entry) = self.entries.get_mut(key)
           && entry.expires_at() > deadline
         {
           entry.expires_at = deadline;
+          self.note_min_expiry_lower_bound(deadline);
         }
       }
-      return Ok(None);
+      return LookupOutcome::Done(None);
     }
 
-    // cache_flush=true → RFC 6762 §10.2: the sender is authoritative for
-    // records of this (name, rtype, rclass).  This implements the
-    // RFC-specified DEFERRED expiry: instead of immediately removing
-    // matching siblings, clamp their `expires_at` to `min(current,
-    // now + 1s)`.  Behaviour:
-    //   * Refresh bursts that re-announce missing siblings within 1s
-    //     update those siblings' received_at/expires_at via the dedup
-    //     path below — the clamp is undone.
-    //   * Siblings that are NOT re-announced expire naturally one
-    //     second later via the normal TTL sweep — callers have a 1s
-    //     window to observe them before they vanish.
-    //
-    // the "skip recent siblings" semantics still apply: entries
-    // received within the last second are left untouched (no clamp).
-    if cache_flush {
-      let one_sec_from_now = now.checked_add_duration(Duration::from_secs(1));
-      if let Some(deadline) = one_sec_from_now {
-        // Collect first to avoid mutable-while-iterating problems.
-        let mut to_clamp: std::vec::Vec<usize> = std::vec::Vec::new();
-        for (key, entry) in self.entries.iter() {
-          if entry.rtype() != rtype
-            || entry.rclass() != rclass
-            || entry.name().as_str() != name.as_str()
-          {
-            continue;
-          }
-          // grace: do not touch entries received within the last second.
-          let age = now.checked_duration_since(entry.received_at());
-          let recent = match age {
-            Some(d) => d < Duration::from_secs(1),
-            None => true, // received_at in the future — treat as recent
-          };
-          if recent || entry.rdata_slice() == rdata.as_ref() {
-            continue;
-          }
-          // Only clamp if it would shorten the deadline.
-          if entry.expires_at() > deadline {
-            to_clamp.push(key);
-          }
+    // cache_flush=true → RFC 6762 §10.2 deferred expiry: clamp older siblings
+    // matching `(name, rtype, rclass)` (and not the new rdata) to
+    // `min(current, now + 1s)`, skipping entries received within the last second.
+    if cache_flush && let Some(deadline) = now.checked_add_duration(Duration::from_secs(1)) {
+      self.scratch_keys.clear();
+      let entries = &self.entries;
+      let scratch = &mut self.scratch_keys;
+      self.index.for_each_key(hash, |key| {
+        let Some(entry) = entries.get(key) else {
+          return;
+        };
+        if entry.rtype() != rtype || entry.rclass() != rclass || entry.name().as_str() != name {
+          return;
         }
-        for key in to_clamp {
-          if let Some(entry) = self.entries.get_mut(key) {
-            entry.expires_at = deadline;
-          }
+        // grace: do not touch entries received within the last second.
+        let recent = match now.checked_duration_since(entry.received_at()) {
+          Some(d) => d < Duration::from_secs(1),
+          None => true, // received_at in the future — treat as recent
+        };
+        if recent || entry.rdata_slice() == rdata {
+          return;
+        }
+        if entry.expires_at() > deadline {
+          scratch.push(key);
+        }
+      });
+      let mut any_clamped = false;
+      while let Some(key) = self.scratch_keys.pop() {
+        if let Some(entry) = self.entries.get_mut(key) {
+          entry.expires_at = deadline;
+          any_clamped = true;
         }
       }
-      // Fall through to the dedup/insert path: the new record either
-      // refreshes an existing copy of itself or inserts fresh.
+      if any_clamped {
+        self.note_min_expiry_lower_bound(deadline);
+      }
     }
 
     let expires_at = now.checked_add_duration(ttl).unwrap_or(now);
 
     // Deduplicate: refresh the expiration of an existing matching entry.
-    let mut update_key: Option<usize> = None;
-    for (key, entry) in self.entries.iter() {
-      if entry.rtype() == rtype
-        && entry.rclass() == rclass
-        && entry.name().as_str() == name.as_str()
-        && entry.rdata_slice() == rdata.as_ref()
-      {
-        update_key = Some(key);
-        break;
-      }
-    }
+    let entries = &self.entries;
+    let update_key = self.index.find_key(hash, |key| {
+      entries.get(key).is_some_and(|entry| {
+        entry.rtype() == rtype
+          && entry.rclass() == rclass
+          && entry.name().as_str() == name
+          && entry.rdata_slice() == rdata
+      })
+    });
     if let Some(key) = update_key {
       if let Some(entry) = self.entries.get_mut(key) {
+        let old_exp = entry.expires_at;
         entry.expires_at = expires_at;
         entry.received_at = now;
+        if expires_at < old_exp {
+          self.note_min_expiry_lower_bound(expires_at);
+        } else if expires_at > old_exp && self.min_expiry == Some(old_exp) {
+          self.min_expiry_dirty = true;
+        }
       }
       trace!(
         target: "mdns_proto::cache",
@@ -322,13 +603,16 @@ where
         s.cache_refreshes(1);
         s.set_cache_size(self.entries.len() as u64);
       }
-      return Ok(Some(key));
+      return LookupOutcome::Done(Some(key));
     }
 
-    // Insert through the bounded helper (proactive cap eviction + reactive retry).
-    let result = self
-      .bounded_insert(CacheEntry::new(name, rtype, rclass, rdata, expires_at, now))
-      .map(Some);
+    LookupOutcome::Insert { hash, expires_at }
+  }
+
+  fn insert_fresh(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<Option<usize>, P::Error> {
+    let rtype = entry.rtype();
+    let _ = rtype;
+    let result = self.bounded_insert(hash, entry).map(Some);
     if result.is_ok() {
       trace!(
         target: "mdns_proto::cache",
@@ -344,81 +628,111 @@ where
     result
   }
 
-  /// Insert `entry` into the backing pool while respecting `max_entries`.
-  ///
-  /// Algorithm:
-  /// 1. Proactive eviction: if the pool is at or above `max_entries`, evict the
-  ///    soonest-expiring entry BEFORE attempting the insert.  This bounds memory
-  ///    usage even when the backing pool is infallible (e.g. `slab::Slab`).
-  /// 2. Attempt the insert.
-  /// 3. Reactive eviction + retry: if the pool returns a capacity error (e.g.
-  ///    a fixed-capacity fallible pool), evict the soonest-expiring entry
-  ///    and retry once.
-  fn bounded_insert(&mut self, entry: CacheEntry<I>) -> Result<usize, P::Error> {
-    // Step 1: proactive eviction when at or above the cap.
-    if self.entries.len() >= self.max_entries {
-      let mut victim: Option<(usize, I)> = None;
-      for (key, e) in self.entries.iter() {
-        let exp = e.expires_at();
-        if !matches!(victim, Some((_, prev_exp)) if prev_exp <= exp) {
+  /// Evict the soonest-expiring entry from both the backing pool and the
+  /// secondary index, keeping `min_expiry` exact via the second-soonest entry.
+  fn evict_soonest(&mut self, proactive: bool) {
+    let _ = proactive;
+    let mut victim: Option<(usize, I)> = None;
+    let mut second_exp: Option<I> = None;
+    for (key, e) in self.entries.iter() {
+      let exp = e.expires_at();
+      match victim {
+        None => victim = Some((key, exp)),
+        Some((_, vexp)) if exp < vexp => {
+          second_exp = Some(vexp);
           victim = Some((key, exp));
         }
+        Some(_) => {
+          if !matches!(second_exp, Some(s) if s <= exp) {
+            second_exp = Some(exp);
+          }
+        }
       }
-      if let Some((vk, _)) = victim {
-        self.entries.try_remove(vk);
+    }
+    if let Some((vk, _)) = victim {
+      if let Some(removed) = self.entries.try_remove(vk) {
+        let h = hash_key(removed.name().as_str(), removed.rtype(), removed.rclass());
+        self.index.remove(h, vk);
+      }
+      self.min_expiry = second_exp;
+      self.min_expiry_dirty = false;
+      if proactive {
         trace!(
           target: "mdns_proto::cache",
           "cache: proactive eviction (cap reached)"
         );
-        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        if let Some(s) = self.stat() {
-          s.cache_evictions(1);
-        }
+      } else {
+        trace!(
+          target: "mdns_proto::cache",
+          "cache: reactive eviction (pool capacity error)"
+        );
       }
-    }
-
-    // Step 2: attempt insert.
-    match self.entries.insert(entry.clone()) {
-      Ok(k) => Ok(k),
-      Err(_) => {
-        // Step 3: reactive eviction + single retry.
-        let mut victim: Option<(usize, I)> = None;
-        for (key, e) in self.entries.iter() {
-          let exp = e.expires_at();
-          if !matches!(victim, Some((_, prev_exp)) if prev_exp <= exp) {
-            victim = Some((key, exp));
-          }
-        }
-        if let Some((vk, _)) = victim {
-          self.entries.try_remove(vk);
-          trace!(
-            target: "mdns_proto::cache",
-            "cache: reactive eviction (pool capacity error)"
-          );
-          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-          if let Some(s) = self.stat() {
-            s.cache_evictions(1);
-          }
-        }
-        self.entries.insert(entry)
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      if let Some(s) = self.stat() {
+        s.cache_evictions(1);
       }
     }
   }
 
+  /// Insert `entry` into the backing pool while respecting `max_entries`
+  /// without cloning `entry`.
+  ///
+  /// Algorithm:
+  /// 1. Proactive eviction: if the pool is at or above `max_entries`, evict the
+  ///    soonest-expiring entry BEFORE inserting.
+  /// 2. Reactive eviction: if a fixed-capacity pool still has no vacant slot
+  ///    (capacity below `max_entries`), evict the soonest-expiring entry once
+  ///    before moving `entry` into the pool.
+  /// 3. Insert into the pool and secondary index and update `min_expiry`.
+  fn bounded_insert(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<usize, P::Error> {
+    if self.entries.len() >= self.max_entries {
+      self.evict_soonest(true);
+    }
+    if self.entries.vacant_key().is_err() {
+      self.evict_soonest(false);
+    }
+    let expires_at = entry.expires_at();
+    let key = self.entries.insert(entry)?;
+    self.index.insert(hash, key);
+    self.note_min_expiry_lower_bound(expires_at);
+    Ok(key)
+  }
+
   /// Sweep expired entries, returning how many were removed.
   pub fn sweep_expired(&mut self, now: I) -> usize {
-    let mut to_remove: std::vec::Vec<usize> = std::vec::Vec::new();
+    if !self.min_expiry_dirty {
+      match self.min_expiry {
+        None => return 0,
+        Some(min_exp) if min_exp > now => return 0,
+        Some(_) => {}
+      }
+    }
+    self.scratch_keys.clear();
+    let mut next_min: Option<I> = None;
     for (key, entry) in self.entries.iter() {
-      if entry.expires_at() <= now {
-        to_remove.push(key);
+      let exp = entry.expires_at();
+      if exp <= now {
+        self.scratch_keys.push(key);
+      } else if !matches!(next_min, Some(prev) if prev <= exp) {
+        next_min = Some(exp);
       }
     }
+    let clearing_all = self.scratch_keys.len() == self.entries.len();
     let mut removed = 0usize;
-    for key in to_remove {
-      if self.entries.try_remove(key).is_some() {
+    while let Some(key) = self.scratch_keys.pop() {
+      if let Some(entry) = self.entries.try_remove(key) {
         removed = removed.saturating_add(1);
+        if !clearing_all {
+          let h = hash_key(entry.name().as_str(), entry.rtype(), entry.rclass());
+          self.index.remove(h, key);
+        }
       }
     }
+    if clearing_all && removed > 0 {
+      self.index.clear();
+    }
+    self.min_expiry = next_min;
+    self.min_expiry_dirty = false;
     if removed > 0 {
       trace!(
         target: "mdns_proto::cache",
@@ -437,6 +751,9 @@ where
 
   /// Next deadline (soonest expiration), if any.
   pub fn next_expiration(&self) -> Option<I> {
+    if !self.min_expiry_dirty {
+      return self.min_expiry;
+    }
     let mut best: Option<I> = None;
     for (_, entry) in self.entries.iter() {
       let exp = entry.expires_at();
@@ -451,9 +768,15 @@ where
   /// Look up whether the cache contains a record matching
   /// `(name, rtype, rclass)`.  class is part of the cache key.
   pub fn contains(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> bool {
-    self.entries.iter().any(|(_, e)| {
-      e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
-    })
+    let hash = hash_key(name.as_str(), rtype, rclass);
+    self
+      .index
+      .find_key(hash, |key| {
+        self.entries.get(key).is_some_and(|e| {
+          e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
+        })
+      })
+      .is_some()
   }
 
   /// Count the number of cached entries matching `(name, rtype, rclass)`.
@@ -463,13 +786,16 @@ where
   /// check cannot tell you whether the full RRSet landed.  Use this for
   /// RRSet-coherency checks.
   pub fn count_matching(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> usize {
-    self
-      .entries
-      .iter()
-      .filter(|(_, e)| {
+    let hash = hash_key(name.as_str(), rtype, rclass);
+    let mut count = 0usize;
+    self.index.for_each_key(hash, |key| {
+      if self.entries.get(key).is_some_and(|e| {
         e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
-      })
-      .count()
+      }) {
+        count = count.saturating_add(1);
+      }
+    });
+    count
   }
 }
 

@@ -479,9 +479,7 @@ cfg_heap! {
       && crate::service::instance_rtype_exposed(emitted, r.rtype())
       && let Some(peer) = peer
     {
-      return crate::service::transmitted_rdata_forms(records, r.rtype())
-        .iter()
-        .any(|form| form.as_slice() == peer);
+      return crate::service::matches_transmitted_rdata_form(records, r.rtype(), peer);
     }
     false
   }
@@ -599,20 +597,34 @@ where
       family: crate::transmit::Family,
       section: crate::service::RecordSection,
     ) -> bool {
-      let folded = crate::wire::canonical_rdata_folded(r).ok();
-      let peer = folded.as_deref();
-      self
-        .withdrawals
-        .iter()
-        .any(|(_, w)| relinquished::asserts(&w.records, &w.multicast, r, peer, family, section))
-        || self.relinquished.iter().any(|e| {
-          now < e.expires_at
-            && relinquished::asserts(&e.records, &e.emitted, r, peer, family, section)
-        })
-        || self
-          .relinquished_identities
+      if self.withdrawals.is_empty()
+        && self.relinquished.is_empty()
+        && self.relinquished_identities.is_empty()
+      {
+        return false;
+      }
+      let check_all = |peer: Option<&[u8]>| {
+        self
+          .withdrawals
           .iter()
-          .any(|e| relinquished::identity_asserts(e, r, peer, now, family, section))
+          .any(|(_, w)| relinquished::asserts(&w.records, &w.multicast, r, peer, family, section))
+          || self.relinquished.iter().any(|e| {
+            now < e.expires_at
+              && relinquished::asserts(&e.records, &e.emitted, r, peer, family, section)
+          })
+          || self
+            .relinquished_identities
+            .iter()
+            .any(|e| relinquished::identity_asserts(e, r, peer, now, family, section))
+      };
+      match crate::wire::with_canonical_rdata(
+        r,
+        crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+        |peer| check_all(Some(peer)),
+      ) {
+        Ok(matched) => matched,
+        Err(_) => check_all(None),
+      }
     }
 
     /// Retain `records` as a relinquished set for
