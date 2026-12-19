@@ -22,8 +22,8 @@ pub struct ServiceQuestion<'a> {
   truncated: bool,
 }
 impl<'a> ServiceQuestion<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(question: QuestionRef<'a>, src: SocketAddr, query_id: u16) -> Self {
     Self {
       question,
@@ -37,31 +37,31 @@ impl<'a> ServiceQuestion<'a> {
   /// across multiple packets (RFC 6762 §7.2). The responder uses this to pick a
   /// longer (400–500 ms) response delay so the follow-up known-answer packets
   /// can arrive before it decides what to suppress.
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn with_truncated(mut self, truncated: bool) -> Self {
     self.truncated = truncated;
     self
   }
   /// Returns the DNS question.
-  #[inline(always)]
+  #[inline]
   pub const fn question(&self) -> &QuestionRef<'a> {
     &self.question
   }
   /// `true` if the query packet had the TC bit set (RFC 6762 §7.2 multipacket
   /// known-answer suppression — more known-answer packets follow).
-  #[inline(always)]
+  #[inline]
   pub const fn truncated(&self) -> bool {
     self.truncated
   }
   /// Returns the source socket address of the peer that sent the query.
-  #[inline(always)]
+  #[inline]
   pub const fn src(&self) -> SocketAddr {
     self.src
   }
   /// Returns the DNS transaction ID of the query, echoed in a legacy
   /// unicast response (RFC 6762 §6.7).
-  #[inline(always)]
+  #[inline]
   pub const fn query_id(&self) -> u16 {
     self.query_id
   }
@@ -187,8 +187,8 @@ pub enum ConflictRole {
 pub struct DatagramId(u64);
 
 impl DatagramId {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(raw: u64) -> Self {
     Self(raw)
   }
@@ -210,8 +210,8 @@ pub struct ProbeConflict<'a> {
   role: ConflictRole,
 }
 impl<'a> ProbeConflict<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(
     src: SocketAddr,
     record: Ref<'a>,
@@ -231,30 +231,30 @@ impl<'a> ProbeConflict<'a> {
   /// [`ConflictRole`] — it is the authority the routing fan-out's host rule
   /// established, carried across the fall-through that turned a `HostConflict`
   /// into this event.
-  #[inline(always)]
+  #[inline]
   pub const fn role(&self) -> ConflictRole {
     self.role
   }
   /// Returns whether this record repeats rdata this endpoint recently
   /// transmitted and relinquished. See [`ConflictHistory`] — it is a label the
   /// router attaches and the receiving service spends, not a verdict.
-  #[inline(always)]
+  #[inline]
   pub const fn history(&self) -> ConflictHistory {
     self.history
   }
   /// Returns which datagram carried this record. See [`DatagramId`]: one
   /// datagram is one §8.2 proposal, and proposals are never merged across them.
-  #[inline(always)]
+  #[inline]
   pub const fn datagram(&self) -> DatagramId {
     self.datagram
   }
   /// Returns the source address of the peer that sent the conflicting record.
-  #[inline(always)]
+  #[inline]
   pub const fn src(&self) -> SocketAddr {
     self.src
   }
   /// Returns the conflicting DNS record observed from a peer.
-  #[inline(always)]
+  #[inline]
   pub const fn record(&self) -> &Ref<'a> {
     &self.record
   }
@@ -287,8 +287,8 @@ pub struct ProbeProposal<'a> {
   datagram: DatagramId,
 }
 impl<'a> ProbeProposal<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(
     src: SocketAddr,
     reader: MessageReader<'a>,
@@ -301,18 +301,18 @@ impl<'a> ProbeProposal<'a> {
     }
   }
   /// Source address of the peer whose probe this is.
-  #[inline(always)]
+  #[inline]
   pub const fn src(&self) -> SocketAddr {
     self.src
   }
   /// Which datagram carried it. See [`DatagramId`].
-  #[inline(always)]
+  #[inline]
   pub const fn datagram(&self) -> DatagramId {
     self.datagram
   }
   /// The proposal's records: a fresh iterator over the query's Authority
   /// Section. Callers filter it to the names and rtypes they own.
-  #[inline(always)]
+  #[inline]
   pub fn authority(&self) -> Records<'a> {
     self.reader.authority()
   }
@@ -329,7 +329,7 @@ impl<'a> ProbeProposal<'a> {
   ///
   /// So a receiver scopes the proposal to the records that answer a question
   /// this query actually asked about the name being adjudicated.
-  #[inline(always)]
+  #[inline]
   pub fn questions(&self) -> Questions<'a> {
     self.reader.questions()
   }
@@ -355,8 +355,8 @@ pub struct HostConflict<'a> {
   datagram: DatagramId,
 }
 impl<'a> HostConflict<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(record: Ref<'a>, origin: ConflictOrigin, datagram: DatagramId) -> Self {
     Self {
       record,
@@ -365,7 +365,7 @@ impl<'a> HostConflict<'a> {
     }
   }
   /// Returns the conflicting DNS record observed from a peer.
-  #[inline(always)]
+  #[inline]
   pub const fn record(&self) -> &Ref<'a> {
     &self.record
   }
@@ -375,13 +375,13 @@ impl<'a> HostConflict<'a> {
   /// however many A/AAAA records carry it, and however many registered services
   /// share that host name — so the endpoint's flood history keys on
   /// `(datagram, host name)` and this is the first half of that key.
-  #[inline(always)]
+  #[inline]
   pub const fn datagram(&self) -> DatagramId {
     self.datagram
   }
   /// Returns where the record was carried, which decides which RFC 6762 rule
   /// governs it. See [`ConflictOrigin`].
-  #[inline(always)]
+  #[inline]
   pub const fn origin(&self) -> ConflictOrigin {
     self.origin
   }
@@ -401,18 +401,18 @@ pub struct KnownAnswer<'a> {
   record: Ref<'a>,
 }
 impl<'a> KnownAnswer<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(src: core::net::SocketAddr, record: Ref<'a>) -> Self {
     Self { src, record }
   }
   /// Returns the known-answer DNS record from the incoming query.
-  #[inline(always)]
+  #[inline]
   pub const fn record(&self) -> &Ref<'a> {
     &self.record
   }
   /// Source address of the packet that carried this hint.
-  #[inline(always)]
+  #[inline]
   pub const fn src(&self) -> core::net::SocketAddr {
     self.src
   }
@@ -487,23 +487,23 @@ pub struct ToQuery<'a> {
   event: QueryEvent<'a>,
 }
 impl<'a> ToQuery<'a> {
-  #[allow(dead_code)]
-  #[inline(always)]
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
   pub(crate) const fn new(handle: QueryHandle, event: QueryEvent<'a>) -> Self {
     Self { handle, event }
   }
   /// Returns the query handle this event is addressed to.
-  #[inline(always)]
+  #[inline]
   pub const fn handle(&self) -> QueryHandle {
     self.handle
   }
   /// Returns a reference to the query event payload.
-  #[inline(always)]
+  #[inline]
   pub const fn event(&self) -> &QueryEvent<'a> {
     &self.event
   }
   /// Consumes the routing decision and returns the inner event.
-  #[inline(always)]
+  #[inline]
   pub const fn into_event(self) -> QueryEvent<'a> {
     self.event
   }
@@ -609,12 +609,12 @@ cfg_heap! {
       /// internally on a conflict rename, but downstream crates need a way to
       /// synthesize them for tests (mirroring [`crate::CollectedAnswer::from_parts`]).
       #[doc(hidden)]
-      #[inline(always)]
+      #[inline]
       pub fn new(new_name: Name) -> Self {
         Self { new_name }
       }
       /// Returns the new canonical name assigned after conflict resolution.
-      #[inline(always)]
+      #[inline]
       pub fn new_name(&self) -> &Name {
         &self.new_name
       }
@@ -622,6 +622,7 @@ cfg_heap! {
   };
 
   /// App-level events emitted by `Service::poll()`.
+  // Kept unboxed so `ServiceUpdate` stays zero-allocation on the hot path.
   #[allow(clippy::large_enum_variant)]
   #[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap)]
   #[unwrap(ref)]

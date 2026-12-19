@@ -85,55 +85,55 @@ impl ServiceRecords {
   }
 
   /// The DNS-SD service type (PTR owner), e.g. `_ipp._tcp.local.`.
-  #[inline(always)]
+  #[inline]
   pub fn service_type(&self) -> &Name {
     &self.service_type
   }
 
   /// The instance name (e.g. `MyPrinter._ipp._tcp.local.`).
-  #[inline(always)]
+  #[inline]
   pub fn instance(&self) -> &Name {
     &self.instance
   }
 
   /// The SRV target hostname.
-  #[inline(always)]
+  #[inline]
   pub fn host(&self) -> &Name {
     &self.host
   }
 
   /// The service port.
-  #[inline(always)]
+  #[inline]
   pub const fn port(&self) -> u16 {
     self.port
   }
 
   /// SRV priority field.
-  #[inline(always)]
+  #[inline]
   pub const fn priority(&self) -> u16 {
     self.priority
   }
 
   /// SRV weight field.
-  #[inline(always)]
+  #[inline]
   pub const fn weight(&self) -> u16 {
     self.weight
   }
 
   /// Record TTL in seconds.
-  #[inline(always)]
+  #[inline]
   pub const fn ttl_secs(&self) -> u32 {
     self.ttl_secs
   }
 
   /// Slice of IPv4 addresses.
-  #[inline(always)]
+  #[inline]
   pub fn a_addrs_slice(&self) -> &[Ipv4Addr] {
     &self.a_addrs
   }
 
   /// Slice of IPv6 addresses.
-  #[inline(always)]
+  #[inline]
   pub fn aaaa_addrs_slice(&self) -> &[Ipv6Addr] {
     &self.aaaa_addrs
   }
@@ -146,7 +146,7 @@ impl ServiceRecords {
   ///
   /// Used by [`Endpoint`](crate::endpoint::Endpoint) to disambiguate
   /// IPv6 link-local self-loopback on multi-homed hosts.
-  #[inline(always)]
+  #[inline]
   pub fn aaaa_scopes_slice(&self) -> &[u32] {
     &self.aaaa_scopes
   }
@@ -200,7 +200,7 @@ impl ServiceRecords {
 
   /// The RFC 6763 §7.1 subtype browse names registered for this service (each
   /// the full `<subtype>._sub.<service_type>` form).
-  #[inline(always)]
+  #[inline]
   pub fn subtype_names(&self) -> &[Name] {
     &self.subtypes
   }

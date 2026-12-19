@@ -1,8 +1,8 @@
 use super::{
-  BufferTooShortDetail, BufferTooSmallDetail, PointerForwardDetail, RdlengthOverrunDetail,
+  BufferTooShortDetail, BufferTooSmallDetail, HandleError, HandleTimeoutError, ParseError,
+  PointerForwardDetail, RdlengthOverrunDetail, StartQueryError, StorageFullError, TransmitError,
 };
-#[cfg(feature = "std")]
-use super::{ParseError, TransmitError};
+use crate::wire::{Opcode, ResponseCode};
 
 #[test]
 fn detail_struct_accessors() {
@@ -23,6 +23,63 @@ fn detail_struct_accessors() {
   assert_eq!(r.rdlen(), 20);
   assert_eq!(r.at(), 12);
   assert_eq!(r.rem(), 4);
+}
+
+#[test]
+fn top_level_error_enums_implement_eq() {
+  assert_eq!(HandleTimeoutError::Overflow, HandleTimeoutError::Overflow);
+
+  let t1 = TransmitError::BufferTooSmall(BufferTooSmallDetail::new(100, 32));
+  let t2 = TransmitError::BufferTooSmall(BufferTooSmallDetail::new(100, 32));
+  let t3 = TransmitError::BufferTooSmall(BufferTooSmallDetail::new(128, 32));
+  assert_eq!(t1, t2);
+  assert_ne!(t1, t3);
+
+  let h1 = HandleError::InvalidOpcode(Opcode::Update);
+  let h2 = HandleError::InvalidOpcode(Opcode::Update);
+  let h3 = HandleError::InvalidResponseCode(ResponseCode::FormErr);
+  let h4 = HandleError::Parse(ParseError::BufferTooShort(BufferTooShortDetail::new(
+    4, 12, 1,
+  )));
+  assert_eq!(h1, h2);
+  assert_ne!(h1, h3);
+  assert_ne!(h1, h4);
+
+  assert_eq!(
+    StartQueryError::StorageFull(StorageFullError),
+    StartQueryError::StorageFull(StorageFullError)
+  );
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn heap_error_enums_implement_eq() {
+  use super::{CancelQueryError, RegisterServiceError, ServiceTypeNotParentDetail};
+  use crate::{Name, QueryHandle};
+
+  let stype = Name::try_from_str("_http._tcp.local.").unwrap();
+  let inst = Name::try_from_str("web._http._tcp.local.").unwrap();
+  assert_eq!(
+    RegisterServiceError::TtlTooSmall(1),
+    RegisterServiceError::TtlTooSmall(1)
+  );
+  assert_ne!(
+    RegisterServiceError::TtlTooSmall(1),
+    RegisterServiceError::StorageFull(StorageFullError)
+  );
+  assert_eq!(
+    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(
+      stype.clone(),
+      inst.clone(),
+    )),
+    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(stype, inst))
+  );
+
+  let c1 = CancelQueryError::QueryNotFound(QueryHandle::from_raw(7));
+  let c2 = CancelQueryError::QueryNotFound(QueryHandle::from_raw(7));
+  let c3 = CancelQueryError::QueryNotFound(QueryHandle::from_raw(8));
+  assert_eq!(c1, c2);
+  assert_ne!(c1, c3);
 }
 
 #[cfg(feature = "std")]

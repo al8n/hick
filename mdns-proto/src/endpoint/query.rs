@@ -261,8 +261,7 @@ where
 
   /// Test-only: confirm from a projected delivery SHAPE. See
   /// [`Service::note_delivery`](crate::Service::note_delivery).
-  #[cfg(test)]
-  #[allow(dead_code)]
+  #[cfg(all(test, feature = "std", feature = "slab"))]
   pub(crate) fn note_query_delivery(
     &mut self,
     handle: QueryHandle,

@@ -151,7 +151,7 @@ impl<'a> Received<'a> {
   ///
   /// Compute `provenance` here, next to the bytes it describes — see the type
   /// docs for why that adjacency is the whole guarantee.
-  #[inline(always)]
+  #[inline]
   pub const fn new(src: SocketAddr, data: &'a [u8], provenance: Provenance) -> Self {
     Self {
       src,
@@ -178,7 +178,7 @@ impl<'a> Received<'a> {
   /// that does not know says so.
   ///
   /// [`EndpointConfig::trust_advertised_src_as_self`]: crate::EndpointConfig::trust_advertised_src_as_self
-  #[inline(always)]
+  #[inline]
   #[must_use]
   pub const fn with_interface(mut self, index: Option<u32>) -> Self {
     self.interface_index = index;
@@ -192,7 +192,7 @@ impl<'a> Received<'a> {
   /// local receive address is host/interface level, so every same-host mDNS
   /// sender egresses from the same interface IP and `src == local_ip` would
   /// suppress legitimate co-resident peers and hide same-host name conflicts.
-  #[inline(always)]
+  #[inline]
   #[must_use]
   pub const fn with_local_ip(mut self, ip: IpAddr) -> Self {
     self.local_ip = Some(ip);
@@ -200,33 +200,33 @@ impl<'a> Received<'a> {
   }
 
   /// Source address of the datagram.
-  #[inline(always)]
+  #[inline]
   pub const fn src(&self) -> SocketAddr {
     self.src
   }
 
   /// The datagram's bytes.
-  #[inline(always)]
+  #[inline]
   pub const fn data(&self) -> &'a [u8] {
     self.data
   }
 
   /// What the caller's send log says about these bytes.
-  #[inline(always)]
+  #[inline]
   pub const fn provenance(&self) -> Provenance {
     self.provenance
   }
 
   /// The receiving interface index, if the caller knew it. See
   /// [`Self::with_interface`].
-  #[inline(always)]
+  #[inline]
   pub const fn interface_index(&self) -> Option<u32> {
     self.interface_index
   }
 
   /// The receiving interface's own address, if the caller knew it. See
   /// [`Self::with_local_ip`].
-  #[inline(always)]
+  #[inline]
   pub const fn local_ip(&self) -> Option<IpAddr> {
     self.local_ip
   }

@@ -73,20 +73,20 @@ impl CollectedAnswer {
   }
 
   /// The resource type of this answer.
-  #[inline(always)]
+  #[inline]
   pub fn rtype(&self) -> ResourceType {
     self.rtype
   }
 
   /// The resource class of this answer.
-  #[inline(always)]
+  #[inline]
   pub fn rclass(&self) -> ResourceClass {
     self.rclass
   }
 
   /// The raw rdata bytes of this answer, with DNS name case PRESERVED (for
   /// display). For identity/dedup comparisons use [`Self::rdata_key`].
-  #[inline(always)]
+  #[inline]
   pub fn rdata_slice(&self) -> &[u8] {
     self.rdata.as_ref()
   }
@@ -96,7 +96,7 @@ impl CollectedAnswer {
   /// callers coalescing/deduping answers should compare this, not
   /// [`Self::rdata_slice`] (which preserves display case). resolves
   /// to `rdata` when the folded form is identical (no separate buffer stored).
-  #[inline(always)]
+  #[inline]
   pub fn rdata_key(&self) -> &[u8] {
     self.rdata_key.as_deref().unwrap_or(self.rdata.as_ref())
   }
@@ -104,7 +104,7 @@ impl CollectedAnswer {
   /// Insertion sequence number (monotonically increasing per-Query).
   ///
   /// Used for FIFO eviction: the entry with the lowest `seq` is the oldest.
-  #[inline(always)]
+  #[inline]
   pub fn seq(&self) -> u64 {
     self.seq
   }
@@ -218,7 +218,8 @@ where
   ///
   /// * `unicast_response` — when `true`, questions carry the QU bit (RFC 6762 §5.4).
   /// * `timeout_deadline` — optional absolute instant at which the query auto-cancels.
-  #[allow(dead_code, clippy::too_many_arguments)]
+  // All 7 configuration parameters originate from `Endpoint::try_start_query`.
+  #[allow(clippy::too_many_arguments)]
   pub(crate) fn try_new(
     handle: QueryHandle,
     qname: Name,
@@ -347,33 +348,33 @@ where
   /// Set the maximum number of collected answers in place.  Same semantics
   /// as [`Self::with_max_answers`] but for use after construction (e.g. by
   /// `Endpoint::try_start_query` when threading a `QuerySpec::max_answers`).
-  #[inline(always)]
+  #[inline]
   pub fn set_max_answers(&mut self, max: usize) {
     self.max_answers = max;
   }
 
   /// Returns the handle assigned at start.
-  #[inline(always)]
+  #[inline]
   pub const fn handle(&self) -> QueryHandle {
     self.handle
   }
   /// Returns the queried name.
-  #[inline(always)]
+  #[inline]
   pub fn qname(&self) -> &Name {
     &self.qname
   }
   /// Returns the queried record type.
-  #[inline(always)]
+  #[inline]
   pub const fn qtype(&self) -> ResourceType {
     self.qtype
   }
   /// Returns the queried class.
-  #[inline(always)]
+  #[inline]
   pub const fn qclass(&self) -> ResourceClass {
     self.qclass
   }
   /// Returns the transaction id used on outgoing queries.
-  #[inline(always)]
+  #[inline]
   pub const fn txid(&self) -> u16 {
     self.txid
   }
@@ -1017,8 +1018,7 @@ where
 
   /// Test-only: confirm from a projected delivery SHAPE. See
   /// [`Service::note_delivery`](crate::Service::note_delivery).
-  #[cfg(test)]
-  #[allow(dead_code)]
+  #[cfg(all(test, feature = "std", feature = "slab"))]
   pub(crate) fn note_delivery(&mut self, now: I, delivery: crate::transmit::TransmitDelivery) {
     let (v4, v6) = delivery.as_attempts(now);
     let _ = self.note_transmit_outcome(now, v4, v6);
@@ -1106,7 +1106,7 @@ where
   /// flag and synthesises `Timeout`.  External callers normally do NOT
   /// need to consult this directly — drive `Endpoint::poll_query` and
   /// react to its terminal return value.
-  #[inline(always)]
+  #[inline]
   pub const fn is_done(&self) -> bool {
     self.done
   }
@@ -1116,14 +1116,14 @@ where
   /// the first time `poll_query` returns `Done`/`Timeout` so subsequent
   /// calls return `None` instead of re-emitting (or worse, double-emitting
   /// from both the `pending_updates` push AND the `is_done` backstop).
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn terminal_emitted(&self) -> bool {
     self.terminal_emitted
   }
 
   /// Mark the terminal as delivered.  Intended for
   /// `Endpoint::poll_query` to call after returning `Done`/`Timeout`.
-  #[inline(always)]
+  #[inline]
   pub(crate) fn mark_terminal_emitted(&mut self) {
     self.terminal_emitted = true;
   }
