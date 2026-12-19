@@ -14808,3 +14808,18 @@ fn a_latched_rename_cannot_move_the_name_a_goodbye_is_retracting() {
     );
   }
 }
+
+#[test]
+fn received_accessors_roundtrip_all_fields() {
+  let src: core::net::SocketAddr = "192.0.2.10:5353".parse().unwrap();
+  let local_ip: core::net::IpAddr = "192.0.2.1".parse().unwrap();
+  let bytes = [1u8, 2, 3, 4];
+  let rx = Received::new(src, &bytes, Provenance::NotFromUs)
+    .with_interface(7)
+    .with_local_ip(local_ip);
+  assert_eq!(rx.src(), src);
+  assert_eq!(rx.data(), &bytes);
+  assert_eq!(rx.provenance(), Provenance::NotFromUs);
+  assert_eq!(rx.interface_index(), Some(7));
+  assert_eq!(rx.local_ip(), Some(local_ip));
+}

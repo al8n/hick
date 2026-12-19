@@ -64,12 +64,9 @@ pub(crate) fn collect_dotted_labels<'a>(
         dns_proto::NameTooLongDetail::new(wire_octets),
       )));
     }
-    let Some(slot) = out_labels.get_mut(nlabels) else {
-      return Err(EncodeError::InvalidName(dns_proto::NameError::NameTooLong(
-        dns_proto::NameTooLongDetail::new(wire_octets),
-      )));
-    };
-    *slot = bytes;
+    if let Some(slot) = out_labels.get_mut(nlabels) {
+      *slot = bytes;
+    }
     nlabels = nlabels.saturating_add(1);
   }
   Ok(nlabels)

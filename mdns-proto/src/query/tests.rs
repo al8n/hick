@@ -1950,3 +1950,18 @@ fn a_transient_failure_never_retires_a_query() {
     );
   }
 }
+
+#[test]
+fn collected_answer_from_parts_exposes_fields() {
+  let ans = CollectedAnswer::from_parts(
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 0, 2, 1],
+    42,
+  );
+  assert_eq!(ans.rtype(), ResourceType::A);
+  assert_eq!(ans.rclass(), ResourceClass::In);
+  assert_eq!(ans.rdata_slice(), &[192, 0, 2, 1]);
+  assert_eq!(ans.rdata_key(), &[192, 0, 2, 1]);
+  assert_eq!(ans.seq(), 42);
+}

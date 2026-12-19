@@ -556,4 +556,57 @@ fn canonical_rdata_handles_both_stack_and_heap_fallback_sizes() {
   let mut vec_out = std::vec::Vec::new();
   write_canonical_rdata(&rec, CanonicalRdataForm::MDNS_AS_SENT, &mut vec_out).unwrap();
   assert_eq!(vec_out.as_slice(), preserved.as_ref());
+
+  // Fuzz internals forwarders must match `write_canonical_rdata` identically.
+  let mut as_sent = std::vec::Vec::new();
+  let mut folded_out = std::vec::Vec::new();
+  crate::__fuzz_internals::write_canonical_rdata_as_sent(&rec, &mut as_sent).unwrap();
+  crate::__fuzz_internals::write_canonical_rdata_folded(&rec, &mut folded_out).unwrap();
+  assert_eq!(as_sent.as_slice(), preserved.as_ref());
+  assert_eq!(folded_out.as_slice(), folded.as_ref());
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn header_accessor_dotted_edge_cases_and_wire_name_fast_path() {
+  let mut buf = [0u8; 512];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  assert_eq!(b.header().question_count(), 0);
+  b.push_question_str(".", ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  assert_eq!(b.header().question_count(), 1);
+  let _ = b.finish().unwrap();
+
+  // Overlong (>255 wire bytes) dotted name containing a literal backslash.
+  let long_label = "a\\".repeat(30); // 60 bytes per label
+  let overlong = std::format!("{long_label}.{long_label}.{long_label}.{long_label}.local.");
+  let mut labels = [&[][..]; dns_proto::MAX_LABELS];
+  assert!(matches!(
+    crate::wire::collect_dotted_labels(&overlong, &mut labels),
+    Err(EncodeError::InvalidName(dns_proto::NameError::NameTooLong(
+      _
+    )))
+  ));
+  assert_eq!(
+    crate::wire::collect_dotted_labels(".", &mut labels).unwrap(),
+    0
+  );
+
+  // `Name` implements `Display` and `dns_proto::WireName` (both fast path and `\`).
+  let plain = Name::try_from_str("Host.Local.").unwrap();
+  assert_eq!(std::format!("{plain}"), "host.local.");
+  let mut raw = [0u8; 128];
+  let mut inner: dns_proto::MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    dns_proto::MessageBuilder::try_new(&mut raw, Header::new()).unwrap();
+  inner
+    .push_question(&plain, ResourceType::A, ResourceClass::In)
+    .unwrap();
+  let n = inner.finish().unwrap();
+  let reader = MessageReader::try_parse(&raw[..n]).unwrap();
+  let q = reader.questions().next().unwrap();
+  assert_eq!(
+    Name::from_wire_labels(q.qname().labels()).as_ref(),
+    Some(&plain)
+  );
 }
