@@ -468,7 +468,7 @@ pub(crate) fn classify_advance(
       }
     }
   }
-  let advance = if !delivery.any_missed() {
+  let advance = if delivery.all_delivered() {
     PhaseAdvance::Delivered
   } else if patience.iter().all(|p| p.covered) {
     PhaseAdvance::Covered

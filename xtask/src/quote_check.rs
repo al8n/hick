@@ -586,7 +586,7 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("mdns-proto/src/service/tests/conflict.rs", 1),
   ("mdns-proto/src/service/tests/mod.rs", 1),
   ("mdns-proto/src/service/tests/probing.rs", 1),
-  ("mdns-proto/src/service/tests/respond.rs", 1),
+  ("mdns-proto/src/service/tests/response.rs", 1),
   ("mdns-proto/src/service/tests/tiebreak.rs", 5),
   ("mdns-proto/src/service/withdraw.rs", 1),
   ("mdns-proto/src/transmit.rs", 5),

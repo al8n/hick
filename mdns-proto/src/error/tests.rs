@@ -37,7 +37,7 @@ fn top_level_error_enums_implement_eq() {
 
   let h1 = HandleError::InvalidOpcode(Opcode::Update);
   let h2 = HandleError::InvalidOpcode(Opcode::Update);
-  let h3 = HandleError::InvalidResponseCode(ResponseCode::FormatError);
+  let h3 = HandleError::InvalidResponseCode(ResponseCode::FormErr);
   let h4 = HandleError::Parse(ParseError::BufferTooShort(BufferTooShortDetail::new(
     4, 12, 1,
   )));

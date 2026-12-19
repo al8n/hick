@@ -6,6 +6,7 @@ use core::{
   time::Duration,
 };
 
+#[cfg(any(test, feature = "alloc", feature = "std", feature = "no-atomic"))]
 use crate::Instant;
 
 /// Whether the core will KEEP RE-ARMING a datagram until every obligated link

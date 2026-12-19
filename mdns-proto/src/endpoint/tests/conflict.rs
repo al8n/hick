@@ -1,4 +1,3 @@
-use super::super::*;
 use super::*;
 
 /// An RFC 6762 §8.1 rename is COMPLETE when `handle_service_timeout` returns:

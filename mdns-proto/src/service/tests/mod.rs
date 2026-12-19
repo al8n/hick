@@ -24,7 +24,7 @@ use std::{borrow::ToOwned as _, string::ToString as _};
 mod announce;
 mod conflict;
 mod probing;
-mod respond;
+mod response;
 mod tiebreak;
 mod withdrawal;
 
