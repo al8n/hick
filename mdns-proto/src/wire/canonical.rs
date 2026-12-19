@@ -40,7 +40,10 @@ pub(crate) fn write_canonical_rdata(
   with_canonical_rdata(record, form, |bytes| out.extend_from_slice(bytes))
 }
 
-fn with_canonical_rdata<R>(
+/// Expands `record`'s canonical RDATA under `form` into a stack buffer (or a
+/// temporary heap buffer only when it exceeds [`STACK_CAP`]) and passes the
+/// resulting slice to `f`.
+pub(crate) fn with_canonical_rdata<R>(
   record: &Ref<'_>,
   form: CanonicalRdataForm,
   f: impl FnOnce(&[u8]) -> R,

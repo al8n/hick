@@ -305,27 +305,31 @@ impl Name {
     Ok(Self(NameInner::from(canonical)))
   }
 
-  /// Builds a canonical [`Name`] directly from a sequence of raw wire labels
-  /// (each the decompressed bytes of one DNS label, no length prefix),
-  /// joining them with `.` plus a trailing `.` (or `""` for the empty root).
-  /// Labels are ASCII case-folded (RFC 4343); non-ASCII bytes are preserved,
-  /// and the assembled name must be valid UTF-8 — DNS-SD names are UTF-8
-  /// (RFC 6763 §4.1). Returns `None` on a malformed label (`Err` item), an
-  /// empty label, a label containing the `.` separator byte, non-UTF-8 bytes,
-  /// or a label/total length violation.
+  /// Wraps an already-validated canonical lowercase FQDN string (produced by
+  /// [`Self::format_wire_labels_into`]) without re-validating or copying into
+  /// an intermediate buffer.
+  #[inline]
+  pub(crate) fn from_canonical_str(canonical: &str) -> Self {
+    Self(NameInner::from(canonical))
+  }
+
+  /// Formats a sequence of raw wire labels into `buf` as a canonical lowercase
+  /// FQDN string (`"a.b.local."`, or `""` for the empty root), returning the
+  /// populated UTF-8 prefix without allocating on the heap.
   ///
-  /// Assembles into a fixed `[u8; MAX_NAME_BYTES]` stack buffer and constructs
-  /// the backing storage directly (zero heap allocation for inline names).
-  /// Length limits are checked incrementally before copying each label so an
-  /// oversized iterator is rejected without unbounded work.
-  pub fn from_wire_labels<'a, E, I>(labels: I) -> Option<Self>
+  /// Returns `None` on a malformed label (`Err` item), an empty label, a label
+  /// containing the `.` separator byte, non-UTF-8 bytes, or a label/total
+  /// length violation.
+  pub(crate) fn format_wire_labels_into<'a, 'b, E, I>(
+    labels: I,
+    buf: &'b mut [u8; MAX_NAME_BYTES],
+  ) -> Option<&'b str>
   where
     I: IntoIterator<Item = Result<&'a [u8], E>>,
   {
     // Every valid non-empty wire name (<= 255 wire octets, RFC 1035 §3.1) has
     // canonical dotted length `wire_len - 1 <= 254`, so `[u8; MAX_NAME_BYTES]`
     // always suffices with zero temporary heap allocation.
-    let mut buf = [0u8; MAX_NAME_BYTES];
     let mut len: usize = 0;
     let mut wire_len: usize = 1; // terminating root label (RFC 1035 §3.1)
     for label in labels {
@@ -357,8 +361,29 @@ impl Name {
       len = label_end.saturating_add(1);
     }
     let written = buf.get(..len)?;
-    let canonical = core::str::from_utf8(written).ok()?;
-    Some(Self(NameInner::from(canonical)))
+    core::str::from_utf8(written).ok()
+  }
+
+  /// Builds a canonical [`Name`] directly from a sequence of raw wire labels
+  /// (each the decompressed bytes of one DNS label, no length prefix),
+  /// joining them with `.` plus a trailing `.` (or `""` for the empty root).
+  /// Labels are ASCII case-folded (RFC 4343); non-ASCII bytes are preserved,
+  /// and the assembled name must be valid UTF-8 — DNS-SD names are UTF-8
+  /// (RFC 6763 §4.1). Returns `None` on a malformed label (`Err` item), an
+  /// empty label, a label containing the `.` separator byte, non-UTF-8 bytes,
+  /// or a label/total length violation.
+  ///
+  /// Assembles into a fixed `[u8; MAX_NAME_BYTES]` stack buffer and constructs
+  /// the backing storage directly (zero heap allocation for inline names).
+  /// Length limits are checked incrementally before copying each label so an
+  /// oversized iterator is rejected without unbounded work.
+  pub fn from_wire_labels<'a, E, I>(labels: I) -> Option<Self>
+  where
+    I: IntoIterator<Item = Result<&'a [u8], E>>,
+  {
+    let mut buf = [0u8; MAX_NAME_BYTES];
+    let canonical = Self::format_wire_labels_into(labels, &mut buf)?;
+    Some(Self::from_canonical_str(canonical))
   }
 }
 }

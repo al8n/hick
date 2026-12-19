@@ -60,6 +60,167 @@ pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] = [
   ResourceType::Nsec,
 ];
 
+/// Stack scratch size covering every SRV (<= 261 B), NSEC (<= 319 B), and
+/// typical TXT canonical identity form without heap allocation.
+const CANONICAL_FORM_STACK_CAP: usize = 512;
+
+/// Writes a DNS name in canonical lowercase wire form (length-prefixed labels
+/// plus `0x00` root terminator) into `out`, returning the number of bytes
+/// written or `None` if `out` is too small.
+fn write_canonical_wire_name_into(name_str: &str, out: &mut [u8]) -> Option<usize> {
+  let trimmed = match name_str.strip_suffix('.') {
+    Some(t) => t,
+    None => name_str,
+  };
+  let mut cursor = 0usize;
+  if trimmed.is_empty() {
+    *out.get_mut(0)? = 0;
+    return Some(1);
+  }
+  for label in trimmed.split('.') {
+    if label.is_empty() {
+      continue;
+    }
+    let len = label.len().min(63);
+    #[allow(clippy::cast_possible_truncation)]
+    {
+      *out.get_mut(cursor)? = len as u8;
+    }
+    cursor = cursor.checked_add(1)?;
+    let end = cursor.checked_add(len)?;
+    let dst = out.get_mut(cursor..end)?;
+    let src = label.as_bytes().get(..len)?;
+    dst.copy_from_slice(src);
+    dst.make_ascii_lowercase();
+    cursor = end;
+  }
+  *out.get_mut(cursor)? = 0;
+  cursor.checked_add(1)
+}
+
+#[allow(single_use_lifetimes)]
+fn write_canonical_txt_into<'a>(
+  segments: impl Iterator<Item = &'a [u8]>,
+  out: &mut [u8],
+) -> Option<usize> {
+  let mut cursor = 0usize;
+  let mut wrote_any = false;
+  for seg in segments {
+    if seg.len() <= usize::from(u8::MAX) {
+      #[allow(clippy::cast_possible_truncation)]
+      {
+        *out.get_mut(cursor)? = seg.len() as u8;
+      }
+      cursor = cursor.checked_add(1)?;
+      let end = cursor.checked_add(seg.len())?;
+      out.get_mut(cursor..end)?.copy_from_slice(seg);
+      cursor = end;
+      wrote_any = true;
+    }
+  }
+  if !wrote_any {
+    *out.get_mut(cursor)? = 0;
+    cursor = cursor.checked_add(1)?;
+  }
+  Some(cursor)
+}
+
+/// Whether `rtype` belongs to [`INSTANCE_CANONICAL_RTYPES`] — i.e., whether a
+/// service emits any canonical instance-owned RRset of this type.
+pub(crate) const fn has_instance_canonical_form(rtype: ResourceType) -> bool {
+  matches!(
+    rtype,
+    ResourceType::Srv | ResourceType::Txt | ResourceType::Nsec
+  )
+}
+
+fn matches_srv_form(records: &ServiceRecords, peer: &[u8]) -> bool {
+  let mut buf = [0u8; CANONICAL_FORM_STACK_CAP];
+  let Some(hdr) = buf.get_mut(..6) else {
+    return false;
+  };
+  let [p0, p1] = records.priority().to_be_bytes();
+  let [w0, w1] = records.weight().to_be_bytes();
+  let [port0, port1] = records.port().to_be_bytes();
+  hdr.copy_from_slice(&[p0, p1, w0, w1, port0, port1]);
+  let Some(rest) = buf.get_mut(6..) else {
+    return false;
+  };
+  let Some(name_len) = write_canonical_wire_name_into(records.host().as_str(), rest) else {
+    return false;
+  };
+  let Some(total) = 6usize.checked_add(name_len) else {
+    return false;
+  };
+  buf.get(..total) == Some(peer)
+}
+
+fn matches_txt_form(records: &ServiceRecords, peer: &[u8]) -> bool {
+  let mut buf = [0u8; CANONICAL_FORM_STACK_CAP];
+  if let Some(len) = write_canonical_txt_into(records.txt_segments(), &mut buf) {
+    return buf.get(..len) == Some(peer);
+  }
+  let mut heap = std::vec::Vec::new();
+  write_canonical_txt(records.txt_segments(), &mut heap);
+  heap.as_slice() == peer
+}
+
+fn matches_nsec_form(records: &ServiceRecords, types: &[ResourceType], peer: &[u8]) -> bool {
+  let mut buf = [0u8; CANONICAL_FORM_STACK_CAP];
+  let Some(name_len) = write_canonical_wire_name_into(records.instance().as_str(), &mut buf) else {
+    return false;
+  };
+  let Some(bm_dst) = buf.get_mut(name_len..) else {
+    return false;
+  };
+  let bm_len = crate::wire::TypeBitmap::encode_into(types, bm_dst).unwrap_or(0);
+  let Some(total) = name_len.checked_add(bm_len) else {
+    return false;
+  };
+  buf.get(..total) == Some(peer)
+}
+
+/// Zero-allocation predicate equivalent to
+/// `canonical_rdata_forms(records, rtype).iter().any(|f| f.as_slice() == peer)`.
+pub(crate) fn matches_canonical_rdata_form(
+  records: &ServiceRecords,
+  rtype: ResourceType,
+  peer: &[u8],
+) -> bool {
+  match rtype {
+    ResourceType::Srv => matches_srv_form(records, peer),
+    ResourceType::Txt => matches_txt_form(records, peer),
+    ResourceType::Nsec => {
+      if matches_nsec_form(records, &INSTANCE_NSEC_TYPES, peer) {
+        return true;
+      }
+      let (types, len) = instance_rrset_types_array(records);
+      let published = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+      matches_nsec_form(records, published, peer)
+    }
+    _ => false,
+  }
+}
+
+/// Zero-allocation predicate equivalent to
+/// `transmitted_rdata_forms(records, rtype).iter().any(|f| f.as_slice() == peer)`.
+pub(crate) fn matches_transmitted_rdata_form(
+  records: &ServiceRecords,
+  rtype: ResourceType,
+  peer: &[u8],
+) -> bool {
+  match rtype {
+    ResourceType::Srv => matches_srv_form(records, peer),
+    ResourceType::Txt => matches_txt_form(records, peer),
+    ResourceType::Nsec => {
+      let (types, len) = instance_rrset_types_array(records);
+      let emitted = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+      matches_nsec_form(records, emitted, peer)
+    }
+    _ => false,
+  }
+}
+
 /// The canonical rdata forms `records` puts at its INSTANCE name for `rtype`, in
 /// the SAME byte format [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED)
 /// produces for a peer record — so a §9 conflict check can tell identical
@@ -214,10 +375,11 @@ fn push_service_nsec<const COMP_N: usize>(
   b: &mut MessageBuilder<'_, COMP_N>,
   records: &ServiceRecords,
 ) -> bool {
-  let types = emitted_nsec_types(records);
+  let (types, len) = instance_rrset_types_array(records);
+  let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
   let checkpoint = b.checkpoint();
   if b
-    .push_nsec_additional(records.instance(), records.ttl_secs(), &types, true)
+    .push_nsec_additional(records.instance(), records.ttl_secs(), types, true)
     .is_err()
   {
     b.restore(checkpoint);
@@ -251,17 +413,34 @@ pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
 /// through [`our_nsec_identities`]. While they were separate, the emitted NSEC
 /// asserted `{SRV, TXT}` at a name the same datagram was putting addresses at —
 /// a §6.1 negative answer denying records its own announcement carried.
-fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
-  let mut types: std::vec::Vec<ResourceType> = INSTANCE_NSEC_TYPES.to_vec();
+fn instance_rrset_types_array(records: &ServiceRecords) -> ([ResourceType; 4], usize) {
+  let mut types = [
+    ResourceType::Srv,
+    ResourceType::Txt,
+    ResourceType::A,
+    ResourceType::Aaaa,
+  ];
+  let mut len = 2usize;
   if records.instance().same_owner(records.host()) {
-    if !records.a_addrs_slice().is_empty() {
-      types.push(ResourceType::A);
+    if !records.a_addrs_slice().is_empty()
+      && let Some(slot) = types.get_mut(len)
+    {
+      *slot = ResourceType::A;
+      len = len.saturating_add(1);
     }
-    if !records.aaaa_addrs_slice().is_empty() {
-      types.push(ResourceType::Aaaa);
+    if !records.aaaa_addrs_slice().is_empty()
+      && let Some(slot) = types.get_mut(len)
+    {
+      *slot = ResourceType::Aaaa;
+      len = len.saturating_add(1);
     }
   }
-  types
+  (types, len)
+}
+
+fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
+  let (types, len) = instance_rrset_types_array(records);
+  types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES).to_vec()
 }
 
 /// The RFC 6762 §6.1 type bitmap this crate asserts at `records`' instance name:
