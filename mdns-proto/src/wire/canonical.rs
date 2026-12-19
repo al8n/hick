@@ -48,8 +48,10 @@ fn canonical_rdata_buf(record: &Ref<'_>, form: CanonicalRdataForm) -> Result<Rda
         Err(CanonicalRdataError::BufferTooSmall(d)) => Err(ParseError::BufferTooShort(
           BufferTooShortDetail::new(d.needed(), 0, d.have()),
         )),
+        Err(_) => Err(ParseError::MalformedRdata(record.rtype())),
       }
     }
+    Err(_) => Err(ParseError::MalformedRdata(record.rtype())),
   }
 }
 
@@ -78,7 +80,9 @@ pub(crate) fn write_canonical_rdata(
         Err(CanonicalRdataError::BufferTooSmall(d)) => Err(ParseError::BufferTooShort(
           BufferTooShortDetail::new(d.needed(), 0, d.have()),
         )),
+        Err(_) => Err(ParseError::MalformedRdata(record.rtype())),
       }
     }
+    Err(_) => Err(ParseError::MalformedRdata(record.rtype())),
   }
 }
