@@ -29,7 +29,7 @@ where
 {
   pub(crate) src: SocketAddr,
   pub(crate) endpoint: &'e mut Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>,
-  pub(crate) reader: MessageReader<'a>,
+  pub(crate) reader: Option<MessageReader<'a>>,
   /// The instant [`Endpoint::handle`] processed this datagram at, carried in so
   /// the query fan-out weighs the caller's `QuerySpec::with_timeout` window
   /// against the SAME reading that decided whether the answer was collected.
@@ -336,18 +336,12 @@ where
   /// `Verdict::Abandoned` being a non-yield is what makes this equivalence hold,
   /// and it is pinned by `an_abandoned_proposal_behaves_exactly_like_we_hold`. If
   /// abandonment ever becomes a yield, this disposition must be revisited.
-  fn authority_proposes_for(&self, name: &crate::Name) -> bool {
+  fn authority_proposes_for(&self, reader: MessageReader<'a>, name: &crate::Name) -> bool {
     // ONE scope for the whole section: the question section decides scope by
     // owner name and class, which does not vary with the record, so it is read
     // at most once here instead of once per authority record.
-    let mut scope = ProposalScope::new(|| self.reader.questions(), name);
-    for r in self.reader.authority() {
-      // A record that will not parse is not a readable proposal for `name`, and
-      // `Records` STOPS at its first error — so every record before it has
-      // already been tested and nothing readable follows. The section is decided.
-      let Ok(r) = r else {
-        return false;
-      };
+    let mut scope = ProposalScope::new(|| reader.questions(), name);
+    for r in reader.authority() {
       // Exhaustive on purpose: `Admission` has no arm meaning "ours, but skip",
       // so a record admitted here is one the fold folds.
       match scope.admits(&r) {
@@ -400,19 +394,14 @@ where
   /// decides nothing, exactly as abandoning one decides nothing, so the proposal
   /// gate is free to fail closed. A RECORD that will not parse is still NO here —
   /// the exemption is owed to a record that reads, not to a nonzero NSCOUNT.
-  fn is_probe_for(&self, name: &crate::Name) -> bool {
-    let mut scope = ProposalScope::new(|| self.reader.questions(), name);
-    for r in self.reader.authority() {
-      // A record that will not parse is not a proposed record. `Records` stops
-      // at its first error, so nothing follows it either.
-      let Ok(r) = r else {
-        return false;
-      };
+  fn is_probe_for(&self, reader: MessageReader<'a>, name: &crate::Name) -> bool {
+    let mut scope = ProposalScope::new(|| reader.questions(), name);
+    for r in reader.authority() {
       // `names_match_record` is already false for an owner name that will not
       // decode, but the requirement is stated where it is required: the
       // exemption is owed to a record that is fully readable, not to one whose
       // owner merely might have been ours.
-      if !name_fully_decodes(r.name()) {
+      if !name_fully_decodes(&r.name()) {
         continue;
       }
       match scope.admits(&r) {
@@ -505,7 +494,7 @@ where
     origin: ConflictOrigin,
     slot: RecordSlot,
   ) -> Option<(usize, ServiceEvent<'a>)> {
-    if r.rclass() != ResourceClass::In {
+    if r.mdns_class().class() != ResourceClass::In {
       return None;
     }
     // THE RELINQUISHED-RRSET SCREEN, and this helper builds only `HostConflict`
@@ -564,7 +553,7 @@ where
     origin: ConflictOrigin,
     slot: RecordSlot,
   ) -> Option<(usize, ServiceEvent<'a>)> {
-    if r.rclass() != ResourceClass::In {
+    if r.mdns_class().class() != ResourceClass::In {
       return None;
     }
     // THE RELINQUISHED-RRSET SCREEN.
@@ -813,6 +802,11 @@ where
       return Some(Ok(ev));
     }
 
+    let Some(reader) = self.reader else {
+      self.section = Section::Done;
+      return None;
+    };
+
     loop {
       match self.section {
         Section::Questions => {
@@ -863,35 +857,20 @@ where
             }
           };
           let could_be_a_probe = !self.is_response
-            && self.reader.header().authority_count() > 0
+            && reader.header().authority_count() > 0
             && self.src.port() == crate::constants::MDNS_PORT;
           if defence_only && !could_be_a_probe {
             self.section = Section::Answers;
             continue;
           }
-          if self.question_idx >= self.reader.header().question_count() {
+          let q = if self.question_idx < reader.header().question_count() {
+            reader.questions().nth(usize::from(self.question_idx))
+          } else {
+            None
+          };
+          let Some(q) = q else {
             self.section = Section::Answers;
             continue;
-          }
-          let mut qs = self.reader.questions();
-          for _ in 0..self.question_idx {
-            let _ = qs.next();
-          }
-          let q = match qs.next() {
-            Some(Ok(q)) => q,
-            Some(Err(e)) => {
-              // skip the rest of the questions section after a
-              // parse error so the iterator terminates instead of
-              // looping on the same error indefinitely.
-              // parse_errors was already bumped by the upfront section-
-              // validation latch in Endpoint::handle — do NOT bump again.
-              self.section = Section::Answers;
-              return Some(Err(HandleError::Parse(e)));
-            }
-            None => {
-              self.section = Section::Answers;
-              continue;
-            }
           };
           // Walk services starting from the saved cursor, looking for the next
           // match. This allows ALL services sharing the same PTR name to each
@@ -917,9 +896,10 @@ where
             }
             // The UNIQUE names this route owns, and the only ones a §8.1
             // defence covers — which is all `defence_only` mode routes.
-            let questioned_unique_name = if names_match(route.name(), q.qname()) {
+            let qname = q.qname();
+            let questioned_unique_name = if names_match(route.name(), &qname) {
               Some(route.name())
-            } else if names_match(route.host(), q.qname()) {
+            } else if names_match(route.host(), &qname) {
               Some(route.host())
             } else {
               None
@@ -935,7 +915,7 @@ where
               Some(name) => match is_a_probe {
                 Some(known) => known,
                 None => {
-                  let probe = self.is_probe_for(name);
+                  let probe = self.is_probe_for(reader, name);
                   is_a_probe = Some(probe);
                   probe
                 }
@@ -943,11 +923,11 @@ where
             };
             if unique_name_match
               || (!defence_only
-                && (names_match(route.service_type(), q.qname())
+                && (names_match(route.service_type(), &qname)
               || route
                 .subtypes
                 .iter()
-                .any(|s| names_match(s, q.qname()))
+                .any(|s| names_match(s, &qname))
               // RFC 6763 §9 service-type enumeration: route the meta-query to
               // EVERY service; each answerable (Established/Announcing) one emits
               // its own type PTR, and the cursor below delivers it to each in
@@ -959,16 +939,16 @@ where
               // of one type emitting the identical meta-PTR is benign (receivers
               // dedup the identical RR); true per-type dedup would require
               // state-aware, cross-service handling at the driver layer.
-              || is_meta_query_name(q.qname())))
+              || is_meta_query_name(&qname)))
             {
               found = Some((
                 key,
                 ServiceEvent::Question(
-                  ServiceQuestion::new(q, self.src, self.reader.header().id())
+                  ServiceQuestion::new(q, self.src, reader.header().id())
                     // RFC 6762 §7.2: a TC-bit query spreads its known answers
                     // across multiple packets — the responder delays longer so
                     // the follow-up packets accumulate before it suppresses.
-                    .with_truncated(self.reader.header().flags().is_truncated()),
+                    .with_truncated(reader.header().flags().is_truncated()),
                 ),
               ));
               break;
@@ -988,30 +968,14 @@ where
           continue;
         }
         Section::Answers => {
-          if self.answer_idx >= self.reader.header().answer_count() {
+          let r = if self.answer_idx < reader.header().answer_count() {
+            reader.answers().nth(usize::from(self.answer_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::AuthorityProposals;
             continue;
-          }
-          let mut ans = self.reader.answers();
-          for _ in 0..self.answer_idx {
-            let _ = ans.next();
-          }
-          let r = match ans.next() {
-            Some(Ok(r)) => r,
-            Some(Err(e)) => {
-              // skip the rest of the answers section after a
-              // parse error so the iterator terminates instead of
-              // looping on the same error indefinitely.
-              // parse_errors was already bumped in the eager walk in
-              // Endpoint::handle (which covers answers AND additionals);
-              // do NOT bump it here to avoid double-counting.
-              self.section = Section::AuthorityProposals;
-              return Some(Err(HandleError::Parse(e)));
-            }
-            None => {
-              self.section = Section::AuthorityProposals;
-              continue;
-            }
           };
 
           // route-level TTL=0 guard.  Records with TTL=0 are
@@ -1108,7 +1072,7 @@ where
                 if names_match_record(route.name(), &r)
                   || names_match_record(route.host(), &r)
                   || names_match_record(route.service_type(), &r)
-                  || is_meta_query_name(r.name())
+                  || is_meta_query_name(&r.name())
                 {
                   found = Some((key, ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r))));
                   break;
@@ -1210,14 +1174,10 @@ where
             if route.withdrawing {
               continue;
             }
-            if self.authority_proposes_for(route.name()) {
+            if self.authority_proposes_for(reader, route.name()) {
               found = Some((
                 key,
-                ServiceEvent::ProbeProposal(ProbeProposal::new(
-                  self.src,
-                  self.reader,
-                  self.datagram,
-                )),
+                ServiceEvent::ProbeProposal(ProbeProposal::new(self.src, reader, self.datagram)),
               ));
               break;
             }
@@ -1262,29 +1222,14 @@ where
             self.section = Section::Additional;
             continue;
           }
-          if self.authority_idx >= self.reader.header().authority_count() {
+          let r = if self.authority_idx < reader.header().authority_count() {
+            reader.authority().nth(usize::from(self.authority_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::Additional;
             continue;
-          }
-          let mut auth = self.reader.authority();
-          for _ in 0..self.authority_idx {
-            let _ = auth.next();
-          }
-          let r = match auth.next() {
-            Some(Ok(r)) => r,
-            Some(Err(e)) => {
-              // skip the rest of the authority section after a
-              // parse error so the iterator terminates instead of
-              // looping on the same error indefinitely.
-              // parse_errors was already bumped by the upfront section-
-              // validation latch in Endpoint::handle — do NOT bump again.
-              self.section = Section::Done;
-              return Some(Err(HandleError::Parse(e)));
-            }
-            None => {
-              self.section = Section::Additional;
-              continue;
-            }
           };
 
           // route-level TTL=0 guard for the authority section.
@@ -1342,27 +1287,14 @@ where
             self.section = Section::Done;
             continue;
           }
-          if self.additional_idx >= self.reader.header().additional_count() {
+          let r = if self.additional_idx < reader.header().additional_count() {
+            reader.additional().nth(usize::from(self.additional_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::Done;
             continue;
-          }
-          let mut add = self.reader.additional();
-          for _ in 0..self.additional_idx {
-            let _ = add.next();
-          }
-          let r = match add.next() {
-            Some(Ok(r)) => r,
-            Some(Err(e)) => {
-              // parse_errors was already bumped in the eager walk in
-              // Endpoint::handle (which covers answers AND additionals);
-              // do NOT bump it here to avoid double-counting.
-              self.section = Section::Done;
-              return Some(Err(HandleError::Parse(e)));
-            }
-            None => {
-              self.section = Section::Done;
-              continue;
-            }
           };
           // TTL=0 additionals are withdrawals — already offered to the cache
           // eagerly, on the conditional terms noted in the Answer arm; do not

@@ -135,29 +135,29 @@ where
       self.stats.bytes_rx(data.len() as u64);
     }
 
-    let reader = MessageReader::try_parse(data).map_err(|e| {
+    let header = Header::try_parse(data).map_err(|e| {
       warn!(
         target: "mdns_proto::endpoint",
         src = %src,
-        "handle: failed to parse incoming datagram"
+        "handle: failed to parse incoming datagram header"
       );
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
-    if !reader.header().flags().opcode().is_query() {
+    if header.flags().opcode() != Opcode::Query {
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
-      return Err(HandleError::InvalidOpcode(reader.header().flags().opcode()));
+      return Err(HandleError::InvalidOpcode(header.flags().opcode()));
     }
-    if !reader.header().flags().response_code().is_no_error() {
+    if header.flags().response_code() != ResponseCode::NoError {
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidResponseCode(
-        reader.header().flags().response_code(),
+        header.flags().response_code(),
       ));
     }
-    let is_response = reader.header().flags().is_response();
+    let is_response = header.flags().is_response();
     // Self-loopback detection. The AUTHORITATIVE per-Endpoint self signal is the
     // caller's [`Provenance`]. The driver computes it by content-matching the
     // datagram against packets it recently sent, ordered by the kernel receive
@@ -206,95 +206,6 @@ where
     // A datagram nothing may act on.
     let inert = admits.all_denied();
 
-    // Single eager section-validation latch.
-    // Walk ALL FOUR sections (questions, answers, authority, additional) once
-    // to detect whether any record in any section fails to parse.  If so,
-    // bump `parse_errors(1)` exactly once per datagram.
-    //
-    // Precedence rule (exactly-one reject counter invariant):
-    //   `packets_dropped` takes precedence over malformed-section `parse_errors`,
-    //   and the two are mutually exclusive BY CONSTRUCTION: both are gated on
-    //   `Admits::all_denied`, in opposite directions, computed once above.  An
-    //   all-denied datagram is rejected wholesale — no permission it carries
-    //   admits anything — so `packets_dropped` is the sole meaningful reject
-    //   counter and the malformation is moot; running the latch for one would
-    //   bump BOTH and break the exactly-one-reject-per-`packets_rx` invariant.
-    //
-    //   The test is taken AFTER `untrusted_response` is ANDed in, which is what
-    //   keeps both directions true: a datagram denied on that axis alone is
-    //   still a whole-datagram reject and must still count as a drop, exactly as
-    //   a self-loopback one does.
-    //
-    //   A PARTIALLY permitted datagram is not a drop.  It is processed — some of
-    //   its sections route, and it can raise a §8.2 proposal or an §8.1 defence —
-    //   so it takes the not-suppressed rows below, and a malformed section in it
-    //   is counted as a parse error like any other processed datagram's.
-    //
-    // Counters per case:
-    //   • all-denied (self-loopback and/or untrusted QR=1), malformed or not
-    //       → `packets_dropped(1)` only (latch skipped)
-    //   • anything admitted, malformed section
-    //       → `parse_errors(1)` only (latch fires)
-    //   • anything admitted, well-formed
-    //       → 0 reject counters (latch fires, finds nothing)
-    //   • header parse fail / invalid opcode / invalid rcode
-    //       → their own single counter (unchanged, precede this point)
-    //
-    // The latch also catches errors in sections skipped by the routing iterator:
-    //   • `answer_questions=false` → Questions arm skipped; latch still walks it
-    //   • non-5353 source port → Authority conflict-routing skipped; latch walks
-    //     authority regardless (port gate governs routing, not byte-validity)
-    //   • a denied PERMISSION → that arm yields nothing; latch walks its section
-    //     regardless, on the same reasoning — a permission governs routing, not
-    //     byte-validity
-    //
-    // Protocol-behaviour contract: this validation ONLY adds accounting.
-    // It does NOT introduce new drops or change which records get processed
-    // by the routing iterator — lenient routing (process valid parts) is
-    // preserved.
-    //
-    // `packets_dropped` counts only WHOLE-DATAGRAM rejects: invalid opcode,
-    // invalid rcode, and an all-denied datagram. A section-level suppression —
-    // the routing iterator's Authority gate on a non-5353 source, say — leaves
-    // the datagram's other sections routing, so it is not a drop and bumps
-    // nothing. The Authority arm restates this where it applies it.
-    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    if !inert {
-      let mut section_parse_error = false;
-      // Questions: walk regardless of `answer_questions` config —
-      // a malformed question byte-stream is a datagram-level error.
-      if !section_parse_error {
-        for q in reader.questions() {
-          if q.is_err() {
-            section_parse_error = true;
-            break;
-          }
-        }
-      }
-      // Answers + Additional: chained, matching the eager walk below.
-      if !section_parse_error {
-        for r in reader.answers().chain(reader.additional()) {
-          if r.is_err() {
-            section_parse_error = true;
-            break;
-          }
-        }
-      }
-      // Authority: walk regardless of `src.port()` — the port gate only
-      // governs conflict routing, not whether the bytes are well-formed.
-      if !section_parse_error {
-        for r in reader.authority() {
-          if r.is_err() {
-            section_parse_error = true;
-            break;
-          }
-        }
-      }
-      if section_parse_error {
-        self.stats.parse_errors(1);
-      }
-    }
-
     trace!(
       target: "mdns_proto::endpoint",
       src = %src,
@@ -316,9 +227,52 @@ where
         untrusted_response,
         "handle: dropped a datagram nothing admits"
       );
+      // Whole-datagram suppression takes precedence over section parse errors
+      // so `packets_dropped` and `parse_errors` remain mutually exclusive per
+      // received datagram; skip section parsing entirely for inert packets.
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
+      self.datagram_seq = self.datagram_seq.wrapping_add(1);
+      return Ok(RouteEvents {
+        src,
+        reader: None,
+        now,
+        is_response,
+        datagram: crate::event::DatagramId::new(self.datagram_seq),
+        proposal_service_cursor: None,
+        question_idx: 0,
+        service_cursor: 0,
+        answer_idx: 0,
+        authority_idx: 0,
+        pending_query: None,
+        answer_query_cursor: None,
+        answer_service_cursor: None,
+        answer_service_done: false,
+        authority_service_cursor: None,
+        additional_idx: 0,
+        additional_service_cursor: None,
+        additional_service_done: false,
+        additional_query_cursor: None,
+        relinquished_screen: None,
+        admits,
+        section: Section::Done,
+        endpoint: self,
+      });
     }
+
+    // Single-pass parse of all four sections (questions, answers, authority,
+    // additional). Malformed section framing fails upfront with exactly one
+    // `parse_errors(1)` increment, and subsequent section iterators run in O(1).
+    let reader = MessageReader::try_parse(data).map_err(|e| {
+      warn!(
+        target: "mdns_proto::endpoint",
+        src = %src,
+        "handle: failed to parse incoming datagram sections"
+      );
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      self.stats.parse_errors(1);
+      HandleError::Parse(e)
+    })?;
     // + cache population: walk the answer section ONCE, eagerly
     // applying side effects so that dropping the returned `RouteEvents`
     // iterator early cannot lose state:
@@ -367,19 +321,6 @@ where
       // additionals are skipped below by the same is_response gates as QR=0
       // answers — additionals are never known-answer hints.)
       for r in reader.answers().chain(reader.additional()) {
-        let r = match r {
-          Ok(r) => r,
-          // Malformed record — the single upfront section-validation latch
-          // (above, before routing) has already bumped `parse_errors(1)` for
-          // this datagram.  Do NOT bump it again here — that would double-count.
-          // Stop walking: a malformed record means subsequent cursors are
-          // unreliable (the MessageReader's skip_records / skip_questions
-          // helpers return None on failure, and the Records iterator latches
-          // remaining=0 after the first error).
-          Err(_) => {
-            break;
-          }
-        };
 
         // eager query state update.  Apply this answer to every
         // matching owned Query in a single mutable pass.  iter_mut is
@@ -454,7 +395,7 @@ where
         // the stored and incoming bytes makes those comparisons encoding- and
         // case-independent (the cache never surfaces rdata for display). A
         // malformed / over-length name-bearing record is dropped, not cached.
-        let rdata = match r.canonical_rdata_folded() {
+        let rdata = match crate::wire::canonical_rdata_folded(&r) {
           Ok(v) => v,
           Err(_) => continue,
         };
@@ -475,16 +416,15 @@ where
         // downgraded to `cache_flush=false`, leaving older siblings
         // stale until expiry.  Gate on `ttl != 0`.
         let rtype = r.rtype();
-        // thread the wire rclass into the cache so non-IN class
-        // records don't collide with IN entries.  The cache-flush high
-        // bit is already consumed via r.cache_flush(); r.rclass()
-        // returns the remaining class value (typically IN).
-        let rclass = r.rclass();
+        // Split the wire CLASS field via `mdns_class()` so bit 15 (RFC 6762
+        // §10.2 cache-flush) is separated from the base 15-bit RR class.
+        let mc = r.mdns_class();
+        let rclass = mc.class();
         // per-packet flush dedup keys on (name, rtype, rclass),
         // not just (name, rtype) — otherwise a class-A flush record in
         // the same packet would suppress a class-B flush record for
         // the same name/type.
-        let do_flush = r.cache_flush()
+        let do_flush = mc.high_bit()
           && r.ttl() != 0
           && !flushed_in_packet
             .iter()
@@ -520,10 +460,10 @@ where
     // about the link, so a datagram it does not believe should inflate neither.
     if admits.observation() && !is_response && src.port() == crate::constants::MDNS_PORT {
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      for q in reader.questions() {
-        match q {
-          Ok(_) => self.stats.questions_rx(1),
-          Err(_) => break,
+      {
+        let qcount = reader.header().question_count();
+        if qcount > 0 {
+          self.stats.questions_rx(u64::from(qcount));
         }
       }
     }
@@ -540,14 +480,11 @@ where
       && !reader.header().flags().is_truncated()
     {
       for q in reader.questions() {
-        let q = match q {
-          Ok(q) => q,
-          Err(_) => break,
-        };
         // A QU (unicast-response) question is answered unicast to the asker, so
         // it does NOT elicit the multicast answers our query needs — only a
         // shared QM question is a genuine duplicate of ours. Class-gate to IN.
-        if q.unicast_response_requested() || !q.qclass().is_in() {
+        let qmc = q.mdns_class();
+        if qmc.high_bit() || qmc.class() != ResourceClass::In {
           continue;
         }
         for (_, query) in self.queries.iter_mut() {
@@ -557,8 +494,8 @@ where
           // Same question: identical qtype + qclass and a case-insensitive
           // qname match (an ANY query is only a duplicate of another ANY).
           if query.qtype() == q.qtype()
-            && query.qclass() == q.qclass()
-            && names_match(query.qname(), q.qname())
+            && query.qclass() == qmc.class()
+            && names_match(query.qname(), &q.qname())
           {
             #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             let suppressed = query.note_duplicate_question(now);
@@ -579,7 +516,7 @@ where
     self.datagram_seq = self.datagram_seq.wrapping_add(1);
     Ok(RouteEvents {
       src,
-      reader,
+      reader: Some(reader),
       now,
       is_response,
       datagram: crate::event::DatagramId::new(self.datagram_seq),
@@ -599,18 +536,7 @@ where
       additional_query_cursor: None,
       relinquished_screen: None,
       admits,
-      // A datagram no permission admits yields zero events, and is handed back
-      // PRE-DRAINED rather than walked. The per-arm gates below would each
-      // decline it, but only after four sections had been iterated to produce
-      // nothing — and an endpoint whose driver has no source-port gate of its
-      // own reaches this from the network, so the walk is attacker-reachable
-      // work. We still construct a valid iterator so the caller's loop runs
-      // cleanly.
-      section: if inert {
-        Section::Done
-      } else {
-        Section::Questions
-      },
+      section: Section::Questions,
       endpoint: self,
     })
   }

@@ -12,15 +12,15 @@ fn drain_name(name: &NameRef<'_>) {
 }
 
 fn inspect_record(rec: &Ref<'_>, scratch: &mut Vec<u8>) {
-  drain_name(rec.name());
+  drain_name(&rec.name());
   if let Ok(rdata) = rec.rdata_view() {
     match rdata {
-      Rdata::Ptr(p) => drain_name(p.target()),
-      Rdata::Cname(c) => drain_name(c.target()),
-      Rdata::Srv(s) => drain_name(s.target()),
+      Rdata::Ptr(p) => drain_name(&p.target()),
+      Rdata::Cname(c) => drain_name(&c.target()),
+      Rdata::Srv(s) => drain_name(&s.target()),
       Rdata::Nsec(n) => {
-        drain_name(n.next_name());
-        let _ = n.type_bitmap_slice();
+        drain_name(&n.next_domain());
+        let _ = n.type_bitmap().as_bytes();
       }
       Rdata::Txt(t) => {
         for seg in t.segments() {
@@ -30,7 +30,7 @@ fn inspect_record(rec: &Ref<'_>, scratch: &mut Vec<u8>) {
       Rdata::A(a) => {
         let _ = a.addr();
       }
-      Rdata::AAAA(a) => {
+      Rdata::Aaaa(a) => {
         let _ = a.addr();
       }
       Rdata::Other(raw) => {
@@ -49,25 +49,18 @@ fuzz_target!(|data: &[u8]| {
   if let Ok(reader) = MessageReader::try_parse(data) {
     let mut scratch = Vec::new();
     for q in reader.questions() {
-      if let Ok(q) = q {
-        drain_name(q.qname());
-        let _ = (q.qtype(), q.qclass(), q.unicast_response_requested());
-      }
+      drain_name(&q.qname());
+      let mc = q.mdns_class();
+      let _ = (q.qtype(), mc.class(), mc.high_bit());
     }
-    for r in reader.answers() {
-      if let Ok(rec) = r {
-        inspect_record(&rec, &mut scratch);
-      }
+    for rec in reader.answers() {
+      inspect_record(&rec, &mut scratch);
     }
-    for r in reader.authority() {
-      if let Ok(rec) = r {
-        inspect_record(&rec, &mut scratch);
-      }
+    for rec in reader.authority() {
+      inspect_record(&rec, &mut scratch);
     }
-    for r in reader.additional() {
-      if let Ok(rec) = r {
-        inspect_record(&rec, &mut scratch);
-      }
+    for rec in reader.additional() {
+      inspect_record(&rec, &mut scratch);
     }
   }
 });

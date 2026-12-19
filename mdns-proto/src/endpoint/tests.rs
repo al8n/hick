@@ -744,7 +744,7 @@ fn additional_section_srv_for_instance_routes_probe_conflict() {
   // record bytes, different section (the builder has no push_*_additional).
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   let target = Name::try_from_str("other-host.local.").unwrap();
@@ -795,7 +795,7 @@ fn additional_conflict_not_replayed_across_query_events() {
   // QR=1 SRV for the instance, relocated from ANSWER to ADDITIONAL.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   let target = Name::try_from_str("other-host.local.").unwrap();
@@ -1390,7 +1390,7 @@ fn self_packet_does_not_populate_cache() {
   // — the passive-observation cache writes from the answer section.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&observed, 120, Ipv4Addr::new(10, 0, 0, 9), false)
@@ -1918,7 +1918,7 @@ fn collected_answers_survive_terminal_until_cancel() {
   // Feed a RESPONSE answer to populate collected_answers.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   let addr = Ipv4Addr::new(10, 0, 0, 7);
@@ -2008,7 +2008,7 @@ fn an_answer_processed_past_the_query_deadline_is_not_collected() {
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let response = |addr: Ipv4Addr, buf: &mut [u8]| -> usize {
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(buf, hdr).unwrap();
     b.push_a_answer(&qname, 120, addr, false).unwrap();
@@ -2119,7 +2119,7 @@ fn a_refused_answer_is_not_routed_to_its_query() {
   let mut buf = [0u8; 512];
   let answer_section = |addr: Ipv4Addr, buf: &mut [u8]| -> usize {
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(buf, hdr).unwrap();
     b.push_a_answer(&qname, 120, addr, false).unwrap();
@@ -2264,7 +2264,7 @@ fn an_uncollected_answer_is_still_routed_to_its_query() {
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&qname, 120, Ipv4Addr::new(10, 0, 0, 7), false)
@@ -2327,7 +2327,7 @@ fn dropping_route_events_does_not_lose_query_state() {
   // RESPONSE packet with an A answer.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&qname, 120, Ipv4Addr::new(10, 0, 0, 9), false)
@@ -2397,7 +2397,7 @@ fn pre_poll_terminal_freeze_closes_race() {
   // false even though is_done is true.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&qn, 120, Ipv4Addr::new(10, 0, 0, 7), false)
@@ -2462,7 +2462,7 @@ fn query_ignores_ttl_zero_goodbye_records() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&qn, 120, Ipv4Addr::new(10, 0, 0, 7), false)
@@ -2484,7 +2484,7 @@ fn query_ignores_ttl_zero_goodbye_records() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     // TTL=0 is the deletion marker.
@@ -2828,7 +2828,7 @@ fn cache_flush_within_one_packet_preserves_full_rrset() {
   // mDNS announcement of a multi-address host).
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 1), true)
@@ -2889,7 +2889,7 @@ fn qr1_answer_for_instance_name_emits_probe_conflict() {
   // unique RRset; ProbeConflict is gated to SRV/TXT).
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   let srv_target = Name::try_from_str("other-host.local.").unwrap();
@@ -2942,7 +2942,7 @@ fn qr1_answer_for_host_name_emits_host_conflict() {
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 2), false)
@@ -3135,7 +3135,7 @@ fn cache_flush_deferred_expiry_preserves_refreshed_rrset() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 1), true)
@@ -3160,7 +3160,7 @@ fn cache_flush_deferred_expiry_preserves_refreshed_rrset() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 2), true)
@@ -3242,7 +3242,7 @@ fn flush_marker_keys_on_rclass_so_mixed_class_does_not_suppress() {
   // sibling gets clamped via the normal handle path.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   // Two IN cache_flush A records with different rdata.  This exercises
@@ -3387,7 +3387,7 @@ fn cache_flush_preserves_recent_siblings_across_packets() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 1), true)
@@ -3412,7 +3412,7 @@ fn cache_flush_preserves_recent_siblings_across_packets() {
   {
     let mut buf = [0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 2), true)
@@ -3497,7 +3497,7 @@ fn ttl_zero_does_not_consume_flush_marker() {
   // followed by (ii) TTL=120/cache_flush for 10.0.0.3.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&host, 0, Ipv4Addr::new(10, 0, 0, 1), true)
@@ -3537,9 +3537,8 @@ fn ttl_zero_does_not_consume_flush_marker() {
 // ── iterator terminates after parse errors ───────────────────
 
 /// A malformed answer/authority record must not pin the iterator
-/// returning the same Err on every call — the section must advance
-/// (or transition to Done) after the error so the iterator
-/// eventually returns None.
+/// A malformed answer section must fail upfront in `handle` rather than
+/// trapping any caller in an infinite iterator loop.
 #[test]
 fn malformed_record_does_not_loop_forever() {
   use crate::wire::Header;
@@ -3552,36 +3551,21 @@ fn malformed_record_does_not_loop_forever() {
   // claims 1 answer but the body is empty so parsing fails.
   let mut buf = [0u8; 32];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   hdr.set_answer_count(1);
-  let header_len = hdr.write(&mut buf).unwrap();
+  let header_len = hdr.write_into(&mut buf).unwrap();
   let pkt = &buf[..header_len]; // body absent -> malformed answer
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
 
-  let events = e.handle(
+  let res = e.handle(
     now,
     Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
-  let mut total_polls = 0u32;
-  let mut error_count = 0u32;
-  for ev in events {
-    total_polls = total_polls.saturating_add(1);
-    if ev.is_err() {
-      error_count = error_count.saturating_add(1);
-    }
-    if total_polls > 10 {
-      panic!(
-        "iterator must terminate after parse error; \
-           seen {error_count} errors in {total_polls} polls without None"
-      );
-    }
-  }
-  // Iterator terminated.  Bounded error count: at most one per section.
+  );
   assert!(
-    error_count <= 3,
-    "at most one parse error per section (3 sections); got {error_count}"
+    matches!(res, Err(HandleError::Parse(_))),
+    "truncated answer section must return Err(HandleError::Parse) upfront"
   );
 }
 
@@ -3924,11 +3908,11 @@ fn answer_questions_false_defends_only_against_a_real_proposal() {
     assert!(
       reader
         .questions()
-        .any(|q| !crate::endpoint::name_fully_decodes(q.unwrap().qname())),
+        .any(|q| !crate::endpoint::name_fully_decodes(&q.qname())),
       "precondition: one QNAME really does fail to decode"
     );
     assert_eq!(
-      reader.authority().filter(|r| r.is_ok()).count(),
+      reader.authority().count(),
       1,
       "precondition: the authority record is still surfaced, so the gate reaches \
        the question section at all"
@@ -4050,7 +4034,7 @@ fn qr1_ttl_zero_does_not_emit_to_query_events() {
   // QR=1 response packet with a TTL=0 answer for the query name.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&qname, 0, Ipv4Addr::new(10, 0, 0, 7), false)
@@ -4117,7 +4101,7 @@ fn terminated_query_rejects_late_answers() {
   let pre_terminal_addr = Ipv4Addr::new(10, 0, 0, 7);
   {
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     b.push_a_answer(&qn, 120, pre_terminal_addr, false).unwrap();
@@ -4151,7 +4135,7 @@ fn terminated_query_rejects_late_answers() {
   // ToQuery event for the terminated query.
   let mut buf2 = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf2, hdr).unwrap();
   b.push_a_answer(&qn, 120, Ipv4Addr::new(10, 0, 0, 99), false)
@@ -4214,7 +4198,7 @@ fn sweep_terminated_queries_prunes_only_terminated() {
     )
     .unwrap();
   let h_long = e
-    .try_start_query(QuerySpec::new(qn.clone(), ResourceType::AAAA), now)
+    .try_start_query(QuerySpec::new(qn.clone(), ResourceType::Aaaa), now)
     .unwrap();
   assert_eq!(e.queries.len(), 2);
 
@@ -4653,13 +4637,13 @@ fn response_answer_fans_out_to_type_compatible_queries() {
   // Register an A query AND an AAAA query for the same name.
   let spec_a = QuerySpec::new(qname.clone(), ResourceType::A);
   let h_a = e.try_start_query(spec_a, now).unwrap();
-  let spec_aaaa = QuerySpec::new(qname.clone(), ResourceType::AAAA);
+  let spec_aaaa = QuerySpec::new(qname.clone(), ResourceType::Aaaa);
   let h_aaaa = e.try_start_query(spec_aaaa, now).unwrap();
 
   // Build a RESPONSE packet (QR=1) with an AAAA answer for the name.
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   let aaaa = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
@@ -4720,7 +4704,7 @@ fn response_answer_fans_out_to_any_and_specific_routes() {
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&qname, 120, Ipv4Addr::new(10, 0, 0, 9), false)
@@ -4927,7 +4911,6 @@ fn poll_withdrawal_emits_ttl0_and_retains_sibling_host_addr() {
   let mut saw_subtype = false;
   let mut withdrawn_v4: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
   for rec in reader.answers() {
-    let rec = rec.unwrap();
     assert_eq!(rec.ttl(), 0, "every goodbye record must carry TTL 0");
     match rec.rtype() {
       crate::wire::ResourceType::A => {
@@ -4936,7 +4919,7 @@ fn poll_withdrawal_emits_ttl0_and_retains_sibling_host_addr() {
         withdrawn_v4.push(Ipv4Addr::new(d[0], d[1], d[2], d[3]));
       }
       crate::wire::ResourceType::Ptr => {
-        if names_match(&sub, rec.name()) {
+        if names_match(&sub, &rec.name()) {
           saw_subtype = true;
         } else {
           saw_instance = true;
@@ -5009,7 +4992,6 @@ fn poll_withdrawn_v4(
   let reader = crate::wire::MessageReader::try_parse(buf.get(..len).unwrap()).unwrap();
   let mut withdrawn = std::vec::Vec::new();
   for rec in reader.answers() {
-    let rec = rec.unwrap();
     if rec.rtype() == crate::wire::ResourceType::A {
       let d = rec.rdata();
       withdrawn.push(Ipv4Addr::new(d[0], d[1], d[2], d[3]));
@@ -6088,7 +6070,6 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
     let mut v4: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
     let mut v6: std::vec::Vec<std::net::Ipv6Addr> = std::vec::Vec::new();
     for rec in reader.answers() {
-      let rec = rec.unwrap();
       assert_eq!(rec.ttl(), 0, "every goodbye record must carry TTL 0");
       match rec.rtype() {
         crate::wire::ResourceType::A => {
@@ -6096,7 +6077,7 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
           assert_eq!(d.len(), 4, "A rdata is 4 bytes");
           v4.push(Ipv4Addr::new(d[0], d[1], d[2], d[3]));
         }
-        crate::wire::ResourceType::AAAA => {
+        crate::wire::ResourceType::Aaaa => {
           let d = rec.rdata();
           assert_eq!(d.len(), 16, "AAAA rdata is 16 bytes");
           let mut o = [0u8; 16];
@@ -6104,9 +6085,9 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
           v6.push(std::net::Ipv6Addr::from(o));
         }
         crate::wire::ResourceType::Srv => {
-          if names_match(&old_name, rec.name()) {
+          if names_match(&old_name, &rec.name()) {
             saw_old = true;
-          } else if names_match(&new_name, rec.name()) {
+          } else if names_match(&new_name, &rec.name()) {
             saw_new = true;
           }
         }
@@ -6471,15 +6452,14 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
   let mut saw_old_srv = false;
   let mut saw_host_addr = false;
   for rec in reader.answers() {
-    let rec = rec.unwrap();
     assert_eq!(rec.ttl(), 0, "every rename-goodbye record carries TTL 0");
     match rec.rtype() {
       crate::wire::ResourceType::Srv => {
-        if names_match(&old_name, rec.name()) {
+        if names_match(&old_name, &rec.name()) {
           saw_old_srv = true;
         }
       }
-      crate::wire::ResourceType::A | crate::wire::ResourceType::AAAA => saw_host_addr = true,
+      crate::wire::ResourceType::A | crate::wire::ResourceType::Aaaa => saw_host_addr = true,
       _ => {}
     }
   }
@@ -6665,9 +6645,8 @@ fn rename_only_withdrawal_emits_old_name_goodbye() {
     let reader = crate::wire::MessageReader::try_parse(buf.get(..len).unwrap()).unwrap();
     let mut saw_old = false;
     for rec in reader.answers() {
-      let rec = rec.unwrap();
       assert_eq!(rec.ttl(), 0);
-      if rec.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, rec.name()) {
+      if rec.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, &rec.name()) {
         saw_old = true;
       }
     }
@@ -6806,11 +6785,10 @@ fn dual_name_each_fits_but_combined_would_not() {
     let mut saw_new = false;
     let mut saw_old = false;
     for r in reader.answers() {
-      let r = r.unwrap();
       if r.rtype() == crate::wire::ResourceType::Srv {
-        if names_match(&new_name, r.name()) {
+        if names_match(&new_name, &r.name()) {
           saw_new = true;
-        } else if names_match(&old_name, r.name()) {
+        } else if names_match(&old_name, &r.name()) {
           saw_old = true;
         }
       }
@@ -6935,8 +6913,7 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
   let (len, tok) = (round.len(), round.token());
   let reader = crate::wire::MessageReader::try_parse(small.get(..len).unwrap()).unwrap();
   let saw_old = reader.answers().any(|r| {
-    let r = r.unwrap();
-    r.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, r.name())
+    r.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, &r.name())
   });
   assert!(
     saw_old,
@@ -7261,20 +7238,19 @@ fn a_reclaim_keeps_the_goodbye_a_dropped_subtype_still_needs() {
   let mut saw_type_ptr = false;
   let mut saw_unique = false;
   for rec in reader.answers() {
-    let rec = rec.unwrap();
     assert_eq!(rec.ttl(), 0, "every goodbye record carries TTL 0");
     match rec.rtype() {
       crate::wire::ResourceType::Ptr => {
         assert!(
           matches!(
             rec.rdata_view(),
-            Ok(crate::wire::Rdata::Ptr(p)) if names_match(&name, p.target())
+            Ok(crate::wire::Rdata::Ptr(p)) if names_match(&name, &p.target())
           ),
           "a surviving PTR still points at the old instance name"
         );
-        saw_kept_sub |= names_match(&kept_sub, rec.name());
-        saw_type_ptr |= names_match(&Name::try_from_str("_ipp._tcp.local.").unwrap(), rec.name());
-        ptr_owners.push(names_match(&removed_sub, rec.name()));
+        saw_kept_sub |= names_match(&kept_sub, &rec.name());
+        saw_type_ptr |= names_match(&Name::try_from_str("_ipp._tcp.local.").unwrap(), &rec.name());
+        ptr_owners.push(names_match(&removed_sub, &rec.name()));
       }
       crate::wire::ResourceType::Srv | crate::wire::ResourceType::Txt => saw_unique = true,
       _ => {}
@@ -8502,10 +8478,10 @@ fn qr0_known_answer_fans_out_to_a_later_matching_service() {
 
 // ── route iterator: ADDITIONAL-section parse error + TTL=0 withdrawal ──
 
-/// a malformed record in the ADDITIONAL section of a QR=1 response
-/// must surface as `HandleError::Parse` from the route iterator (after any
-/// well-formed earlier additionals are delivered), not be silently swallowed.
-/// The header overstates ARCOUNT, so the iterator walks into truncated bytes.
+/// A malformed record in the ADDITIONAL section of a QR=1 response must
+/// surface upfront as `HandleError::Parse` from `Endpoint::handle`, not be
+/// silently swallowed. The header overstates ARCOUNT, so whole-message section
+/// validation rejects the truncated additional record before routing.
 #[test]
 fn additional_section_malformed_record_surfaces_parse_error() {
   use crate::{config::QuerySpec, wire::ResourceType};
@@ -8534,24 +8510,13 @@ fn additional_section_malformed_record_surfaces_parse_error() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let mut saw_to_query = false;
-  let mut saw_parse_err = false;
-  for ev in route_events(&mut e, now,
-    Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter() {
-    match ev {
-      Ok(TestRoute::ToQuery(_)) => saw_to_query = true,
-      Err(HandleError::Parse(_)) => saw_parse_err = true,
-      _ => {}
-    }
-  }
-  assert!(
-    saw_to_query,
-    "the well-formed first additional must still reach the active query"
+  let res = e.handle(
+    now,
+    Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip),
   );
   assert!(
-    saw_parse_err,
-    "a malformed additional record must surface HandleError::Parse from the iterator"
+    matches!(res, Err(HandleError::Parse(_))),
+    "a malformed additional record must surface HandleError::Parse upfront"
   );
 }
 
@@ -9361,7 +9326,7 @@ fn a_response_of_any_type_at_our_instance_name_routes_a_conflict() {
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&inst, 120, Ipv4Addr::new(10, 0, 0, 7), true)
@@ -9403,7 +9368,7 @@ fn a_host_address_response_still_routes_a_host_conflict() {
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 8), true)
@@ -9819,12 +9784,16 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
 
     // LAYER 2 — the fold, called for real rather than re-derived. Its terminal
     // value is the whole question: `PeerWins` and `WeHold` are §8.2.1's two
-    // verdicts, `Abandoned` is not a verdict at all.
-    let reader = crate::wire::MessageReader::try_parse(&datagram).unwrap();
-    let recs = records();
-    let pp = crate::event::ProbeProposal::new(src, reader, crate::event::DatagramId::new(1));
-    let verdict = crate::service::proposal::adjudicate(&pp, &recs);
-    let reaches_a_verdict = !matches!(verdict, crate::service::proposal::Verdict::Abandoned(_));
+    // verdicts, `Abandoned` (or an upfront framing rejection) is not a verdict.
+    let verdict = crate::wire::MessageReader::try_parse(&datagram).ok().map(|reader| {
+      let recs = records();
+      let pp = crate::event::ProbeProposal::new(src, reader, crate::event::DatagramId::new(1));
+      crate::service::proposal::adjudicate(&pp, &recs)
+    });
+    let reaches_a_verdict = matches!(
+      verdict,
+      Some(v) if !matches!(v, crate::service::proposal::Verdict::Abandoned(_))
+    );
 
     assert!(
       !(proposes_for_us && reaches_a_verdict) || routed,
@@ -10144,10 +10113,7 @@ fn one_admission_scope_reads_the_question_section_at_most_once() {
   );
   let admitted = reader
     .authority()
-    .filter(|r| {
-      r.as_ref()
-        .is_ok_and(|r| scope.admits(r).unwrap() == crate::endpoint::Admission::Ours)
-    })
+    .filter(|r| scope.admits(r).unwrap() == crate::endpoint::Admission::Ours)
     .count();
   assert_eq!(
     admitted, 8,
@@ -10179,7 +10145,7 @@ fn one_admission_scope_reads_the_question_section_at_most_once() {
   // proposal and leaving them out cannot shorten the list §8.2.1 compares here.
   let answers: std::vec::Vec<_> = reader
     .authority()
-    .map(|r| scope.admits(r.as_ref().unwrap()).unwrap())
+    .map(|r| scope.admits(&r).unwrap())
     .collect();
   assert_eq!(
     answers,
@@ -10694,7 +10660,7 @@ fn a_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
   let host = Name::try_from_str("h.local.").unwrap();
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, hdr).unwrap();
   b.push_aaaa_answer(&host, 120, v6, true).unwrap();
@@ -10792,7 +10758,7 @@ fn build_host_a_response_with_flush(
 ) -> usize {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(buf, hdr).unwrap();
   b.push_a_answer(owner, 120, addr, cache_flush).unwrap();
@@ -10842,7 +10808,7 @@ fn build_srv_answer_plus_additional_a(
 ) -> usize {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let n = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(buf, hdr).unwrap();
@@ -10857,10 +10823,10 @@ fn build_srv_answer_plus_additional_a(
 
 /// The `{SRV, TXT}` bitmap `push_service_nsec` writes, for the tests that build
 /// the §6.1 instance NSEC an echo of ours would carry.
-fn emitted_nsec_types() -> [u16; 2] {
+fn emitted_nsec_types() -> [crate::wire::ResourceType; 2] {
   [
-    crate::wire::ResourceType::Srv.to_u16(),
-    crate::wire::ResourceType::Txt.to_u16(),
+    crate::wire::ResourceType::Srv,
+    crate::wire::ResourceType::Txt,
   ]
 }
 
@@ -10879,7 +10845,7 @@ fn relabel_sole_additional_as_answer(pkt: &mut [u8]) {
 fn build_instance_srv_response(buf: &mut [u8], owner: &Name, port: u16, target: &Name) -> usize {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(buf, hdr).unwrap();
   b.push_srv_answer(owner, 120, 0, 0, port, target, true)
@@ -12839,10 +12805,14 @@ fn a_draining_withdrawals_exposure_screens_only_the_family_it_reached() {
 /// Build a QR=1 authoritative response carrying one instance NSEC at `owner`
 /// asserting exactly `types` — the RFC 6762 §6.1 negative a DNS-SD responder
 /// puts in the Additional section.
-fn build_instance_nsec_response(buf: &mut [u8], owner: &Name, types: &[u16]) -> usize {
+fn build_instance_nsec_response(
+  buf: &mut [u8],
+  owner: &Name,
+  types: &[crate::wire::ResourceType],
+) -> usize {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(buf, hdr).unwrap();
   b.push_nsec_additional(owner, 120, types, true).unwrap();
@@ -12930,10 +12900,10 @@ fn a_conforming_nsec_this_endpoint_never_encoded_is_not_disowned_as_its_own_echo
 
   let mut buf = [0u8; 512];
   let emitted_types = [
-    ResourceType::Srv.to_u16(),
-    ResourceType::Txt.to_u16(),
-    ResourceType::A.to_u16(),
-    ResourceType::AAAA.to_u16(),
+    ResourceType::Srv,
+    ResourceType::Txt,
+    ResourceType::A,
+    ResourceType::Aaaa,
   ];
   let n = build_instance_nsec_response(&mut buf, &name, &emitted_types);
   assert_eq!(
@@ -12943,7 +12913,7 @@ fn a_conforming_nsec_this_endpoint_never_encoded_is_not_disowned_as_its_own_echo
      screen is narrowed, not disabled"
   );
 
-  let twin_types = [ResourceType::Srv.to_u16(), ResourceType::Txt.to_u16()];
+  let twin_types = [ResourceType::Srv, ResourceType::Txt];
   let n = build_instance_nsec_response(&mut buf, &name, &twin_types);
   assert_eq!(
     probe_unscreened_from(&mut e, &buf[..n], now, "192.168.1.99:5353"),
@@ -13016,7 +12986,7 @@ fn the_history_screen_runs_once_per_record_however_many_services_match() {
   let n = {
     use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
     for i in 0..RECORDS {
@@ -13781,7 +13751,7 @@ fn an_identical_then_differing_address_at_one_host_counts_once() {
   let host = Name::try_from_str("h.local.").unwrap();
   let mut buf = std::vec![0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let n = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
@@ -13826,7 +13796,7 @@ fn two_contested_host_names_in_one_datagram_count_twice() {
   let hb = Name::try_from_str("hb.local.").unwrap();
   let mut buf = std::vec![0u8; 512];
   let mut hdr = Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let n = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).unwrap();
@@ -13859,7 +13829,7 @@ fn one_address_at_a_shared_host_name_counts_once_however_many_services_hold_it()
   let host = Name::try_from_str("shared.local.").unwrap();
   let mut buf = std::vec![0u8; 512];
   let mut hdr = crate::wire::Header::new();
-  hdr.flags_mut().set_response();
+  hdr.flags_mut().set_response(true);
   let n = {
     let mut b: crate::wire::MessageBuilder<'_, { crate::wire::DEFAULT_COMPRESSION_TABLE }> =
       crate::wire::MessageBuilder::try_new(&mut buf, hdr).unwrap();
@@ -14772,7 +14742,7 @@ fn one_datagram_counts_two_owners_whatever_order_its_records_arrive_in() {
     let theirs = Ipv4Addr::new(192, 168, 1, 200);
     let mut buf = std::vec![0u8; 512];
     let mut hdr = Header::new();
-    hdr.flags_mut().set_response();
+    hdr.flags_mut().set_response(true);
     let n = {
       let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
         MessageBuilder::try_new(&mut buf, hdr).unwrap();
@@ -14837,4 +14807,50 @@ fn a_latched_rename_cannot_move_the_name_a_goodbye_is_retracting() {
       "and the caller is told of no rename, because none happened"
     );
   }
+}
+
+#[test]
+fn received_accessors_roundtrip_all_fields() {
+  let src: core::net::SocketAddr = "192.0.2.10:5353".parse().unwrap();
+  let local_ip: core::net::IpAddr = "192.0.2.1".parse().unwrap();
+  let bytes = [1u8, 2, 3, 4];
+  let rx = Received::new(src, &bytes, Provenance::NotFromUs)
+    .with_interface(Some(7))
+    .with_local_ip(local_ip);
+  assert_eq!(rx.src(), src);
+  assert_eq!(rx.data(), &bytes);
+  assert_eq!(rx.provenance(), Provenance::NotFromUs);
+  assert_eq!(rx.interface_index(), Some(7));
+  assert_eq!(rx.local_ip(), Some(local_ip));
+}
+
+#[test]
+fn debug_and_to_query_into_event() {
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let (_, route) = e.services.iter().next().unwrap();
+  let dbg_route = std::format!("{route:?}");
+  assert!(dbg_route.contains("ServiceRoute"));
+  assert!(dbg_route.contains("printer._ipp._tcp.local."));
+
+  let dbg_flood = std::format!("{:?}", ConflictFlood::<StdInstant>::new());
+  assert!(dbg_flood.contains("ConflictFlood"));
+
+  let tq = crate::event::ToQuery::new(
+    QueryHandle::from_raw(3),
+    crate::event::QueryEvent::Truncated,
+  );
+  assert_eq!(tq.handle(), QueryHandle::from_raw(3));
+  assert!(matches!(tq.event(), crate::event::QueryEvent::Truncated));
+  assert!(matches!(
+    tq.into_event(),
+    crate::event::QueryEvent::Truncated
+  ));
 }

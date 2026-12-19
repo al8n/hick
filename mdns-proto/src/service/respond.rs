@@ -19,7 +19,7 @@ use crate::{
 /// canonical used for §8.2 tiebreak, §9 conflict comparison, and KAS-hint
 /// matching stays byte-symmetric with what a peer actually receives (a peer's
 /// compliant empty TXT — a single 0x00 — canonicalizes to the same bytes under
-/// [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED)).
+/// [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED)).
 // `'a` reads as single-use, but it cannot be elided at our 1.91 MSRV:
 // anonymous lifetimes in `impl Trait` are unstable before they stabilized
 // (rustc E0658), so the lifetime must stay named.
@@ -61,7 +61,7 @@ pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] = [
 ];
 
 /// The canonical rdata forms `records` puts at its INSTANCE name for `rtype`, in
-/// the SAME byte format [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED)
+/// the SAME byte format [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED)
 /// produces for a peer record — so a §9 conflict check can tell identical
 /// (consistent) rdata from a real conflict. SRV → priority+weight+port (BE) +
 /// lowercased wire-form host; TXT → length-prefixed segments; NSEC → see
@@ -234,8 +234,8 @@ fn push_service_nsec<const COMP_N: usize>(
 /// answer to "what is at that name" — ask [`instance_rrset_types`] for what this
 /// record set puts there, and [`emitted_nsec_types`] for how far that may be
 /// asserted.
-pub(crate) const INSTANCE_NSEC_TYPES: [u16; 2] =
-  [ResourceType::Srv.to_u16(), ResourceType::Txt.to_u16()];
+pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
+  [ResourceType::Srv, ResourceType::Txt];
 
 /// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — this record set's
 /// view of that name, which is not the same thing as the name's contents; see
@@ -251,14 +251,14 @@ pub(crate) const INSTANCE_NSEC_TYPES: [u16; 2] =
 /// through [`our_nsec_identities`]. While they were separate, the emitted NSEC
 /// asserted `{SRV, TXT}` at a name the same datagram was putting addresses at —
 /// a §6.1 negative answer denying records its own announcement carried.
-fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
-  let mut types: std::vec::Vec<u16> = INSTANCE_NSEC_TYPES.to_vec();
+fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
+  let mut types: std::vec::Vec<ResourceType> = INSTANCE_NSEC_TYPES.to_vec();
   if records.instance().same_owner(records.host()) {
     if !records.a_addrs_slice().is_empty() {
-      types.push(ResourceType::A.to_u16());
+      types.push(ResourceType::A);
     }
     if !records.aaaa_addrs_slice().is_empty() {
-      types.push(ResourceType::AAAA.to_u16());
+      types.push(ResourceType::Aaaa);
     }
   }
   types
@@ -317,45 +317,12 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
 /// Of the two bitmaps available at a shared name, this is also the narrower
 /// denial: `{SRV, TXT, A}` denies one address family where `{SRV, TXT}` denied
 /// both.
-pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
+pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
   instance_rrset_types(records)
 }
 
-/// The RFC 4034 §4.1.2 type-bitmap bytes for `present_types`, appended to `out`.
-///
-/// MIRRORS [`crate::wire::MessageBuilder::push_nsec_additional`], which cannot
-/// be reused: it writes through a fixed-size cursor with no allocator, because
-/// it must work on the bare-metal targets. The duplication is pinned by a test
-/// that builds a real NSEC with the builder, parses it back, and requires the
-/// two encodings to be byte-identical — so a change to either side that is not
-/// made to both fails rather than silently un-recognising our own record.
-fn write_nsec_type_bitmap(present_types: &[u16], out: &mut std::vec::Vec<u8>) {
-  let mut bitmap = [0u8; 32];
-  let mut max_byte: Option<usize> = None;
-  for &t in present_types {
-    if t >= 256 {
-      continue;
-    }
-    let byte_idx = usize::from(t >> 3);
-    #[allow(clippy::cast_possible_truncation)]
-    let mask = 0x80u8 >> (t & 0x07);
-    if let Some(slot) = bitmap.get_mut(byte_idx) {
-      *slot |= mask;
-      max_byte = Some(max_byte.map_or(byte_idx, |m| m.max(byte_idx)));
-    }
-  }
-  let Some(max_byte) = max_byte else {
-    return;
-  };
-  let blen = max_byte.saturating_add(1);
-  out.push(0); // window block number 0
-  #[allow(clippy::cast_possible_truncation)]
-  out.push(blen as u8);
-  out.extend(bitmap.iter().take(blen));
-}
-
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the
-/// identity form [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED) yields
+/// identity form [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) yields
 /// for a peer's record: `next_name` — the owner name itself (§6.1) — in
 /// case-folded wire form, then the RFC 4034 §4.1.2 type bitmap.
 ///
@@ -397,10 +364,13 @@ pub(crate) fn our_nsec_identities(records: &ServiceRecords) -> std::vec::Vec<std
 
 /// The instance-NSEC identity for one type bitmap: `next_name` — the owner name
 /// itself (§6.1) — in case-folded wire form, then the RFC 4034 §4.1.2 bitmap.
-fn nsec_identity(records: &ServiceRecords, types: &[u16]) -> std::vec::Vec<u8> {
+fn nsec_identity(records: &ServiceRecords, types: &[ResourceType]) -> std::vec::Vec<u8> {
   let mut out = std::vec::Vec::new();
   super::proposal::write_canonical_wire_name(records.instance().as_str(), &mut out);
-  write_nsec_type_bitmap(types, &mut out);
+  let mut bm_buf = [0u8; 64];
+  if let Ok(n) = crate::wire::TypeBitmap::encode_into(types, &mut bm_buf) {
+    out.extend_from_slice(bm_buf.get(..n).unwrap_or(&[]));
+  }
   out
 }
 
@@ -547,7 +517,7 @@ pub(crate) const fn transmitted_envelope(
 ) -> bool {
   match rtype {
     // The unique instance and host records, every one of them an answer.
-    ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::AAAA => {
+    ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::Aaaa => {
       matches!(section, RecordSection::Answer) && cache_flush
     }
     // The §6.1 negative response, and the only thing this crate ever writes
@@ -603,7 +573,7 @@ pub(crate) fn emitted_owner_name(
   match rtype {
     ResourceType::Ptr => Some(records.service_type()),
     ResourceType::Srv | ResourceType::Txt | ResourceType::Nsec => Some(records.instance()),
-    ResourceType::A | ResourceType::AAAA => Some(records.host()),
+    ResourceType::A | ResourceType::Aaaa => Some(records.host()),
     _ => None,
   }
 }
@@ -619,8 +589,8 @@ pub(crate) fn write_announce(
 ) -> Result<(usize, bool), EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   // PTR: service-type → instance (RFC 6763 §4.1, required for DNS-SD browsers)
@@ -675,8 +645,8 @@ pub(crate) fn write_meta_response(
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   b.push_ptr_answer(meta_name, records.ttl_secs(), records.service_type())?;
@@ -698,8 +668,8 @@ pub(crate) fn write_legacy_meta_response(
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   b.push_question(meta_name, qtype, qclass, false)?;
@@ -732,8 +702,8 @@ pub(crate) fn write_legacy_response(
 ) -> Result<(usize, EmittedRecords), EncodeError> {
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   // Echo the question (no QU bit in a response).
@@ -815,8 +785,8 @@ pub(crate) fn write_goodbye(
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   push_goodbye_records(
@@ -1104,8 +1074,8 @@ where
 {
   let header = crate::wire::Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
 
@@ -1194,7 +1164,7 @@ where
   // AAAA records — canonical: 16 raw octets.
   for a in records.aaaa_addrs_slice() {
     let rdata = a.octets();
-    if !hint_matches(ResourceType::AAAA, &rdata) {
+    if !hint_matches(ResourceType::Aaaa, &rdata) {
       // AAAA — unique record: set cache-flush bit.
       b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.aaaa.push(*a);

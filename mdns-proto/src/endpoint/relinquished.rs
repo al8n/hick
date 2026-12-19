@@ -199,9 +199,9 @@ cfg_heap! {
     /// other class outright, as [`asserts`] does.
     pub(crate) rtype: ResourceType,
     /// The canonical FOLDED rdata bytes, in the form
-    /// [`crate::wire::Ref::canonical_rdata_folded`] produces for a peer record —
-    /// so the comparison is the byte equality [`asserts`] performs, not a
-    /// re-derivation of it.
+    /// [`crate::wire::CanonicalRdataForm::MDNS_FOLDED`] produces for a peer
+    /// record — so the comparison is the byte equality [`asserts`] performs,
+    /// not a re-derivation of it.
     pub(crate) rdata: std::vec::Vec<u8>,
     /// WHEN THIS IDENTITY STOPS SCREENING ON EACH FAMILY — `[v4, v6]`, `None`
     /// for a family that never transmitted it.
@@ -261,7 +261,7 @@ cfg_heap! {
       out.push((records.host().clone(), ResourceType::A, ip.octets().to_vec()));
     }
     for ip in emitted.aaaa_slice() {
-      out.push((records.host().clone(), ResourceType::AAAA, ip.octets().to_vec()));
+      out.push((records.host().clone(), ResourceType::Aaaa, ip.octets().to_vec()));
     }
     for rtype in crate::service::INSTANCE_CANONICAL_RTYPES {
       if !crate::service::instance_rtype_exposed(emitted, rtype) {
@@ -308,9 +308,10 @@ cfg_heap! {
     family: crate::transmit::Family,
     section: crate::service::RecordSection,
   ) -> bool {
+    let mc = r.mdns_class();
     matches!(family.pick(identity.expires_at), Some(expires_at) if now < expires_at)
-      && r.rclass() == ResourceClass::In
-      && crate::service::transmitted_envelope(r.rtype(), section, r.cache_flush())
+      && mc.class() == ResourceClass::In
+      && crate::service::transmitted_envelope(r.rtype(), section, mc.high_bit())
       && r.rtype() == identity.rtype
       && names_match_record(&identity.owner, r)
       && peer == Some(identity.rdata.as_slice())
@@ -448,7 +449,8 @@ cfg_heap! {
     // another class is not this set's record whatever its rdata says. The
     // callers gate on class IN already; stating it here keeps the predicate
     // true on its own terms.
-    if r.rclass() != ResourceClass::In {
+    let mc = r.mdns_class();
+    if mc.class() != ResourceClass::In {
       return false;
     }
     // THE WIRE ENVELOPE, before either half: an rrtype this crate does not write
@@ -456,7 +458,7 @@ cfg_heap! {
     // arriving without it, is not an echo of anything this endpoint multicast —
     // whatever its owner name and rdata say. Ahead of the family narrowing
     // because it is a fact about the encoders rather than about this generation.
-    if !crate::service::transmitted_envelope(r.rtype(), section, r.cache_flush()) {
+    if !crate::service::transmitted_envelope(r.rtype(), section, mc.high_bit()) {
       return false;
     }
     // ONLY the arriving family's half. See the section above.
@@ -464,7 +466,7 @@ cfg_heap! {
     if names_match_record(records.host(), r) {
       let asserted_here = match r.rdata_view() {
         Ok(crate::wire::Rdata::A(a)) => emitted.a_slice().contains(&a.addr()),
-        Ok(crate::wire::Rdata::AAAA(a)) => emitted.aaaa_slice().contains(&a.addr()),
+        Ok(crate::wire::Rdata::Aaaa(a)) => emitted.aaaa_slice().contains(&a.addr()),
         // Not an address type at all, or rdata that will not decode. Neither is
         // this set's host RRset; the instance half below may still claim it.
         _ => false,
@@ -597,7 +599,7 @@ where
       family: crate::transmit::Family,
       section: crate::service::RecordSection,
     ) -> bool {
-      let folded = r.canonical_rdata_folded().ok();
+      let folded = crate::wire::canonical_rdata_folded(r).ok();
       let peer = folded.as_deref();
       self
         .withdrawals

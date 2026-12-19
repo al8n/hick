@@ -73,9 +73,8 @@ jobs:
         run: |
           status=0
           ci/perf/run.sh "origin/$BASE_REF" || status=$?
-          if [ "$status" -ne 0 ] \
-            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
-            echo "perf: the merge-base predates the perf member; reading the head against itself"
+          if [ "$status" -ne 0 ]; then
+            echo "perf: base comparison declined (status $status); reading the head against itself"
             ci/perf/run.sh --self || true
           fi
           exit "$status"
@@ -170,9 +169,8 @@ jobs:
         run: |
           status=0
           ci/perf/run.sh "origin/$BASE_REF" || status=$?
-          if [ "$status" -ne 0 ] \
-            && ! git cat-file -e "$(git merge-base HEAD "origin/$BASE_REF"):perf/Cargo.toml" 2>/dev/null; then
-            echo "perf: the merge-base predates the perf member; reading the head against itself"
+          if [ "$status" -ne 0 ]; then
+            echo "perf: base comparison declined (status $status); reading the head against itself"
             ci/perf/run.sh --self || true
           fi
           exit "$status"

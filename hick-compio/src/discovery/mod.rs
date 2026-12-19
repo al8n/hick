@@ -24,7 +24,7 @@ use bytes::Bytes;
 use futures::future::select_all;
 use mdns_proto::{
   Name, QuerySpec,
-  wire::{A, AAAA, NameRef, Ptr, ResourceType, Srv, Txt},
+  wire::{A, Aaaa, NameRef, Ptr, ResourceType, Srv, Txt},
 };
 use smol_str::SmolStr;
 
@@ -223,27 +223,25 @@ fn name_from_ref(nr: &NameRef<'_>) -> Option<Name> {
 /// Parse a PTR rdata slice (a decompressed wire-form name) into a [`Name`].
 /// Returns `None` for a malformed or unrepresentable target.
 pub(crate) fn parse_name(rdata: &[u8]) -> Option<Name> {
-  let ptr = Ptr::try_from_message(rdata, 0, rdata.len()).ok()?;
-  name_from_ref(ptr.target())
+  let ptr = Ptr::try_parse(rdata, 0, rdata.len()).ok()?;
+  name_from_ref(&ptr.target())
 }
 
 /// Parse an SRV rdata slice into `(target host, port)`. Returns `None` for a
 /// malformed record or an unrepresentable target host name.
 pub(crate) fn parse_srv(rdata: &[u8]) -> Option<(Name, u16)> {
-  let srv = Srv::try_from_message(rdata, 0, rdata.len()).ok()?;
-  let host = name_from_ref(srv.target())?;
+  let srv = Srv::try_parse(rdata, 0, rdata.len()).ok()?;
+  let host = name_from_ref(&srv.target())?;
   Some((host, srv.port()))
 }
 
 /// Parse a TXT rdata slice into its length-prefixed segments
-/// (RFC 1035 §3.3.14 + RFC 6763 §6). Drops a malformed tail rather than
-/// failing the whole record.
+/// (RFC 1035 §3.3.14 + RFC 6763 §6). Returns an empty list for a malformed
+/// TXT record.
 pub(crate) fn parse_txt(rdata: &[u8]) -> Vec<Bytes> {
-  Txt::from_rdata(rdata)
-    .segments()
-    .map_while(Result::ok)
-    .map(Bytes::copy_from_slice)
-    .collect()
+  Txt::try_parse(rdata)
+    .map(|t| t.segments().map(Bytes::copy_from_slice).collect())
+    .unwrap_or_default()
 }
 
 /// Which resolve step an answer belongs to. The string is the case-folded key
@@ -272,7 +270,7 @@ impl Start {
       Step::Srv(_) => ResourceType::Srv,
       Step::Txt(_) => ResourceType::Txt,
       Step::A(_) => ResourceType::A,
-      Step::AAAA(_) => ResourceType::AAAA,
+      Step::AAAA(_) => ResourceType::Aaaa,
       Step::Ptr => ResourceType::Ptr,
     }
   }
@@ -638,15 +636,15 @@ pub(crate) fn feed(resolver: &mut Resolver, step: Step, event: QueryEvent) -> Ve
     }
     Step::A(host_key) => {
       if answer.rtype() == ResourceType::A
-        && let Ok(r) = A::try_from_rdata(answer.rdata_slice())
+        && let Ok(r) = A::try_parse(answer.rdata_slice())
       {
         resolver.on_addr(&host_key, IpAddr::V4(r.addr()));
       }
       Vec::new()
     }
     Step::AAAA(host_key) => {
-      if answer.rtype() == ResourceType::AAAA
-        && let Ok(r) = AAAA::try_from_rdata(answer.rdata_slice())
+      if answer.rtype() == ResourceType::Aaaa
+        && let Ok(r) = Aaaa::try_parse(answer.rdata_slice())
       {
         resolver.on_addr(&host_key, IpAddr::V6(r.addr()));
       }

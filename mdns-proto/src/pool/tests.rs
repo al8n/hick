@@ -28,7 +28,10 @@ mod tests_fixed {
     let mut p: P2 = Pool::<u32>::new();
     assert!(Pool::insert(&mut p, 1).is_ok());
     assert!(Pool::insert(&mut p, 2).is_ok());
-    assert!(Pool::insert(&mut p, 3).is_err());
+    let err = Pool::insert(&mut p, 3).unwrap_err();
+    assert_eq!(err, super::super::FixedPoolFull);
+    #[cfg(any(feature = "alloc", feature = "std"))]
+    assert_eq!(std::format!("{err}"), "fixed pool capacity exhausted");
     // Full pool: vacant_key reports exhaustion too.
     assert!(Pool::vacant_key(&p).is_err());
   }

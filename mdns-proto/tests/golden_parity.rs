@@ -62,21 +62,20 @@ fn parses_real_bonjour_dnssd_announcement() {
   let mut saw_nsec = false;
 
   for rec in reader.answers().chain(reader.additional()) {
-    let rec = rec.expect("each record must parse");
     match rec.rdata_view().expect("each rdata must decode") {
       Rdata::Srv(s) => {
         srv_port = Some(s.port());
-        srv_target = Some(dotted(s.target()));
+        srv_target = Some(dotted(&s.target()));
       }
       Rdata::A(a) => a_addr = Some(a.addr()),
       Rdata::Txt(t) => {
         for seg in t.segments() {
-          txt.push(seg.expect("TXT segment parses").to_vec());
+          txt.push(seg.to_vec());
         }
       }
-      Rdata::Ptr(p) => match dotted(rec.name()).as_str() {
-        "_hickgold._tcp.local" => instance_ptr_target = Some(dotted(p.target())),
-        "_services._dns-sd._udp.local" => service_enum_target = Some(dotted(p.target())),
+      Rdata::Ptr(p) => match dotted(&rec.name()).as_str() {
+        "_hickgold._tcp.local" => instance_ptr_target = Some(dotted(&p.target())),
+        "_services._dns-sd._udp.local" => service_enum_target = Some(dotted(&p.target())),
         _ => {}
       },
       Rdata::Nsec(_) => saw_nsec = true,
@@ -115,7 +114,6 @@ fn parses_real_bonjour_dnssd_announcement() {
   assert_eq!(
     reader
       .answers()
-      .filter_map(Result::ok)
       .filter(|r| r.rtype() == ResourceType::Ptr)
       .count(),
     2,

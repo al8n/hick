@@ -45,7 +45,7 @@ fn make_endpoint(seed: u8) -> Endp {
 /// Build an mDNS response datagram containing one SRV answer record.
 fn build_srv_response(qname: &Name) -> Vec<u8> {
   let mut buf = [0u8; 512];
-  let header = Header::new().with_flags(Flags::new().with_response());
+  let header = Header::new().with_flags(Flags::new().with_response(true));
   let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
   let target = Name::try_from_str("host.local.").unwrap();
   b.push_srv_answer(qname, 120, 0, 0, 8080, &target, true)
@@ -507,7 +507,7 @@ fn build_response_with_malformed_answer() -> Vec<u8> {
   // truncate the rdata so the parser hits a truncation error.
   let qname = Name::try_from_str("broken._ipp._tcp.local.").unwrap();
   let mut buf = [0u8; 512];
-  let header = Header::new().with_flags(Flags::new().with_response());
+  let header = Header::new().with_flags(Flags::new().with_response(true));
   let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
   let target = Name::try_from_str("host.local.").unwrap();
   b.push_srv_answer(&qname, 120, 0, 0, 8080, &target, true)
@@ -524,8 +524,8 @@ fn build_response_with_malformed_answer() -> Vec<u8> {
 }
 
 /// A packet with a valid header but a truncated answer record must bump
-/// `packets_rx` AND `parse_errors`.  The lazy section-parse error surfaces
-/// when the caller iterates `RouteEvents`; both counters must reflect it.
+/// `packets_rx` AND `parse_errors`, surfacing `HandleError::Parse` upfront
+/// when whole-message framing validates the sections.
 #[test]
 fn handle_lazy_section_parse_error_bumps_parse_errors() {
   let mut e = make_endpoint(11);
@@ -544,22 +544,13 @@ fn handle_lazy_section_parse_error_bumps_parse_errors() {
   let pkt = build_response_with_malformed_answer();
 
   let before = e.stats();
-  // Iterate the RouteEvents so the lazy section parse fires.
-  let route = e
-    .handle(
-      now,
-      Received::new(src, &pkt, Provenance::Unknown).with_local_ip(local_ip),
-    )
-    .expect("a well-formed header must not fail at handle() entry");
-  let mut saw_parse_err = false;
-  for ev in route {
-    if ev.is_err() {
-      saw_parse_err = true;
-    }
-  }
+  let result = e.handle(
+    now,
+    Received::new(src, &pkt, Provenance::Unknown).with_local_ip(local_ip),
+  );
   assert!(
-    saw_parse_err,
-    "expected a lazy parse error from RouteEvents"
+    matches!(result, Err(mdns_proto::HandleError::Parse(_))),
+    "expected Err(HandleError::Parse) from handle() for truncated answer section"
   );
 
   let after = e.stats();
@@ -571,7 +562,7 @@ fn handle_lazy_section_parse_error_bumps_parse_errors() {
   assert_eq!(
     after.parse_errors,
     before.parse_errors + 1,
-    "parse_errors must be bumped when RouteEvents yields a lazy parse error"
+    "parse_errors must be bumped when handle() rejects a malformed section"
   );
 }
 
@@ -617,7 +608,7 @@ fn build_qr0_malformed_additional() -> Vec<u8> {
 fn build_qr1_malformed_additional() -> Vec<u8> {
   let qname = Name::try_from_str("mal-add.local.").unwrap();
   let mut buf = [0u8; 512];
-  let header = Header::new().with_flags(Flags::new().with_response()); // QR=1
+  let header = Header::new().with_flags(Flags::new().with_response(true)); // QR=1
   let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
   b.push_a_answer(&qname, 120, Ipv4Addr::new(10, 0, 0, 2), false)
     .unwrap();
@@ -633,7 +624,7 @@ fn build_qr1_malformed_additional() -> Vec<u8> {
 fn build_qr1_malformed_answer() -> Vec<u8> {
   let qname = Name::try_from_str("mal-ans.local.").unwrap();
   let mut buf = [0u8; 512];
-  let header = Header::new().with_flags(Flags::new().with_response());
+  let header = Header::new().with_flags(Flags::new().with_response(true));
   let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
   b.push_a_answer(&qname, 120, Ipv4Addr::new(10, 0, 0, 3), false)
     .unwrap();
@@ -665,23 +656,22 @@ fn build_qr0_malformed_authority() -> Vec<u8> {
   truncate_rdata(buf[..n].to_vec(), 3)
 }
 
-/// Helper: assert that handling a datagram bumps `packets_rx` exactly once,
-/// bumps `parse_errors` exactly once, and does NOT bump `packets_dropped`.
-/// The iterator is always fully drained so all lazy side effects fire.
+/// Helper: assert that handling a datagram fails upfront with
+/// `HandleError::Parse`, bumps `packets_rx` exactly once, bumps `parse_errors`
+/// exactly once, and does NOT bump `packets_dropped`.
 fn assert_parse_error_exactly_once(e: &mut Endp, pkt: &[u8], src_port: u16, label: &str) {
   let src: std::net::SocketAddr = format!("192.0.2.99:{src_port}").parse().unwrap();
   let local_ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
   let now = StdInstant::now();
   let before = e.stats();
-  let route = e
-    .handle(
-      now,
-      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-    )
-    .expect("valid header — handle() must not fail at entry");
-  for ev in route {
-    let _ = ev; // drain fully; lazy parse errors fire here
-  }
+  let result = e.handle(
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  );
+  assert!(
+    matches!(result, Err(mdns_proto::HandleError::Parse(_))),
+    "{label}: malformed section must return Err(HandleError::Parse)"
+  );
   let after = e.stats();
   assert_eq!(
     after.packets_rx,
@@ -813,8 +803,9 @@ fn build_qr0_malformed_authority_for_r11() -> Vec<u8> {
   build_qr0_malformed_authority()
 }
 
-/// Helper: assert that handling a datagram bumps `packets_rx` exactly once,
-/// bumps `parse_errors` exactly once, and does NOT bump `packets_dropped`.
+/// Helper: assert that handling a datagram fails upfront with
+/// `HandleError::Parse`, bumps `packets_rx` exactly once, bumps `parse_errors`
+/// exactly once, and does NOT bump `packets_dropped`.
 /// Identical to `assert_parse_error_exactly_once` but accepts an explicit
 /// source port parameter so we can exercise both 5353 and non-5353 paths.
 fn assert_parse_error_exactly_once_port(e: &mut Endp, pkt: &[u8], src_port: u16, label: &str) {
@@ -822,15 +813,14 @@ fn assert_parse_error_exactly_once_port(e: &mut Endp, pkt: &[u8], src_port: u16,
   let local_ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
   let now = StdInstant::now();
   let before = e.stats();
-  let route = e
-    .handle(
-      now,
-      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-    )
-    .expect("valid header — handle() must not fail at entry");
-  for ev in route {
-    let _ = ev; // drain fully; lazy parse errors fire here
-  }
+  let result = e.handle(
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  );
+  assert!(
+    matches!(result, Err(mdns_proto::HandleError::Parse(_))),
+    "{label}: malformed section must return Err(HandleError::Parse)"
+  );
   let after = e.stats();
   assert_eq!(
     after.packets_rx,
@@ -1138,15 +1128,14 @@ fn r12_malformed_not_suppressed_bumps_parse_errors_not_dropped() {
   let local_ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
   let now = StdInstant::now();
   let before = e.stats();
-  let route = e
-    .handle(
-      now,
-      Received::new(src, &pkt, Provenance::Unknown).with_local_ip(local_ip),
-    )
-    .expect("valid header");
-  for ev in route {
-    let _ = ev;
-  }
+  let result = e.handle(
+    now,
+    Received::new(src, &pkt, Provenance::Unknown).with_local_ip(local_ip),
+  );
+  assert!(
+    matches!(result, Err(mdns_proto::HandleError::Parse(_))),
+    "r12 not-suppressed malformed: expected Err(HandleError::Parse)"
+  );
   let after = e.stats();
   assert_eq!(
     after.packets_rx,

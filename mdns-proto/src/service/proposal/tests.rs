@@ -1,7 +1,7 @@
 //! Unit tests for the §8.2 fold and for the peer-side bytes it compares.
 //!
-//! They live here because nothing outside this module chooses an [`RdataForm`]
-//! for §8.2 — that seal is the point of the module — so the `AS_SENT` rendering
+//! They live here because nothing outside this module chooses a [`CanonicalRdataForm`]
+//! for §8.2 — that seal is the point of the module — so the `MDNS_AS_SENT` rendering
 //! of a peer record is only reachable from in here. The behaviour a caller CAN
 //! reach is tested through `Service` in `service::tests`.
 
@@ -10,9 +10,9 @@ use super::*;
 /// Build a one-record message and hand back the parsed record's tiebreak bytes.
 fn tiebreak_bytes_of(msg: &[u8]) -> std::vec::Vec<u8> {
   let reader = crate::wire::MessageReader::try_parse(msg).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
+  let rec = reader.additional().next().unwrap();
   let mut out = std::vec::Vec::new();
-  rec.write_canonical_rdata(RdataForm::AS_SENT, &mut out).unwrap();
+  write_canonical_rdata(&rec, CanonicalRdataForm::MDNS_AS_SENT, &mut out).unwrap();
   out
 }
 
@@ -132,10 +132,9 @@ fn comparability_of_unparsed_rdata_is_a_per_type_question() {
   fn bytes_of(rtype: u16, rdata: &[u8], extra_questions: usize) -> Result<std::vec::Vec<u8>, ()> {
     let msg = message(rtype, rdata, extra_questions);
     let reader = crate::wire::MessageReader::try_parse(&msg).unwrap();
-    let rec = reader.additional().flatten().next().ok_or(())?;
+    let rec = reader.additional().next().ok_or(())?;
     let mut out = std::vec::Vec::new();
-    rec
-      .write_canonical_rdata(RdataForm::AS_SENT, &mut out)
+    write_canonical_rdata(&rec, CanonicalRdataForm::MDNS_AS_SENT, &mut out)
       .map(|()| out)
       .map_err(|_| ())
   }
@@ -664,13 +663,15 @@ fn anything_undecodable_yields_no_verdict() {
   bad_question.extend_from_slice(&(0x8000u16 | 1).to_be_bytes());
   tying_pair(&mut bad_question);
 
-  let cases: [(&str, &std::vec::Vec<u8>, Verdict); 5] = [
+  // An UNPARSEABLE authority record is rejected upfront by `MessageReader::try_parse`
+  // before `adjudicate` can even run.
+  assert!(
+    crate::wire::MessageReader::try_parse(&bad_authority).is_err(),
+    "truncated authority record must fail upfront during message framing"
+  );
+
+  let cases: [(&str, &std::vec::Vec<u8>, Verdict); 4] = [
     ("control: a readable tying proposal IS adjudicated", &control, Verdict::WeHold),
-    (
-      "an authority section that stops parsing partway",
-      &bad_authority,
-      Verdict::Abandoned(Abandon::UnparseableAuthority),
-    ),
     (
       "a record whose owner name will not decode",
       &bad_owner,

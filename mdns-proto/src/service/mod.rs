@@ -2767,7 +2767,7 @@ where
   }
 
   /// OUR canonical rdata for `rtype`, in the SAME byte format
-  /// [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED) produces for a peer
+  /// [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) produces for a peer
   /// record, so a §9 conflict check can tell identical (consistent) rdata from a
   /// real conflict. SRV → priority+weight+port (BE) + lowercased wire-form host;
   /// TXT → length-prefixed segments; NSEC → see [`respond::our_nsec_identities`].
@@ -2893,7 +2893,7 @@ where
           PeerRdata::from_identical(ours.contains(&a.addr()))
         }
       }
-      Ok(crate::wire::Rdata::AAAA(a)) => {
+      Ok(crate::wire::Rdata::Aaaa(a)) => {
         let ours = self.records.aaaa_addrs_slice();
         if ours.is_empty() {
           PeerRdata::UnownedRrtype
@@ -2945,7 +2945,7 @@ where
     // paths held separate serializers, an undecodable NS at this name abandoned
     // the §8.2 comparison but reached here as ordinary DIFFERING rdata, and
     // differing rdata at a name we are probing is an §8.1 defeat.
-    let Ok(peer_canonical) = record.canonical_rdata_folded() else {
+    let Ok(peer_canonical) = crate::wire::canonical_rdata_folded(record) else {
       return PeerRdata::Invalid;
     };
     let ours = self.our_canonical_records_for(rtype);
@@ -4055,7 +4055,7 @@ where
         // reason about; drop it rather than revert on it. The identical-rdata check
         // is the precondition above `match (self.state, event)`, so every arm
         // gets it.
-        if pc.record().canonical_rdata_folded().is_err() {
+        if crate::wire::canonical_rdata_folded(pc.record()).is_err() {
           return;
         }
         // COUNTED HERE, above §9's own rate limit. §8.1 counts conflicts that
@@ -4139,14 +4139,14 @@ where
         // A 5353 querier is on the multicast group → schedule a jittered
         // MULTICAST reply; a legacy (non-5353) resolver is NOT on the group, so
         // it gets a UNICAST meta echo instead.
-        if crate::endpoint::is_meta_query_name(sq.question().qname()) {
+        if crate::endpoint::is_meta_query_name(&sq.question().qname()) {
           if src.port() != crate::constants::MDNS_PORT {
             if self.pending_legacy.len() < MAX_LEGACY_RESPONSES
               && let Ok(meta) = crate::Name::try_from_str(crate::endpoint::DNS_SD_META_QUERY_NAME)
             {
               let query_id = sq.query_id();
               let qtype = sq.question().qtype();
-              let qclass = sq.question().qclass();
+              let qclass = sq.question().mdns_class().class();
               let dup = self
                 .pending_legacy
                 .iter()
@@ -4203,11 +4203,11 @@ where
             // Echo our matching name: case-insensitively equal to the
             // querier's qname, but byte-correct since it is our own
             // validated Name (avoids lossy NameRef→Name reconstruction).
-            let echo = if crate::endpoint::names_match(self.records.service_type(), qname) {
+            let echo = if crate::endpoint::names_match(self.records.service_type(), &qname) {
               Some(self.records.service_type().clone())
-            } else if crate::endpoint::names_match(self.records.instance(), qname) {
+            } else if crate::endpoint::names_match(self.records.instance(), &qname) {
               Some(self.records.instance().clone())
-            } else if crate::endpoint::names_match(self.records.host(), qname) {
+            } else if crate::endpoint::names_match(self.records.host(), &qname) {
               Some(self.records.host().clone())
             } else {
               // a legacy subtype browse (`<sub>._sub.<type>`). Echo the
@@ -4217,12 +4217,12 @@ where
                 .records
                 .subtype_names()
                 .iter()
-                .find(|s| crate::endpoint::names_match(s, qname))
+                .find(|s| crate::endpoint::names_match(s, &qname))
                 .cloned()
             };
             if let Some(name) = echo {
               let qtype = sq.question().qtype();
-              let qclass = sq.question().qclass();
+              let qclass = sq.question().mdns_class().class();
               let query_id = sq.query_id();
               // dedup on the FULL request key, not just `dst` — a
               // resolver reuses one socket for distinct transactions (A+AAAA,
@@ -4291,14 +4291,14 @@ where
         // questioner from this cycle (questioner-source gate), the record is an IN
         // PTR above the §7.1 half-TTL threshold, and its target is OUR service
         // type. A meta-owned record that fails any check suppresses nothing.
-        if crate::endpoint::is_meta_query_name(ka.record().name()) {
+        if crate::endpoint::is_meta_query_name(&ka.record().name()) {
           if self.meta_response_deadline.is_some()
             && self.meta_questioner_srcs.contains(&ka.src())
-            && ka.record().rclass().is_in()
+            && ka.record().mdns_class().class() == crate::wire::ResourceClass::In
             && ka.record().rtype() == crate::wire::ResourceType::Ptr
             && ka.record().ttl().saturating_mul(2) >= self.records.ttl_secs()
             && let Ok(crate::wire::Rdata::Ptr(p)) = ka.record().rdata_view()
-            && crate::endpoint::names_match(self.records.service_type(), p.target())
+            && crate::endpoint::names_match(self.records.service_type(), &p.target())
           {
             // Date the hint, exactly as the ordinary §7.1 path dates a
             // `KasHint`: the arriving record's own TTL from the instant this
@@ -4343,8 +4343,8 @@ where
         // records, so a known-answer in a different class (e.g. CLASS=ANY or
         // CHAOS) is NOT the same RRset and MUST NOT suppress our IN response —
         // otherwise a querier could send a matching-rdata wrong-class answer to
-        // silence us (§7.1). `rclass()` already strips the cache-flush bit.
-        if !ka.record().rclass().is_in() {
+        // silence us (§7.1). `mdns_class().class()` strips the cache-flush bit.
+        if ka.record().mdns_class().class() != crate::wire::ResourceClass::In {
           return;
         }
 
@@ -4369,7 +4369,7 @@ where
         // Use canonical rdata bytes so the hash matches what write_announce_filtered
         // produces, regardless of wire-level name compression in the incoming packet.
         // Drop the hint on any decode error rather than storing an incorrect hash.
-        let canonical = match ka.record().canonical_rdata_folded() {
+        let canonical = match crate::wire::canonical_rdata_folded(ka.record()) {
           Ok(c) => c,
           Err(_) => return, // malformed rdata / pointer cycle — drop the hint
         };

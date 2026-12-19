@@ -44,6 +44,7 @@ test-no-panic = ["std"]
 test-no-panic-lie = ["test-no-panic"]
 
 [dependencies]
+dns-proto.workspace = true
 thiserror.workspace = true
 derive_more.workspace = true
 rand_core.workspace = true

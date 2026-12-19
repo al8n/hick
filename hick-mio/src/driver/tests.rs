@@ -4336,7 +4336,7 @@ fn a_response(qname: &str, addr: Ipv4Addr) -> Vec<u8> {
 
   let mut buf = vec![0u8; 512];
   let mut header = Header::new();
-  header.flags_mut().set_response();
+  header.flags_mut().set_response(true);
   let mut builder: MessageBuilder<'_> =
     MessageBuilder::try_new(&mut buf, header).expect("message builder");
   builder

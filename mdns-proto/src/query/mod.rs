@@ -473,12 +473,13 @@ where
         }
         // qtype filter: drop if rtype doesn't match (unless query is Any).
         let qtype = self.qtype;
-        if !qtype.is_any() && record.rtype() != qtype {
+        if qtype != ResourceType::Any && record.rtype() != qtype {
           return;
         }
         // qclass filter: drop if rclass doesn't match (unless query is Any).
+        let rclass = record.mdns_class().class();
         let qclass = self.qclass;
-        if !qclass.is_any() && record.rclass() != qclass {
+        if qclass != ResourceClass::Any && rclass != qclass {
           return;
         }
 
@@ -489,7 +490,7 @@ where
         // caller cannot decode once the datagram is gone, and two encodings of
         // the same logical record would not dedupe. A malformed name drops the
         // answer rather than storing undecodable bytes.
-        let owned = match record.canonical_rdata() {
+        let owned = match crate::wire::canonical_rdata(&record) {
           Ok(v) => v,
           Err(_) => return,
         };
@@ -497,7 +498,7 @@ where
         // this (DNS names are case-insensitive) so a responder can't flood the
         // bounded answer set with case permutations of one record; `owned`
         // keeps the original case for display.
-        let folded = match record.canonical_rdata_folded() {
+        let folded = match crate::wire::canonical_rdata_folded(&record) {
           Ok(v) => v,
           Err(_) => return,
         };
@@ -511,7 +512,7 @@ where
         // Dedupe: skip if a matching (rtype, rclass, folded-rdata) already in.
         for (_, existing) in self.answers.iter() {
           if existing.rtype() == record.rtype()
-            && existing.rclass() == record.rclass()
+            && existing.rclass() == rclass
             && existing.rdata_key() == key
           {
             crate::trace::trace!(
@@ -563,7 +564,7 @@ where
           .answers
           .insert(CollectedAnswer {
             rtype: record.rtype(),
-            rclass: record.rclass(),
+            rclass,
             rdata: owned,
             rdata_key,
             seq: new_seq,

@@ -55,7 +55,7 @@ use std::{
 use bytes::Bytes;
 use mdns_proto::{
   CollectedAnswer, Name, QueryHandle, QuerySpec,
-  wire::{A, AAAA, NameRef, Ptr, ResourceType, Srv, Txt},
+  wire::{A, Aaaa, NameRef, Ptr, ResourceType, Srv, Txt},
 };
 use slab::Slab;
 use smol_str::SmolStr;
@@ -306,7 +306,7 @@ impl Step {
       Self::Srv(_) => ResourceType::Srv,
       Self::Txt(_) => ResourceType::Txt,
       Self::A(_) => ResourceType::A,
-      Self::Aaaa(_) => ResourceType::AAAA,
+      Self::Aaaa(_) => ResourceType::Aaaa,
     }
   }
 }
@@ -703,14 +703,14 @@ impl LookupCtx {
       }
       Step::A(host_key) => {
         if answer.rtype() == ResourceType::A
-          && let Ok(record) = A::try_from_rdata(answer.rdata_slice())
+          && let Ok(record) = A::try_parse(answer.rdata_slice())
         {
           self.on_addr(host_key, IpAddr::V4(record.addr()));
         }
       }
       Step::Aaaa(host_key) => {
-        if answer.rtype() == ResourceType::AAAA
-          && let Ok(record) = AAAA::try_from_rdata(answer.rdata_slice())
+        if answer.rtype() == ResourceType::Aaaa
+          && let Ok(record) = Aaaa::try_parse(answer.rdata_slice())
         {
           self.on_addr(host_key, IpAddr::V6(record.addr()));
         }
@@ -1467,24 +1467,23 @@ fn name_from_ref(nr: &NameRef<'_>) -> Option<Name> {
 
 /// Parse a PTR rdata slice (a decompressed wire-form name) into a [`Name`].
 fn parse_name(rdata: &[u8]) -> Option<Name> {
-  let ptr = Ptr::try_from_message(rdata, 0, rdata.len()).ok()?;
-  name_from_ref(ptr.target())
+  let ptr = Ptr::try_parse(rdata, 0, rdata.len()).ok()?;
+  name_from_ref(&ptr.target())
 }
 
 /// Parse an SRV rdata slice into `(target host, port)`.
 fn parse_srv(rdata: &[u8]) -> Option<(Name, u16)> {
-  let srv = Srv::try_from_message(rdata, 0, rdata.len()).ok()?;
-  let host = name_from_ref(srv.target())?;
+  let srv = Srv::try_parse(rdata, 0, rdata.len()).ok()?;
+  let host = name_from_ref(&srv.target())?;
   Some((host, srv.port()))
 }
 
-/// Parse a TXT rdata slice into its segments (dropping a malformed tail).
+/// Parse a TXT rdata slice into its segments (returning an empty list for a
+/// malformed record).
 fn parse_txt(rdata: &[u8]) -> Vec<Bytes> {
-  Txt::from_rdata(rdata)
-    .segments()
-    .map_while(Result::ok)
-    .map(Bytes::copy_from_slice)
-    .collect()
+  Txt::try_parse(rdata)
+    .map(|t| t.segments().map(Bytes::copy_from_slice).collect())
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
