@@ -2793,7 +2793,7 @@ where
   /// `&ServiceRecords`, because the endpoint asks the same question of record
   /// sets this endpoint has RELINQUISHED — sets no live `Service` holds. This is
   /// the `Service`-shaped door onto it, not a second copy.
-  #[cfg(test)]
+  #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   fn our_canonical_records_for(
     &self,
     rtype: crate::wire::ResourceType,
