@@ -34,7 +34,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use rand_core::Rng;
 
 use crate::{
-  Instant, Name, Pool, QueryHandle, ServiceHandle,
+  EndpointPools, Instant, Name, Pool, QueryHandle, ServiceHandle,
   cache::{Cache, CacheEntry},
   config::{EndpointConfig, QuerySpec, ServiceSpec},
   error::{
@@ -736,13 +736,13 @@ impl EndpointEventEntry {
 ///
 /// Failing to clean up exhausts a fixed-capacity `QS` pool just as the
 /// leak would have, so this contract must be honoured.
-pub struct Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> {
+pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   config: EndpointConfig,
   rng: R,
-  services: SR,
-  queries: QS,
-  cache: Cache<I, C>,
-  pending_events: EV,
+  services: P::Services,
+  queries: P::Queries,
+  cache: Cache<I, P::Cache>,
+  pending_events: P::EndpointEvents,
   next_service_handle: u32,
   next_query_handle: u32,
   next_txid: u16,
@@ -838,21 +838,13 @@ pub struct Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> {
   /// `cfg(test)`: it does not exist in a shipped build.
   #[cfg(all(test, feature = "std"))]
   pub(crate) query_resolve_stall: Option<core::time::Duration>,
-  _phantom: core::marker::PhantomData<(AN, EvQ, TQ, EvS)>,
 }
 
-impl<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   /// Build a new endpoint.
   pub fn try_new(config: EndpointConfig, mut rng: R) -> Self {
@@ -869,10 +861,10 @@ where
     Self {
       config,
       rng,
-      services: SR::new(),
-      queries: QS::new(),
+      services: P::Services::new(),
+      queries: P::Queries::new(),
       cache,
-      pending_events: EV::new(),
+      pending_events: P::EndpointEvents::new(),
       next_service_handle: 0,
       next_query_handle: 0,
       next_txid,
@@ -898,7 +890,6 @@ where
       stats,
       #[cfg(all(test, feature = "std"))]
       query_resolve_stall: None,
-      _phantom: core::marker::PhantomData,
     }
   }
 

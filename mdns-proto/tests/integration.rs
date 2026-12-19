@@ -6,30 +6,14 @@
 use std::{net::Ipv4Addr, time::Instant as StdInstant};
 
 use mdns_proto::{
-  CollectedAnswer, FamilyAttempt, Name, Query, QueryHandle, ServiceHandle,
-  cache::CacheEntry,
+  FamilyAttempt, Name, QueryHandle, ServiceHandle, SlabPools,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
-  endpoint::{Endpoint, EndpointEventEntry, Provenance, Received, ServiceRoute},
-  event::{QueryUpdate, ServiceUpdate},
+  endpoint::{Endpoint, Provenance, Received},
   records::ServiceRecords,
-  transmit::Transmit,
   wire::ResourceType,
 };
 
-type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
-
-type Endp = Endpoint<
-  StdInstant,
-  rand::rngs::StdRng,
-  slab::Slab<CacheEntry<StdInstant>>,
-  slab::Slab<ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
-  slab::Slab<TestQuery>,
-  slab::Slab<EndpointEventEntry>,
-  slab::Slab<CollectedAnswer>,
-  slab::Slab<QueryUpdate>,
-  slab::Slab<Transmit>,
-  slab::Slab<ServiceUpdate>,
->;
+type Endp = Endpoint<StdInstant, rand::rngs::StdRng, SlabPools>;
 
 fn build_responder() -> (Endp, ServiceHandle) {
   use rand::SeedableRng;

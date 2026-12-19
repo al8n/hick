@@ -2,18 +2,11 @@
 
 use super::*;
 
-impl<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   /// Is `addr` advertised by any registered service?  Used by `handle` to
   /// detect multicast-loopback datagrams whose source address matches an
@@ -109,12 +102,11 @@ where
   /// [`EndpointConfig::with_trust_advertised_src_as_self`].
   ///
   /// [`EndpointConfig::with_trust_advertised_src_as_self`]: crate::EndpointConfig::with_trust_advertised_src_as_self
-  #[allow(clippy::type_complexity)]
   pub fn handle<'a, 'e>(
     &'e mut self,
     now: I,
     rx: Received<'a>,
-  ) -> Result<RouteEvents<'a, 'e, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>, HandleError> {
+  ) -> Result<RouteEvents<'a, 'e, I, R, P>, HandleError> {
     let Received {
       src,
       data,

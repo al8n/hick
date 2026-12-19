@@ -17,13 +17,11 @@ use hick_udp::{
   selfsend::{ClockPair, RxDatagram, SelfSendMatch, SelfSendTracker},
 };
 use mdns_proto::{
-  CacheEntry, CollectedAnswer, Endpoint as ProtoEp, EndpointConfig, EndpointEventEntry,
-  FamilyAttempt, Provenance, QueryHandle, QueryUpdate, Received, ServiceHandle, ServiceRoute,
-  ServiceUpdate, TransmitConfirm, WithdrawalToken, WithdrawalTransmit, query::Query as ProtoQuery,
-  transmit::Transmit,
+  Endpoint as ProtoEp, EndpointConfig, FamilyAttempt, Provenance, QueryHandle, QueryUpdate,
+  Received, ServiceHandle, ServiceUpdate, SlabPools, TransmitConfirm, WithdrawalToken,
+  WithdrawalTransmit, transmit::Transmit,
 };
 use rand::{SeedableRng, rngs::StdRng};
-use slab::Slab;
 
 use crate::{
   service::ServiceMailbox,
@@ -69,27 +67,8 @@ pub(crate) fn is_mdns_multicast_dst(dst: SocketAddr) -> bool {
 
 /// Concrete `mdns-proto::Endpoint` instantiation used by the compio driver.
 /// All pool slots are `slab::Slab`-backed so the std-side state lives in heap-
-/// growable storage rather than heapless fixed buffers.
-pub(crate) type ProtoEndpoint = ProtoEp<
-  StdInstant,
-  StdRng,
-  Slab<CacheEntry<StdInstant>>,
-  Slab<ProtoServiceRoute>,
-  Slab<ProtoQuery<StdInstant, Slab<CollectedAnswer>, Slab<QueryUpdate>>>,
-  Slab<EndpointEventEntry>,
-  Slab<CollectedAnswer>,
-  Slab<QueryUpdate>,
-  Slab<Transmit>,
-  Slab<ServiceUpdate>,
->;
-
-/// Concrete `mdns-proto::ServiceRoute` instantiation used by the compio driver.
-/// The route OWNS the `Service` state machine — which is why the service pools
-/// appear in its parameters as well as the endpoint's — so the driver never
-/// holds one: it observes a service through the read-only
-/// [`ProtoEndpoint::service`] view and drives it through the endpoint's
-/// `*_service*` methods.
-pub(crate) type ProtoServiceRoute = ServiceRoute<StdInstant, Slab<Transmit>, Slab<ServiceUpdate>>;
+/// growable storage rather than fixed buffers.
+pub(crate) type ProtoEndpoint = ProtoEp<StdInstant, StdRng, SlabPools>;
 
 /// Non-atomic notify for waking the driver from handle-side mutations.
 /// Single-thread (`!Send`) by design — built on `event-listener`'s `Event`
