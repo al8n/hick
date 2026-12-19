@@ -863,15 +863,12 @@ where
             self.section = Section::Answers;
             continue;
           }
-          if self.question_idx >= reader.header().question_count() {
-            self.section = Section::Answers;
-            continue;
-          }
-          let mut qs = reader.questions();
-          for _ in 0..self.question_idx {
-            let _ = qs.next();
-          }
-          let Some(q) = qs.next() else {
+          let q = if self.question_idx < reader.header().question_count() {
+            reader.questions().nth(usize::from(self.question_idx))
+          } else {
+            None
+          };
+          let Some(q) = q else {
             self.section = Section::Answers;
             continue;
           };
@@ -971,15 +968,12 @@ where
           continue;
         }
         Section::Answers => {
-          if self.answer_idx >= reader.header().answer_count() {
-            self.section = Section::AuthorityProposals;
-            continue;
-          }
-          let mut ans = reader.answers();
-          for _ in 0..self.answer_idx {
-            let _ = ans.next();
-          }
-          let Some(r) = ans.next() else {
+          let r = if self.answer_idx < reader.header().answer_count() {
+            reader.answers().nth(usize::from(self.answer_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::AuthorityProposals;
             continue;
           };
@@ -1228,15 +1222,12 @@ where
             self.section = Section::Additional;
             continue;
           }
-          if self.authority_idx >= reader.header().authority_count() {
-            self.section = Section::Additional;
-            continue;
-          }
-          let mut auth = reader.authority();
-          for _ in 0..self.authority_idx {
-            let _ = auth.next();
-          }
-          let Some(r) = auth.next() else {
+          let r = if self.authority_idx < reader.header().authority_count() {
+            reader.authority().nth(usize::from(self.authority_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::Additional;
             continue;
           };
@@ -1296,15 +1287,12 @@ where
             self.section = Section::Done;
             continue;
           }
-          if self.additional_idx >= reader.header().additional_count() {
-            self.section = Section::Done;
-            continue;
-          }
-          let mut add = reader.additional();
-          for _ in 0..self.additional_idx {
-            let _ = add.next();
-          }
-          let Some(r) = add.next() else {
+          let r = if self.additional_idx < reader.header().additional_count() {
+            reader.additional().nth(usize::from(self.additional_idx))
+          } else {
+            None
+          };
+          let Some(r) = r else {
             self.section = Section::Done;
             continue;
           };

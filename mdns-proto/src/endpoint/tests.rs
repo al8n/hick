@@ -14823,3 +14823,34 @@ fn received_accessors_roundtrip_all_fields() {
   assert_eq!(rx.interface_index(), Some(7));
   assert_eq!(rx.local_ip(), Some(local_ip));
 }
+
+#[test]
+fn debug_and_to_query_into_event() {
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let (_, route) = e.services.iter().next().unwrap();
+  let dbg_route = std::format!("{route:?}");
+  assert!(dbg_route.contains("ServiceRoute"));
+  assert!(dbg_route.contains("printer._ipp._tcp.local."));
+
+  let dbg_flood = std::format!("{:?}", ConflictFlood::<StdInstant>::new());
+  assert!(dbg_flood.contains("ConflictFlood"));
+
+  let tq = crate::event::ToQuery::new(
+    QueryHandle::from_raw(3),
+    crate::event::QueryEvent::Truncated,
+  );
+  assert_eq!(tq.handle(), QueryHandle::from_raw(3));
+  assert!(matches!(tq.event(), crate::event::QueryEvent::Truncated));
+  assert!(matches!(
+    tq.into_event(),
+    crate::event::QueryEvent::Truncated
+  ));
+}

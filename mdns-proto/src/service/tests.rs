@@ -12277,3 +12277,39 @@ fn a_probe_dropped_at_the_wire_with_no_fallback_deadline_reports_overflow() {
      armed rather than arriving once"
   );
 }
+
+#[test]
+fn phase_advance_predicates_and_proposal_helpers() {
+  use schedule::PhaseAdvance;
+  assert!(PhaseAdvance::Delivered.advances());
+  assert!(!PhaseAdvance::Delivered.advances_without_delivery());
+  assert!(PhaseAdvance::Covered.advances());
+  assert!(PhaseAdvance::Covered.advances_without_delivery());
+  assert!(PhaseAdvance::Excused.advances());
+  assert!(PhaseAdvance::Excused.advances_without_delivery());
+  assert!(!PhaseAdvance::Partial.advances());
+  assert!(!PhaseAdvance::Partial.advances_without_delivery());
+  assert!(!PhaseAdvance::Failed.advances());
+  assert!(!PhaseAdvance::Failed.advances_without_delivery());
+
+  let mut root = std::vec::Vec::new();
+  proposal::write_canonical_wire_name("", &mut root);
+  assert_eq!(root, [0]);
+
+  let mut dot = std::vec::Vec::new();
+  proposal::write_canonical_wire_name(".", &mut dot);
+  assert_eq!(dot, [0]);
+
+  let mut dotted = std::vec::Vec::new();
+  proposal::write_canonical_wire_name("Host..LOCAL", &mut dotted);
+  assert_eq!(dotted, b"\x04host\x05local\x00");
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let shared = Name::try_from_str("same._ipp._tcp.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, shared.clone(), shared, 631, 120);
+  recs.add_a(core::net::Ipv4Addr::new(192, 0, 2, 1));
+  recs.add_aaaa(core::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+  let prop = proposal::our_proposal(&recs);
+  // SRV + TXT + A + AAAA (all four live at the shared instance/host owner).
+  assert_eq!(prop.len(), 4);
+}
