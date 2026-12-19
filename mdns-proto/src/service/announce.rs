@@ -545,7 +545,7 @@ where
             // live latch is: only the families that ACCEPTED this datagram put
             // these instance records in a peer cache, so only they owe the old
             // name's §10.1 goodbye and only they can hold an echo of it.
-            let instance = per_family_instance(&instance, delivery.delivered_on());
+            let instance = withdraw::per_family_instance(&instance, delivery.delivered_on());
             // …and its MULTICAST half is the same projection over a datagram
             // that actually went to the group, or nothing at all. A §6.7 legacy
             // reply parked across a rename put the old name's records in one

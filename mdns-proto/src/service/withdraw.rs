@@ -330,7 +330,7 @@ pub(super) const fn any_family(mask: [bool; 2]) -> bool {
 /// The rename handoff's own projection: the live latch has already been reset
 /// for the new name, so the old name's exposure cannot be read back off it and
 /// has to be built from the confirm that carried it.
-fn per_family_instance(
+pub(super) fn per_family_instance(
   instance: &respond::EmittedRecords,
   on: [bool; 2],
 ) -> [respond::EmittedRecords; 2] {
