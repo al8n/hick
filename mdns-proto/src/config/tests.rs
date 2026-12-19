@@ -18,5 +18,5 @@ fn query_spec_with_qclass_overrides_class() {
     ResourceType::Ptr,
   )
   .with_qclass(ResourceClass::Any);
-  assert!(q.qclass().is_any());
+  assert_eq!(q.qclass(), ResourceClass::Any);
 }

@@ -55,7 +55,7 @@ fn inject_a_record(q: &mut TestQuery, msg: &[u8]) {
 
 fn inject_a_record_at(q: &mut TestQuery, msg: &[u8], now: StdInstant) {
   let reader = MessageReader::try_parse(msg).unwrap();
-  let record = reader.answers().next().unwrap().unwrap();
+  let record = reader.answers().next().unwrap();
   q.handle_event(QueryEvent::Answer(record), now);
 }
 
@@ -180,7 +180,7 @@ fn ptr_answers_differing_only_in_case_are_deduped() {
 #[test]
 fn qtype_filter_drops_non_matching_records() {
   // Query is for AAAA; inject an A record — should be dropped.
-  let mut q = make_query(ResourceType::AAAA, ResourceClass::Any);
+  let mut q = make_query(ResourceType::Aaaa, ResourceClass::Any);
   let msg = make_a_response(b"printer", [192, 168, 1, 10]);
   inject_a_record(&mut q, &msg);
   assert_eq!(
@@ -418,7 +418,7 @@ fn fixed_capacity_pool_below_max_answers_evicts_and_advances_seq() {
   for i in 0u8..5 {
     let msg = make_a_response(b"printer", [10, 0, 0, i]);
     let reader = MessageReader::try_parse(&msg).unwrap();
-    let record = reader.answers().next().unwrap().unwrap();
+    let record = reader.answers().next().unwrap();
     q.handle_event(QueryEvent::Answer(record), StdInstant::now());
   }
 
@@ -484,10 +484,9 @@ fn query_emits_unicast_response_bit_when_spec_set() {
   let question: QuestionRef<'_> = reader
     .questions()
     .next()
-    .expect("expected one question")
-    .expect("question must parse");
+    .expect("expected one question");
   assert!(
-    question.unicast_response_requested(),
+    question.mdns_class().high_bit(),
     "QU bit must be set when unicast_response=true"
   );
 }
@@ -518,10 +517,9 @@ fn query_omits_unicast_response_bit_by_default() {
   let question: QuestionRef<'_> = reader
     .questions()
     .next()
-    .expect("expected one question")
-    .expect("question must parse");
+    .expect("expected one question");
   assert!(
-    !question.unicast_response_requested(),
+    !question.mdns_class().high_bit(),
     "QU bit must NOT be set when unicast_response=false"
   );
 }

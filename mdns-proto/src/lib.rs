@@ -92,9 +92,10 @@ cfg_heap! {
 pub mod error;
 
 pub use error::{
-  BufferTooShortDetail, BufferTooSmallDetail, EncodeError, HandleError, HandleTimeoutError,
-  ParseError, PointerForwardDetail, RdlengthOverrunDetail, StartQueryError, StorageFullError,
-  TransmitError,
+  BufferTooShortDetail, BufferTooSmallDetail, CanonicalRdataError, EncodeError, HandleError,
+  HandleTimeoutError, ParseError, PointerCycleDetail, PointerForwardDetail, RdlengthOverrunDetail,
+  Section, SectionOrderDetail, StartQueryError, StorageFullError, TrailingRdataDetail,
+  TransmitError, TypeBitmapErrorReason,
 };
 
 cfg_heap! {
@@ -171,23 +172,23 @@ cfg_heap! {
   pub mod __fuzz_internals {
     use crate::{
       error::ParseError,
-      wire::{RdataForm, Ref},
+      wire::{CanonicalRdataForm, Ref, write_canonical_rdata},
     };
 
-    /// Appends RFC 6762 §8.2 `AS_SENT` decompressed RDATA for `rec` to `out`.
+    /// Appends RFC 6762 §8.2 `MDNS_AS_SENT` decompressed RDATA for `rec` to `out`.
     pub fn write_canonical_rdata_as_sent(
       rec: &Ref<'_>,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<(), ParseError> {
-      rec.write_canonical_rdata(RdataForm::AS_SENT, out)
+      write_canonical_rdata(rec, CanonicalRdataForm::MDNS_AS_SENT, out)
     }
 
-    /// Appends RFC 6762 §16 `FOLDED` case-folded canonical RDATA for `rec` to `out`.
+    /// Appends RFC 6762 §16 `MDNS_FOLDED` case-folded canonical RDATA for `rec` to `out`.
     pub fn write_canonical_rdata_folded(
       rec: &Ref<'_>,
       out: &mut std::vec::Vec<u8>,
     ) -> Result<(), ParseError> {
-      rec.write_canonical_rdata(RdataForm::FOLDED, out)
+      write_canonical_rdata(rec, CanonicalRdataForm::MDNS_FOLDED, out)
     }
   }
 }

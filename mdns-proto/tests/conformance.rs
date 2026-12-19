@@ -48,9 +48,9 @@ fn dotted(n: &NameRef<'_>) -> String {
 /// Collect a TXT record's raw segments from a single-answer message.
 fn txt_segments(msg: &[u8]) -> Vec<Vec<u8>> {
   let r = MessageReader::try_parse(msg).expect("parse");
-  let rec = r.answers().next().expect("answer").expect("record");
+  let rec = r.answers().next().expect("answer");
   match rec.rdata_view().expect("rdata") {
-    Rdata::Txt(t) => t.segments().map(|s| s.expect("segment").to_vec()).collect(),
+    Rdata::Txt(t) => t.segments().map(|s| s.to_vec()).collect(),
     other => panic!("expected TXT, got {other:?}"),
   }
 }
@@ -66,10 +66,10 @@ fn a_record_roundtrips() {
       .unwrap()
   });
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
-  assert_eq!(dotted(rec.name()), "host.local");
+  let rec = r.answers().next().unwrap();
+  assert_eq!(dotted(&rec.name()), "host.local");
   assert_eq!(rec.ttl(), 120);
-  assert!(rec.cache_flush(), "A set cache_flush=true");
+  assert!(rec.mdns_class().high_bit(), "A set cache_flush=true");
   let Rdata::A(a) = rec.rdata_view().unwrap() else {
     panic!("expected A")
   };
@@ -82,8 +82,8 @@ fn aaaa_record_roundtrips() {
   let addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
   let msg = encode(|b| b.push_aaaa_answer(&name, 120, addr, true).unwrap());
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
-  let Rdata::AAAA(a) = rec.rdata_view().unwrap() else {
+  let rec = r.answers().next().unwrap();
+  let Rdata::Aaaa(a) = rec.rdata_view().unwrap() else {
     panic!("expected AAAA")
   };
   assert_eq!(a.addr(), addr);
@@ -98,14 +98,14 @@ fn srv_record_roundtrips() {
       .unwrap()
   });
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
+  let rec = r.answers().next().unwrap();
   let Rdata::Srv(s) = rec.rdata_view().unwrap() else {
     panic!("expected SRV")
   };
   assert_eq!(s.priority(), 0);
   assert_eq!(s.weight(), 0);
   assert_eq!(s.port(), 8080);
-  assert_eq!(dotted(s.target()), "host.local");
+  assert_eq!(dotted(&s.target()), "host.local");
 }
 
 #[test]
@@ -114,12 +114,15 @@ fn ptr_record_roundtrips() {
   let target = Name::try_from_str("inst._http._tcp.local.").unwrap();
   let msg = encode(|b| b.push_ptr_answer(&name, 4500, &target).unwrap());
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
-  assert!(!rec.cache_flush(), "PTR is shared — no cache-flush bit");
+  let rec = r.answers().next().unwrap();
+  assert!(
+    !rec.mdns_class().high_bit(),
+    "PTR is shared — no cache-flush bit"
+  );
   let Rdata::Ptr(p) = rec.rdata_view().unwrap() else {
     panic!("expected PTR")
   };
-  assert_eq!(dotted(p.target()), "inst._http._tcp.local");
+  assert_eq!(dotted(&p.target()), "inst._http._tcp.local");
 }
 
 #[test]
@@ -139,11 +142,21 @@ fn nsec_record_roundtrips() {
   // SRV(33) exist while everything else does not.
   let name = Name::try_from_str("host.local.").unwrap();
   let msg = encode(|b| {
-    b.push_nsec_additional(&name, 120, &[1, 16, 28, 33], true)
-      .unwrap()
+    b.push_nsec_additional(
+      &name,
+      120,
+      &[
+        ResourceType::A,
+        ResourceType::Txt,
+        ResourceType::Aaaa,
+        ResourceType::Srv,
+      ],
+      true,
+    )
+    .unwrap()
   });
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.additional().next().unwrap().unwrap();
+  let rec = r.additional().next().unwrap();
   assert_eq!(rec.rtype(), ResourceType::Nsec);
   assert!(
     matches!(rec.rdata_view().unwrap(), Rdata::Nsec(_)),
@@ -163,7 +176,7 @@ fn txt_empty_encodes_as_single_zero_length_string() {
       .unwrap()
   });
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
+  let rec = r.answers().next().unwrap();
   assert_eq!(
     rec.rdata(),
     &[0u8],
@@ -273,7 +286,7 @@ fn wire_names_match_case_insensitively() {
   let (a, _) = NameRef::try_parse(&buf, 0).unwrap();
   let (b, _) = NameRef::try_parse(&buf, off_b).unwrap();
   assert!(
-    a.equals_ignoring_case(&b),
+    a.eq_ignore_ascii_case(&b).unwrap(),
     "mixed-case wire names must compare equal"
   );
 }
@@ -286,7 +299,7 @@ fn utf8_instance_name_roundtrips() {
   let service = Name::try_from_str("_http._tcp.local.").unwrap();
   let msg = encode(|b| b.push_ptr_answer(&service, 4500, &instance).unwrap());
   let r = MessageReader::try_parse(&msg).unwrap();
-  let rec = r.answers().next().unwrap().unwrap();
+  let rec = r.answers().next().unwrap();
   let Rdata::Ptr(p) = rec.rdata_view().unwrap() else {
     panic!("expected PTR")
   };

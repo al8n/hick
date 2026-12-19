@@ -52,7 +52,7 @@ fn name(s: &str) -> Name {
 fn feed_response(mdns: &mut Mdns, records: &[Record<'_>]) {
   let mut buf = [0u8; 1024];
   let mut header = Header::new();
-  header.flags_mut().set_response();
+  header.flags_mut().set_response(true);
   let len = {
     let mut b = MessageBuilder::<'_, 32>::try_new(&mut buf, header).expect("a message builder");
     for record in records {
@@ -310,7 +310,7 @@ fn an_srv_answer_queues_a_and_aaaa_once_per_host() {
   );
   let qtypes: Vec<ResourceType> = ctx.pending.iter().map(|s| s.step.qtype()).collect();
   assert!(qtypes.contains(&ResourceType::A));
-  assert!(qtypes.contains(&ResourceType::AAAA));
+  assert!(qtypes.contains(&ResourceType::Aaaa));
   // A second SRV naming the same host must not re-query it.
   ctx.pending.clear();
   ctx.feed(

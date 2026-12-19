@@ -23,9 +23,9 @@ fn single_question_roundtrip() {
 
   let reader = MessageReader::try_parse(&buf[..n]).unwrap();
   assert_eq!(reader.header().question_count(), 1);
-  let q = reader.questions().next().unwrap().unwrap();
-  assert!(q.qtype().is_ptr());
-  assert!(q.qclass().is_in());
+  let q = reader.questions().next().unwrap();
+  assert_eq!(q.qtype(), ResourceType::Ptr);
+  assert_eq!(q.mdns_class().class(), ResourceClass::In);
 
   // Verify name labels.
   let labels: Vec<&[u8]> = q.qname().labels().map(|r| r.unwrap()).collect();
@@ -53,8 +53,8 @@ fn multiple_questions_with_shared_suffix_compress() {
   // Both parse back correctly.
   let reader = MessageReader::try_parse(&buf[..n]).unwrap();
   let mut qs = reader.questions();
-  let q1 = qs.next().unwrap().unwrap();
-  let q2 = qs.next().unwrap().unwrap();
+  let q1 = qs.next().unwrap();
+  let q2 = qs.next().unwrap();
   let labels1: Vec<&[u8]> = q1.qname().labels().map(|r| r.unwrap()).collect();
   let labels2: Vec<&[u8]> = q2.qname().labels().map(|r| r.unwrap()).collect();
   assert_eq!(

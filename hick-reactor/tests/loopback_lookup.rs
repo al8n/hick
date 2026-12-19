@@ -979,7 +979,7 @@ async fn loopback_aaaa_query_returns_address() {
     Some(p) => p,
     None => return,
   };
-  let spec = QuerySpec::new(Name::try_from_str(HOST).unwrap(), ResourceType::AAAA)
+  let spec = QuerySpec::new(Name::try_from_str(HOST).unwrap(), ResourceType::Aaaa)
     .with_timeout(Duration::from_secs(2));
   let answers = run_query(&pair.querier, spec, Duration::from_secs(4)).await;
   eprintln!(
@@ -993,7 +993,7 @@ async fn loopback_aaaa_query_returns_address() {
   // that proves it: the querier is opened after `Established` (see
   // `build_pair`), so the announcement that used to supply this record is long
   // gone and the only source left is the response to the query below.
-  let saw_aaaa = answers.iter().any(|a| a.rtype() == ResourceType::AAAA);
+  let saw_aaaa = answers.iter().any(|a| a.rtype() == ResourceType::Aaaa);
   if !saw_aaaa {
     only_an_unproven_link_may_skip(&format!(
       "the querier's AAAA query drew no AAAA answer; {} answers arrived",

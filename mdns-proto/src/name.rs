@@ -236,6 +236,21 @@ impl core::fmt::Display for Name {
     f.write_str(self.as_str())
   }
 }
+
+impl dns_proto::WireName for Name {
+  #[inline]
+  fn collect_labels<'b>(
+    &'b self,
+    scratch: &'b mut [u8; dns_proto::MAX_NAME_BYTES],
+    out_labels: &mut [&'b [u8]; dns_proto::MAX_LABELS],
+  ) -> Result<usize, crate::error::EncodeError> {
+    let s = self.as_str();
+    if !s.as_bytes().contains(&b'\\') {
+      return s.collect_labels(scratch, out_labels);
+    }
+    crate::wire::collect_dotted_labels(s, out_labels)
+  }
+}
 }
 
 // Heap-backed construction: active for the `SmolStr` (alloc/std) and the

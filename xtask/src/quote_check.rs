@@ -581,9 +581,6 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("mdns-proto/src/service/schedule.rs", 3),
   ("mdns-proto/src/service/tests.rs", 10),
   ("mdns-proto/src/transmit.rs", 5),
-  ("mdns-proto/src/wire/record/mod.rs", 3),
-  ("mdns-proto/src/wire/resource_class.rs", 1),
-  ("mdns-proto/src/wire/resource_type/tests.rs", 2),
 ];
 
 /// The comment blocks whose quotation marks do not pair, per file, as they

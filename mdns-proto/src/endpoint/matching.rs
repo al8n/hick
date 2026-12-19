@@ -45,7 +45,7 @@ pub(crate) fn names_match_str(stored_str: &str, incoming: &NameRef<'_>) -> bool 
 }
 
 pub(crate) fn names_match_record(stored: &Name, r: &crate::wire::Ref<'_>) -> bool {
-  names_match(stored, r.name())
+  names_match(stored, &r.name())
 }
 
 /// Does every label of `name` decode?
@@ -71,7 +71,7 @@ pub(crate) fn name_fully_decodes(name: &NameRef<'_>) -> bool {
 /// duplicate ownership between two conforming peers.
 ///
 /// QCLASS is `In`, or the wildcard `Any` (255). The RFC 6762 §5.4
-/// unicast-response bit is already stripped by [`QuestionRef::qclass`], so a QU
+/// unicast-response bit is stripped via [`QuestionRef::mdns_class`], so a QU
 /// probe — which is what `respond::write_probe` sends — reads as `In` here.
 ///
 /// # QTYPE is deliberately NOT considered
@@ -99,8 +99,8 @@ pub(crate) fn name_fully_decodes(name: &NameRef<'_>) -> bool {
 /// type-ANY probe, tied on TXT, and its SRV port 9999 sorted after our 631 — so
 /// it kept the name too. Two conforming peers, one name.
 pub(crate) fn question_is_about(q: &QuestionRef<'_>, name: &Name) -> bool {
-  (q.qclass() == ResourceClass::In || q.qclass() == ResourceClass::Any)
-    && names_match(name, q.qname())
+  let qclass = q.mdns_class().class();
+  (qclass == ResourceClass::In || qclass == ResourceClass::Any) && names_match(name, &q.qname())
 }
 
 /// The admission rule's answer for ONE record of a §8.2 Authority Section.
@@ -338,7 +338,7 @@ where
     &mut self,
     r: &crate::wire::Ref<'_>,
   ) -> Result<Admission, QuestionsUnreadable> {
-    if r.rclass() != ResourceClass::In {
+    if r.mdns_class().class() != ResourceClass::In {
       return Ok(Admission::NotOurs(NotOurs::DifferentClass));
     }
     if !names_match_record(self.name, r) {
@@ -368,8 +368,7 @@ where
     // malformed question sitting AFTER one that admits still makes the proposal
     // unreadable, and `.any()` would have returned before reaching it.
     for q in (self.questions)() {
-      let q = q.map_err(|_| QuestionsUnreadable)?;
-      if !name_fully_decodes(q.qname()) {
+      if !name_fully_decodes(&q.qname()) {
         return Err(QuestionsUnreadable);
       }
       if question_is_about(&q, self.name) {
@@ -395,7 +394,7 @@ pub(crate) struct QuestionsUnreadable;
 /// any other type owned by the host name is not a claim on the host's unique
 /// RRset and must not trigger a [`crate::event::HostConflict`].
 pub(crate) fn is_host_conflict_rtype(rt: ResourceType) -> bool {
-  matches!(rt, ResourceType::A | ResourceType::AAAA)
+  matches!(rt, ResourceType::A | ResourceType::Aaaa)
 }
 
 /// Does `route` publish any record of `rt` at its HOST name?
@@ -426,7 +425,7 @@ pub(crate) fn route_publishes_host_rtype<I, TQ, EvS>(
 ) -> bool {
   match rt {
     ResourceType::A => !route.a_addrs().is_empty(),
-    ResourceType::AAAA => !route.aaaa_addrs().is_empty(),
+    ResourceType::Aaaa => !route.aaaa_addrs().is_empty(),
     // Not a host RRtype at all — `is_host_conflict_rtype` is that gate, and this
     // one never decides for a type it does not cover.
     _ => false,
@@ -467,6 +466,6 @@ where
   // ResourceClass::Any is the wildcard QCLASS value 255 used in mDNS QU
   // queries; accept any answer class against it.  Otherwise the answer's
   // class must equal the query's QCLASS exactly.
-  let rc_ok = qc == ResourceClass::Any || qc == r.rclass();
+  let rc_ok = qc == ResourceClass::Any || qc == r.mdns_class().class();
   rt_ok && rc_ok
 }

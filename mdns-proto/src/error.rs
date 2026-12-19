@@ -1,227 +1,26 @@
 //! Cross-cutting error types and their shared detail-struct payloads.
 //!
-//! Following `rust-type-conventions`: every multi-field error variant is
-//! extracted into a `*Detail` named struct (private fields + `const fn`
-//! accessors + `derive_more::Display`), and the parent enum carries a
-//! newtype variant with `#[error(transparent)]`. Single-field variants
-//! become plain newtypes; unit-only variants stay unit.
+//! Wire parsing and encoding errors (`ParseError`, `EncodeError`, and their
+//! `*Detail` payloads) are re-exported directly from [`dns_proto`].
+//! Protocol-layer error enums (`HandleError`, `HandleTimeoutError`,
+//! `TransmitError`, `RegisterServiceError`, `StartQueryError`,
+//! `CancelQueryError`) live here.
 
-use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
+use derive_more::{IsVariant, TryUnwrap, Unwrap};
 
-use crate::{name::LabelTooLongDetail, wire::*};
-// `Name`/`QueryHandle`/`ServiceHandle` are only carried by the alloc/std-gated
-// error enums below, so gate the import to match (no_std + bare no-default have
-// no `Name`).
+pub use dns_proto::{
+  BufferTooShortDetail, BufferTooSmallDetail, CanonicalRdataError, EncodeError, ParseError,
+  PointerCycleDetail, PointerForwardDetail, RdlengthOverrunDetail, Section, SectionOrderDetail,
+  TrailingRdataDetail, TypeBitmapErrorReason,
+};
+
+use crate::wire::{Opcode, ResponseCode};
+// `Name`/`QueryHandle` are only carried by the alloc/std-gated error enums
+// below, so gate the import to match (bare `--no-default-features` has no
+// `Name`).
 cfg_heap! {
   use crate::{Name, QueryHandle};
-}
-
-/// Detail payload for "buffer too short": a parser ran out of bytes.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
-#[display("buffer too short: needed {needed} bytes at offset {at}, had {have}")]
-pub struct BufferTooShortDetail {
-  needed: usize,
-  at: usize,
-  have: usize,
-}
-
-impl BufferTooShortDetail {
-  /// Creates a new detail payload.
-  #[inline(always)]
-  pub const fn new(needed: usize, at: usize, have: usize) -> Self {
-    Self { needed, at, have }
-  }
-
-  /// Bytes the parser needed at the failure point.
-  #[inline(always)]
-  pub const fn needed(&self) -> usize {
-    self.needed
-  }
-
-  /// Offset into the input at which the parser stopped.
-  #[inline(always)]
-  pub const fn at(&self) -> usize {
-    self.at
-  }
-
-  /// Bytes actually available at the failure point.
-  #[inline(always)]
-  pub const fn have(&self) -> usize {
-    self.have
-  }
-
-  /// Returns `true` if the detail struct has no bytes (always false in
-  /// practice — zero-byte buffers are typically not validated through this
-  /// error type).
-  #[inline(always)]
-  pub const fn is_empty(&self) -> bool {
-    self.have == 0
-  }
-}
-
-/// Detail payload for "output buffer too small" during encoding.
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
-#[display("output buffer too small: needed {needed} bytes, have {have}")]
-pub struct BufferTooSmallDetail {
-  needed: usize,
-  have: usize,
-}
-
-impl BufferTooSmallDetail {
-  /// Creates a new detail payload.
-  #[inline(always)]
-  pub const fn new(needed: usize, have: usize) -> Self {
-    Self { needed, have }
-  }
-
-  /// Bytes the encoder needed.
-  #[inline(always)]
-  pub const fn needed(&self) -> usize {
-    self.needed
-  }
-
-  /// Bytes available in the output buffer.
-  #[inline(always)]
-  pub const fn have(&self) -> usize {
-    self.have
-  }
-
-  /// Returns `true` if the detail struct has no bytes (always false in
-  /// practice — zero-byte buffers are typically not validated through this
-  /// error type).
-  #[inline(always)]
-  pub const fn is_empty(&self) -> bool {
-    self.have == 0
-  }
-}
-
-/// Detail payload for [`ParseError::PointerForward`].
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
-#[display("compression pointer points forward: ptr {ptr} > current {at}")]
-pub struct PointerForwardDetail {
-  ptr: u16,
-  at: u16,
-}
-
-impl PointerForwardDetail {
-  /// Creates a new detail payload.
-  #[inline(always)]
-  pub const fn new(ptr: u16, at: u16) -> Self {
-    Self { ptr, at }
-  }
-
-  /// The forward-pointing pointer offset.
-  #[inline(always)]
-  pub const fn ptr(&self) -> u16 {
-    self.ptr
-  }
-
-  /// The current parsing position.
-  #[inline(always)]
-  pub const fn at(&self) -> u16 {
-    self.at
-  }
-}
-
-/// Detail payload for [`ParseError::RdlengthOverrun`].
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
-#[display("rdlength {rdlen} at offset {at} exceeds remaining {rem} bytes")]
-pub struct RdlengthOverrunDetail {
-  rdlen: u16,
-  at: usize,
-  rem: usize,
-}
-
-impl RdlengthOverrunDetail {
-  /// Creates a new detail payload.
-  #[inline(always)]
-  pub const fn new(rdlen: u16, at: usize, rem: usize) -> Self {
-    Self { rdlen, at, rem }
-  }
-
-  /// The resource record data length.
-  #[inline(always)]
-  pub const fn rdlen(&self) -> u16 {
-    self.rdlen
-  }
-
-  /// The offset at which the overrun occurred.
-  #[inline(always)]
-  pub const fn at(&self) -> usize {
-    self.at
-  }
-
-  /// Remaining bytes available in the input buffer.
-  #[inline(always)]
-  pub const fn rem(&self) -> usize {
-    self.rem
-  }
-}
-
-/// Errors raised while parsing an mDNS message off the wire.
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
-#[unwrap(ref)]
-#[try_unwrap(ref)]
-#[non_exhaustive]
-pub enum ParseError {
-  /// Parser ran out of input bytes.
-  #[error(transparent)]
-  BufferTooShort(BufferTooShortDetail),
-
-  /// A label length byte exceeded [`MAX_LABEL_BYTES`](crate::constants::MAX_LABEL_BYTES).
-  #[error(transparent)]
-  LabelTooLong(LabelTooLongDetail),
-
-  /// A fully-resolved name exceeded [`MAX_NAME_BYTES`](crate::constants::MAX_NAME_BYTES).
-  #[error("name exceeds max length {0} bytes")]
-  NameTooLong(usize),
-
-  /// A compression pointer chain pointed back to a name still being resolved.
-  #[error("name compression pointer cycle detected")]
-  PointerCycle,
-
-  /// A compression pointer chain exceeded [`MAX_POINTER_HOPS`](crate::constants::MAX_POINTER_HOPS) hops.
-  #[error("name compression pointer chain exceeded {0} hops")]
-  PointerChainTooLong(u8),
-
-  /// A compression pointer pointed forward (>= current position), violating RFC 1035 §4.1.4.
-  #[error(transparent)]
-  PointerForward(PointerForwardDetail),
-
-  /// The top two bits of a label byte did not match a known label kind.
-  #[error("unknown label kind in byte {0:#010b}")]
-  InvalidLabelKind(u8),
-
-  /// A resource record's `rdlength` ran past the end of the message.
-  #[error(transparent)]
-  RdlengthOverrun(RdlengthOverrunDetail),
-
-  /// An integer conversion failed.
-  #[error(transparent)]
-  IntegerConversion(#[from] core::num::TryFromIntError),
-
-  /// A well-known name-bearing RR type (e.g. NS, SOA, MX, DNAME) that this
-  /// mDNS/DNS-SD stack does not type-specifically parse. Its RDATA may carry a
-  /// compressed/case-varied domain name that cannot be canonicalized for
-  /// storage or identity, so callers drop the record rather than cache a
-  /// compression-sensitive, non-dedupable entry.
-  #[error("unsupported name-bearing record type {0}")]
-  UnsupportedNameBearingType(u16),
-}
-
-/// Errors raised while encoding an mDNS message onto the wire.
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
-#[unwrap(ref)]
-#[try_unwrap(ref)]
-#[non_exhaustive]
-pub enum EncodeError {
-  /// Output buffer cannot hold the encoded message.
-  #[error(transparent)]
-  BufferTooSmall(BufferTooSmallDetail),
-
-  /// An integer conversion failed during encoding.
-  #[error(transparent)]
-  IntegerConversion(#[from] core::num::TryFromIntError),
+  use derive_more::Display;
 }
 
 /// Errors raised by [`Endpoint::handle_service_timeout`](crate::Endpoint::handle_service_timeout).
@@ -242,7 +41,7 @@ pub enum HandleTimeoutError {
 #[non_exhaustive]
 pub enum TransmitError {
   /// The caller-supplied buffer is too small to hold the encoded message.
-  #[error(transparent)]
+  #[error("output buffer too small: needed {} bytes, have {}", .0.needed(), .0.have())]
   BufferTooSmall(BufferTooSmallDetail),
 }
 

@@ -38,7 +38,7 @@ fn identity_of(rtype: ResourceType, rdata: &[u8]) -> Result<std::vec::Vec<u8>, P
   let msg = record_bytes(rtype, rdata);
   let (rec, _next) = Ref::try_parse(&msg, 0).unwrap();
   assert_eq!(rec.rtype(), rtype);
-  rec.canonical_rdata_folded().map(|b| b.to_vec())
+  crate::wire::canonical_rdata_folded(&rec).map(|b| b.to_vec())
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn write_announce_filtered_reports_emitted_groups() {
   let (_, e) = super::write_announce_filtered(&r, &mut buf, |rt, _| {
     matches!(
       rt,
-      crate::wire::ResourceType::A | crate::wire::ResourceType::AAAA
+      crate::wire::ResourceType::A | crate::wire::ResourceType::Aaaa
     )
   })
   .unwrap();
@@ -105,7 +105,7 @@ fn write_announce_filtered_reports_emitted_groups() {
 fn canonical_aaaa_is_16_bytes() {
   use core::net::Ipv6Addr;
   let addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-  let out = identity_of(ResourceType::AAAA, &addr.octets()).unwrap();
+  let out = identity_of(ResourceType::Aaaa, &addr.octets()).unwrap();
   assert_eq!(out.len(), 16);
   assert_eq!(out, &addr.octets());
 }
@@ -231,17 +231,14 @@ fn write_probe_includes_authority_records_and_unicast_bit() {
   );
 
   // Verify the question uses the unicast-response bit (RFC §5.4).
-  let q = msg.questions().next().unwrap().unwrap();
+  let q = msg.questions().next().unwrap();
   assert!(
-    q.unicast_response_requested(),
+    q.mdns_class().high_bit(),
     "probe question must have the unicast-response bit set"
   );
 
   // Verify authority contains at least one SRV record.
-  let has_srv = msg.authority().any(|r| {
-    r.map(|rec| rec.rtype() == ResourceType::Srv)
-      .unwrap_or(false)
-  });
+  let has_srv = msg.authority().any(|rec| rec.rtype() == ResourceType::Srv);
   assert!(
     has_srv,
     "probe authority section must contain an SRV record"
@@ -311,25 +308,26 @@ fn write_announce_emits_instance_nsec_negative_response() {
     "exactly one NSEC — instance only, no host NSEC"
   );
 
-  let r = msg.additional().next().unwrap().unwrap();
+  let r = msg.additional().next().unwrap();
   assert_eq!(r.rtype(), ResourceType::Nsec);
   assert_eq!(
-    dotted(r.name()),
+    dotted(&r.name()),
     "myprinter._ipp._tcp.local",
     "the sole NSEC is owned by the instance name, never the host"
   );
   let Rdata::Nsec(nsec) = r.rdata_view().unwrap() else {
     panic!("additional must parse as NSEC");
   };
-  assert!(
-    nsec.next_name().equals_ignoring_case(r.name()),
+  assert_eq!(
+    nsec.next_domain().eq_ignore_ascii_case(&r.name()),
+    Ok(true),
     "§6.1: NSEC next-name equals the owner"
   );
   assert!(
-    r.cache_flush(),
+    r.mdns_class().high_bit(),
     "instance SRV/TXT are unique → cache-flush set"
   );
-  let bm = nsec.type_bitmap_slice();
+  let bm = nsec.type_bitmap().as_bytes();
   assert!(bitmap_has(bm, 33), "instance NSEC asserts SRV (33)");
   assert!(bitmap_has(bm, 16), "instance NSEC asserts TXT (16)");
   assert!(!bitmap_has(bm, 1), "instance NSEC must NOT assert A");
@@ -338,7 +336,7 @@ fn write_announce_emits_instance_nsec_negative_response() {
   // no NSEC may be owned by the (shared) host name.
   for add in msg.additional() {
     assert_ne!(
-      dotted(add.unwrap().name()),
+      dotted(&add.name()),
       "printer.local",
       "must not emit a host-name NSEC from partial per-service state"
     );
@@ -368,23 +366,23 @@ fn write_announce_filtered_emits_instance_nsec_only() {
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
   assert_eq!(msg.header().additional_count(), 1, "instance NSEC only");
 
-  let r = msg.additional().next().unwrap().unwrap();
+  let r = msg.additional().next().unwrap();
   assert_eq!(
-    dotted(r.name()),
+    dotted(&r.name()),
     "p._ipp._tcp.local",
     "owner is the instance"
   );
   let Rdata::Nsec(nsec) = r.rdata_view().unwrap() else {
     panic!("additional must be NSEC");
   };
-  let bm = nsec.type_bitmap_slice();
+  let bm = nsec.type_bitmap().as_bytes();
   assert!(
     bitmap_has(bm, 33) && bitmap_has(bm, 16),
     "asserts SRV + TXT"
   );
   for add in msg.additional() {
     assert_ne!(
-      dotted(add.unwrap().name()),
+      dotted(&add.name()),
       "h.local",
       "no host NSEC even for a dual-stack host"
     );
@@ -442,9 +440,7 @@ fn nsec_omitted_when_it_does_not_fit_but_answers_still_send() {
     "every positive answer must still be present"
   );
   assert!(
-    msg
-      .answers()
-      .any(|r| r.map(|x| x.rtype() == ResourceType::Srv).unwrap_or(false)),
+    msg.answers().any(|x| x.rtype() == ResourceType::Srv),
     "positive SRV answer must survive even when NSEC is dropped"
   );
 }
@@ -506,7 +502,7 @@ fn instance_rtype_exposure_mirrors_the_canonical_forms() {
   );
   for rtype in [
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
     ResourceType::Ptr,
     ResourceType::Srv,
     ResourceType::Txt,
@@ -546,7 +542,7 @@ fn instance_rtype_exposure_mirrors_the_canonical_forms() {
 fn transmitted_forms_never_widen_the_canonical_ones() {
   let rtypes = [
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
     ResourceType::Ptr,
     ResourceType::Srv,
     ResourceType::Txt,
@@ -683,7 +679,7 @@ where
       Err(e) => {
         saw_err = true;
         assert!(
-          e.is_buffer_too_small(),
+          matches!(e, crate::error::EncodeError::BufferTooSmall(_)),
           "truncated to {size}B must fail as BufferTooSmall, got {e:?}"
         );
       }
@@ -714,9 +710,10 @@ fn write_probe_propagates_encode_error_at_every_boundary() {
   // A 12-byte buffer holds the header but not even the question → error.
   let mut tiny = [0u8; 12];
   assert!(
-    super::write_probe(&recs, &mut tiny)
-      .unwrap_err()
-      .is_buffer_too_small(),
+    matches!(
+      super::write_probe(&recs, &mut tiny),
+      Err(crate::error::EncodeError::BufferTooSmall(_))
+    ),
     "header-only buffer must overflow the probe question"
   );
   assert_truncation_safe_at_every_boundary(n_full, |buf| super::write_probe(&recs, buf));
@@ -871,8 +868,8 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
 
   let msg = MessageReader::try_parse(buf.get(..n).unwrap()).unwrap();
   let mut checked = 0usize;
-  for rr in msg.answers().flatten() {
-    let identity = rr.canonical_rdata_folded().unwrap();
+  for rr in msg.answers() {
+    let identity = crate::wire::canonical_rdata_folded(&rr).unwrap();
     assert!(
       offered
         .iter()
@@ -921,7 +918,7 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     ResourceType::Txt,
     ResourceType::Nsec,
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
   ];
   const SECTIONS: [RecordSection; 3] = [
     RecordSection::Answer,
@@ -944,21 +941,19 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     let msg = MessageReader::try_parse(pkt).unwrap();
     let mut seen = 0usize;
     let sections: [(RecordSection, std::vec::Vec<_>); 3] = [
-      (RecordSection::Answer, msg.answers().flatten().collect()),
-      (RecordSection::Authority, msg.authority().flatten().collect()),
-      (
-        RecordSection::Additional,
-        msg.additional().flatten().collect(),
-      ),
+      (RecordSection::Answer, msg.answers().collect()),
+      (RecordSection::Authority, msg.authority().collect()),
+      (RecordSection::Additional, msg.additional().collect()),
     ];
     for (section, records) in &sections {
       for rr in records {
+        let cf = rr.mdns_class().high_bit();
         if !SCREENED.contains(&rr.rtype()) {
           // The shared service-type and §7.1 subtype PTRs, which go out without
           // the cache-flush bit and which the screen never answers for — no
           // owner it tests is a shared name.
           assert!(
-            !rr.cache_flush(),
+            !cf,
             "{:?} is outside the screen's rrtypes yet carries the cache-flush \
              bit, so it is a unique record the envelope does not describe",
             rr.rtype()
@@ -966,12 +961,12 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
           continue;
         }
         assert!(
-          transmitted_envelope(rr.rtype(), *section, rr.cache_flush()),
+          transmitted_envelope(rr.rtype(), *section, cf),
           "the encoder put a {:?} in {section:?} with cache_flush={}, and \
            `transmitted_envelope` does not recognise it — the relinquished \
            screen would stop disowning this endpoint's own echo",
           rr.rtype(),
-          rr.cache_flush()
+          cf
         );
         // …and the envelope is not vacuously wide: the OTHER two sections must
         // be rejected for this rrtype, or the qualifier buys nothing.
@@ -980,7 +975,7 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
             continue;
           }
           assert!(
-            !transmitted_envelope(rr.rtype(), other, rr.cache_flush()),
+            !transmitted_envelope(rr.rtype(), other, cf),
             "a {:?} is accepted in {other:?} as well as {section:?}, but this \
              crate writes it in one section only",
             rr.rtype()
@@ -1008,9 +1003,13 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
   let n = super::write_probe(&recs, &mut buf).unwrap();
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
   let mut proposed = 0usize;
-  for rr in msg.authority().flatten() {
+  for rr in msg.authority() {
     assert!(
-      !transmitted_envelope(rr.rtype(), RecordSection::Authority, rr.cache_flush()),
+      !transmitted_envelope(
+        rr.rtype(),
+        RecordSection::Authority,
+        rr.mdns_class().high_bit()
+      ),
       "a probe's proposed {:?} is inside the envelope, but a probe latches no \
        exposure — the screen would answer for a record it was never told about",
       rr.rtype()
@@ -1098,17 +1097,16 @@ fn nsec_count_after_checking_denials(msg: &[u8]) -> usize {
   let reader = crate::wire::MessageReader::try_parse(msg).unwrap();
   let asserted: std::vec::Vec<(std::string::String, u16)> = reader
     .answers()
-    .flatten()
     .map(|rr| (owner_key(&rr), rr.rtype().to_u16()))
     .collect();
   let mut seen = 0usize;
-  for rr in reader.additional().flatten() {
+  for rr in reader.additional() {
     if rr.rtype() != ResourceType::Nsec {
       continue;
     }
     seen += 1;
     let owner = owner_key(&rr);
-    let folded = rr.canonical_rdata_folded().unwrap();
+    let folded = crate::wire::canonical_rdata_folded(&rr).unwrap();
     let present = nsec_present_types(&folded);
     for (answer_owner, rtype) in &asserted {
       if *answer_owner != owner {
@@ -1189,8 +1187,7 @@ fn encode_service_nsec(
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
   let forms = reader
     .additional()
-    .flatten()
-    .map(|rr| rr.canonical_rdata_folded().unwrap().to_vec())
+    .map(|rr| crate::wire::canonical_rdata_folded(&rr).unwrap().to_vec())
     .collect();
   (wrote, forms)
 }
@@ -1234,10 +1231,10 @@ fn whatever_the_encoder_writes_is_recognised_as_ours() {
 /// on the wire and what did not.
 #[test]
 fn the_emitted_bitmap_names_the_address_families_this_record_set_publishes() {
-  let srv = ResourceType::Srv.to_u16();
-  let txt = ResourceType::Txt.to_u16();
-  let a = ResourceType::A.to_u16();
-  let aaaa = ResourceType::AAAA.to_u16();
+  let srv = ResourceType::Srv;
+  let txt = ResourceType::Txt;
+  let a = ResourceType::A;
+  let aaaa = ResourceType::Aaaa;
   assert_eq!(
     super::emitted_nsec_types(&dual_stack_records()),
     std::vec![srv, txt],
@@ -1272,11 +1269,7 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
     for msg in [announce_bytes(&recs), filtered_bytes(&recs)] {
       let reader = crate::wire::MessageReader::try_parse(&msg).unwrap();
       let mut checked = 0usize;
-      for rr in reader
-        .answers()
-        .flatten()
-        .chain(reader.additional().flatten())
-      {
+      for rr in reader.answers().chain(reader.additional()) {
         // The RFC 6763 §7.1 SUBTYPE PTRs are the documented exception: they are
         // never offered as §7.1 candidates, so the rule does not answer for them.
         if rr.rtype() == ResourceType::Ptr

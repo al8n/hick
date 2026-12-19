@@ -264,7 +264,7 @@ pub(crate) fn conflict_response(instance: &str) -> Vec<u8> {
   let name = Name::try_from_str(instance).expect("instance name");
   let target = Name::try_from_str("rival.local.").expect("target name");
   let mut header = Header::new();
-  header.flags_mut().set_response();
+  header.flags_mut().set_response(true);
   let mut builder: MessageBuilder<'_> =
     MessageBuilder::try_new(&mut buf, header).expect("message builder");
   builder
@@ -389,11 +389,10 @@ pub(crate) fn retracts(datagram: &[u8], instance: &str) -> bool {
   let want = instance.to_ascii_lowercase();
   let mut owns_it = false;
   for record in reader.answers() {
-    let Ok(record) = record else { return false };
     if record.ttl() != 0 {
       return false;
     }
-    if dotted(record.name()).is_some_and(|n| n == want) {
+    if dotted(&record.name()).is_some_and(|n| n == want) {
       owns_it = true;
     }
   }

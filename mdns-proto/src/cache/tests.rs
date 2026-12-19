@@ -283,7 +283,7 @@ fn cache_flush_does_not_evict_different_rtype() {
   // An AAAA record and an A record share the same name.
   c.try_insert(
     name.clone(),
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
     ResourceClass::In,
     std::vec![0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
     ttl,
@@ -311,7 +311,7 @@ fn cache_flush_does_not_evict_different_rtype() {
     "cache_flush for A must not evict the AAAA entry"
   );
   assert!(
-    c.contains(&name, ResourceType::AAAA, ResourceClass::In),
+    c.contains(&name, ResourceType::Aaaa, ResourceClass::In),
     "AAAA entry must survive a cache_flush targeting A"
   );
   assert!(

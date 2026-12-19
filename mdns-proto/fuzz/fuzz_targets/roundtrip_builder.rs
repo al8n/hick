@@ -128,7 +128,7 @@ fuzz_target!(|data: &[u8]| {
     let name = cur.next_valid_name();
     let qtype = match cur.next_u8().unwrap_or(0) % 6 {
       0 => ResourceType::A,
-      1 => ResourceType::AAAA,
+      1 => ResourceType::Aaaa,
       2 => ResourceType::Ptr,
       3 => ResourceType::Srv,
       4 => ResourceType::Txt,
@@ -174,7 +174,7 @@ fuzz_target!(|data: &[u8]| {
           *slot = cur.next_u8().unwrap_or(0);
         }
         (
-          ResourceType::AAAA,
+          ResourceType::Aaaa,
           b.push_aaaa_answer_str(&name, ttl, Ipv6Addr::from(octs), flush),
         )
       }
@@ -260,7 +260,7 @@ fuzz_target!(|data: &[u8]| {
     let type_count = usize::from(cur.next_u8().unwrap_or(1) % 6);
     let mut types = Vec::with_capacity(type_count);
     for _ in 0..type_count {
-      types.push(cur.next_u16().unwrap_or(1) % 300);
+      types.push(ResourceType::from_u16(cur.next_u16().unwrap_or(1) % 300));
     }
     let cp = b.checkpoint();
     if b
@@ -293,45 +293,35 @@ fuzz_target!(|data: &[u8]| {
     expected_additional.len()
   );
 
-  let parsed_qs: Vec<_> = reader
-    .questions()
-    .map(|q| q.expect("encoded question must parse"))
-    .collect();
+  let parsed_qs: Vec<_> = reader.questions().collect();
   assert_eq!(parsed_qs.len(), expected_questions.len());
   for (got, (name, qtype, unicast)) in parsed_qs.iter().zip(&expected_questions) {
-    assert!(names_match_case_insensitive(got.qname(), name));
+    assert!(names_match_case_insensitive(&got.qname(), name));
     assert_eq!(got.qtype(), *qtype);
-    assert_eq!(got.unicast_response_requested(), *unicast);
+    assert_eq!(got.mdns_class().high_bit(), *unicast);
   }
 
-  let parsed_ans: Vec<_> = reader
-    .answers()
-    .map(|r| r.expect("encoded answer must parse"))
-    .collect();
+  let parsed_ans: Vec<_> = reader.answers().collect();
   assert_eq!(parsed_ans.len(), expected_answers.len());
   for (got, (name, rtype, ttl, flush)) in parsed_ans.iter().zip(&expected_answers) {
-    assert!(names_match_case_insensitive(got.name(), name));
+    assert!(names_match_case_insensitive(&got.name(), name));
     assert_eq!(got.rtype(), *rtype);
     assert_eq!(got.ttl(), *ttl);
-    assert_eq!(got.cache_flush(), *flush);
+    assert_eq!(got.mdns_class().high_bit(), *flush);
     let rdata = got.rdata_view().expect("encoded rdata must decode");
     if let Rdata::Txt(t) = rdata {
       let mut segs = 0usize;
-      for seg in t.segments() {
-        let _ = seg.expect("encoded TXT segment must parse");
+      for _seg in t.segments() {
         segs += 1;
       }
       assert!(segs >= 1, "RFC 6763 §6.1 TXT always emits >= 1 segment");
     }
   }
 
-  let parsed_ns: Vec<_> = reader
-    .authority()
-    .map(|r| r.expect("encoded authority record must parse"))
-    .collect();
+  let parsed_ns: Vec<_> = reader.authority().collect();
   assert_eq!(parsed_ns.len(), expected_authority.len());
   for (got, (name, rtype, ttl)) in parsed_ns.iter().zip(&expected_authority) {
-    assert!(names_match_case_insensitive(got.name(), name));
+    assert!(names_match_case_insensitive(&got.name(), name));
     assert_eq!(got.rtype(), *rtype);
     assert_eq!(got.ttl(), *ttl);
     let _ = got
@@ -339,16 +329,13 @@ fuzz_target!(|data: &[u8]| {
       .expect("encoded authority rdata must decode");
   }
 
-  let parsed_ar: Vec<_> = reader
-    .additional()
-    .map(|r| r.expect("encoded additional record must parse"))
-    .collect();
+  let parsed_ar: Vec<_> = reader.additional().collect();
   assert_eq!(parsed_ar.len(), expected_additional.len());
   for (got, (name, ttl, flush)) in parsed_ar.iter().zip(&expected_additional) {
-    assert!(names_match_case_insensitive(got.name(), name));
+    assert!(names_match_case_insensitive(&got.name(), name));
     assert_eq!(got.rtype(), ResourceType::Nsec);
     assert_eq!(got.ttl(), *ttl);
-    assert_eq!(got.cache_flush(), *flush);
+    assert_eq!(got.mdns_class().high_bit(), *flush);
     let _ = got.rdata_view().expect("encoded NSEC rdata must decode");
   }
 });

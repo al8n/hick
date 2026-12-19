@@ -100,7 +100,7 @@ fn make_endpoint() -> Endp {
 
 fn build_srv_response(qname: &Name) -> Vec<u8> {
   let mut buf = [0u8; 512];
-  let header = Header::new().with_flags(Flags::new().with_response());
+  let header = Header::new().with_flags(Flags::new().with_response(true));
   let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
   let target = Name::try_from_str("host.local.").unwrap();
   b.push_srv_answer(qname, 120, 0, 0, 8080, &target, true)

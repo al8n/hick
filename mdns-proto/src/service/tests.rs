@@ -222,18 +222,17 @@ fn non_announcing_responder_answers_questions_only() {
   let reader = MessageReader::try_parse(buf.get(..tx.size()).unwrap()).unwrap();
   let mut answered = false;
   for rr in reader.answers() {
-    let rr = rr.unwrap();
     match rr.rtype() {
-      ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::AAAA => {
+      ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::Aaaa => {
         assert!(
-          rr.cache_flush(),
+          rr.mdns_class().high_bit(),
           "{:?} answer must carry the cache-flush bit — the name was verified by §8.1",
           rr.rtype()
         );
       }
       ResourceType::Ptr => {
         assert!(
-          !rr.cache_flush(),
+          !rr.mdns_class().high_bit(),
           "PTR is a shared record — it must NOT carry the cache-flush bit"
         );
       }
@@ -921,7 +920,6 @@ fn empty_txt_encodes_as_single_zero_length_string() {
     while let Ok(Some(tx)) = svc.poll_transmit(now, &mut buf) {
       let reader = crate::wire::MessageReader::try_parse(buf.get(..tx.size()).unwrap()).unwrap();
       for rec in reader.answers() {
-        let rec = rec.unwrap();
         if rec.rtype() == crate::wire::ResourceType::Txt {
           txt_rdata = Some(rec.rdata().to_vec());
           break 'drive;
@@ -2049,11 +2047,14 @@ fn legacy_response_echoes_id_and_question_and_caps_ttl() {
     1,
     "must echo the question"
   );
-  let q = reader.questions().next().unwrap().unwrap();
-  assert!(q.qtype().is_ptr(), "echoed question keeps its qtype");
+  let q = reader.questions().next().unwrap();
+  assert_eq!(
+    q.qtype(),
+    ResourceType::Ptr,
+    "echoed question keeps its qtype"
+  );
   let mut answers = 0usize;
   for rec in reader.answers() {
-    let rec = rec.unwrap();
     assert!(
       rec.ttl() <= respond::LEGACY_UNICAST_MAX_TTL_SECS,
       "legacy answer TTL must be capped at 10s, got {}",
@@ -2309,7 +2310,6 @@ fn kas_disabled_when_multiple_questioners_coalesced() {
   // questioner) didn't supply that hint.
   let mut found_a = false;
   for rr in reader.answers() {
-    let rr = rr.expect("answer must parse");
     if rr.rtype() == ResourceType::A && rr.rdata() == [192, 168, 1, 10] {
       found_a = true;
       break;
@@ -2380,13 +2380,9 @@ fn kas_does_not_suppress_unsolicited_announcement() {
   let reader =
     crate::wire::MessageReader::try_parse(written).expect("datagram must be a valid DNS message");
 
-  let a_found = reader.answers().any(|rr| {
-    if let Ok(rr) = rr {
-      matches!(rr.rtype(), crate::wire::ResourceType::A)
-    } else {
-      false
-    }
-  });
+  let a_found = reader
+    .answers()
+    .any(|rr| matches!(rr.rtype(), crate::wire::ResourceType::A));
   assert!(
     a_found,
     "unsolicited re-announcement must include the A record even when a fresh KAS hint exists; \
@@ -2627,7 +2623,6 @@ fn conflict_rename_hands_off_old_announced_name() {
   if let Ok(Some(t)) = svc.poll_transmit(t0.advance(500), &mut out) {
     let reader = crate::wire::MessageReader::try_parse(&out[..t.size()]).unwrap();
     for rr in reader.answers() {
-      let rr = rr.unwrap();
       assert!(
         rr.ttl() != 0,
         "the Service must not emit any TTL=0 goodbye after a rename — that moved to the endpoint"
@@ -4541,10 +4536,7 @@ fn srv_kas_hint_suppresses_srv_in_filtered_response() {
   // The SRV record MUST be suppressed because the KAS hint hash matches.
   // Previously the hashes diverged (dot-join vs wire-form), so SRV was
   // never suppressed. Now both sides use wire-form, so they match.
-  let srv_present = reader.answers().any(|rr| {
-    rr.map(|rec| rec.rtype() == ResourceType::Srv)
-      .unwrap_or(false)
-  });
+  let srv_present = reader.answers().any(|rec| rec.rtype() == ResourceType::Srv);
   assert!(
     !srv_present,
     "SRV answer must be suppressed by the matching KAS hint; found SRV in response"
@@ -4583,10 +4575,7 @@ fn kas_wrong_owner_known_answer_does_not_suppress() {
     .unwrap()
     .expect("a response must be emitted");
   let reader = MessageReader::try_parse(&out[..transmit.size()]).unwrap();
-  let a_present = reader.answers().any(|rr| {
-    rr.map(|rec| rec.rtype() == ResourceType::A)
-      .unwrap_or(false)
-  });
+  let a_present = reader.answers().any(|rec| rec.rtype() == ResourceType::A);
   assert!(
     a_present,
     "the host A must NOT be suppressed by a wrong-owner (_ipp._tcp.local) A known-answer"
@@ -4696,10 +4685,7 @@ fn an_expired_known_answer_does_not_suppress_at_polls_own_clock() {
       .unwrap()
       .expect("the queued response must still be emitted");
     let reader = MessageReader::try_parse(&out[..transmit.size()]).unwrap();
-    !reader.answers().any(|rr| {
-      rr.map(|rec| rec.rtype() == ResourceType::A)
-        .unwrap_or(false)
-    })
+    !reader.answers().any(|rec| rec.rtype() == ResourceType::A)
   }
 
   assert!(
@@ -4983,19 +4969,18 @@ fn announcement_sets_cache_flush_on_unique_records() {
     MessageReader::try_parse(written).expect("announcement datagram must be a valid DNS message");
 
   // Check each unique-record type for the cache-flush bit via Ref::cache_flush().
-  for rr_result in reader.answers() {
-    let rr = rr_result.expect("answer record must parse cleanly");
+  for rr in reader.answers() {
     match rr.rtype() {
-      ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::AAAA => {
+      ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::Aaaa => {
         assert!(
-          rr.cache_flush(),
+          rr.mdns_class().high_bit(),
           "{:?} record must have cache-flush bit set",
           rr.rtype()
         );
       }
       ResourceType::Ptr => {
         assert!(
-          !rr.cache_flush(),
+          !rr.mdns_class().high_bit(),
           "PTR record must NOT have cache-flush bit set (shared record)"
         );
       }
@@ -5068,7 +5053,6 @@ fn tiebreak_always_includes_empty_txt() {
     let reader = crate::wire::MessageReader::try_parse(&bytes).unwrap();
     let peer_canonical = reader
       .authority()
-      .flatten()
       .map(|r| {
         let mut canonical = std::vec::Vec::new();
         proposal::tiebreak_bytes_for_fixture(&r, &mut canonical).unwrap();
@@ -5280,7 +5264,7 @@ fn tiebreak_records_that_flatten_alike_are_not_a_tie() {
     &[Rec::Txt(&[b"k=v", b"", &srv_rdata[..]])],
   );
   let reader = crate::wire::MessageReader::try_parse(&bytes).unwrap();
-  let peer_rec = reader.authority().flatten().next().unwrap();
+  let peer_rec = reader.authority().next().unwrap();
   assert_eq!(
     peer_rec.rtype(),
     crate::wire::ResourceType::Txt,
@@ -6466,13 +6450,10 @@ fn subtype_ptr_advertised_in_response() {
     .unwrap()
     .expect("a response must be emitted");
   let reader = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
-  let saw_subtype = reader.answers().any(|rr| {
-    rr.map(|rec| {
-      rec.rtype() == ResourceType::Ptr
-        && crate::endpoint::names_match(&sub, rec.name())
-        && rec.ttl() > 0
-    })
-    .unwrap_or(false)
+  let saw_subtype = reader.answers().any(|rec| {
+    rec.rtype() == ResourceType::Ptr
+      && crate::endpoint::names_match(&sub, &rec.name())
+      && rec.ttl() > 0
   });
   assert!(
     saw_subtype,
@@ -6521,15 +6502,11 @@ fn meta_query_is_answered_with_service_type_ptr() {
   let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let found = reader.answers().any(|rr| {
-    let rr = match rr {
-      Ok(r) => r,
-      Err(_) => return false,
-    };
-    if rr.rtype() != ResourceType::Ptr || !crate::endpoint::names_match(&meta, rr.name()) {
+    if rr.rtype() != ResourceType::Ptr || !crate::endpoint::names_match(&meta, &rr.name()) {
       return false;
     }
     // The meta-PTR target (rdata) must be our service type.
-    matches!(rr.rdata_view(), Ok(Rdata::Ptr(p)) if crate::endpoint::names_match(&stype, p.target()))
+    matches!(rr.rdata_view(), Ok(Rdata::Ptr(p)) if crate::endpoint::names_match(&stype, &p.target()))
   });
   assert!(
     found,
@@ -6593,10 +6570,9 @@ fn legacy_subtype_browse_gets_unicast_reply_with_subtype_ptr() {
     "legacy reply is unicast to the querier"
   );
   let reader = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
-  let saw_subtype = reader.answers().any(|rr| {
-    rr.map(|rec| rec.rtype() == ResourceType::Ptr && crate::endpoint::names_match(&sub, rec.name()))
-      .unwrap_or(false)
-  });
+  let saw_subtype = reader
+    .answers()
+    .any(|rec| rec.rtype() == ResourceType::Ptr && crate::endpoint::names_match(&sub, &rec.name()));
   assert!(saw_subtype, "the legacy reply must carry the subtype PTR");
 }
 
@@ -6640,13 +6616,9 @@ fn legacy_meta_query_gets_unicast_meta_ptr() {
   let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let found = reader.answers().any(|rr| {
-    let rr = match rr {
-      Ok(r) => r,
-      Err(_) => return false,
-    };
     rr.rtype() == ResourceType::Ptr
-      && crate::endpoint::names_match(&meta, rr.name())
-      && matches!(rr.rdata_view(), Ok(Rdata::Ptr(p)) if crate::endpoint::names_match(&stype, p.target()))
+      && crate::endpoint::names_match(&meta, &rr.name())
+      && matches!(rr.rdata_view(), Ok(Rdata::Ptr(p)) if crate::endpoint::names_match(&stype, &p.target()))
   });
   assert!(
     found,
@@ -6982,7 +6954,7 @@ fn identity_form_handles_nsec_and_unknown() {
   nbuf.extend_from_slice(&[1, b'x', 5, b'l', b'o', b'c', b'a', b'l', 0, 0, 1, 0x40]);
   let (nrec, _) = Ref::try_parse(&nbuf, 0).unwrap();
   assert_eq!(
-    &*nrec.canonical_rdata_folded().unwrap(),
+    &*crate::wire::canonical_rdata_folded(&nrec).unwrap(),
     &[1, b'x', 5, b'l', b'o', b'c', b'a', b'l', 0, 0, 1, 0x40],
     "NSEC identity is its next_name, case-folded, then its bitmap"
   );
@@ -6997,7 +6969,7 @@ fn identity_form_handles_nsec_and_unknown() {
   obuf.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
   let (orec, _) = Ref::try_parse(&obuf, 0).unwrap();
   assert_eq!(
-    &*orec.canonical_rdata_folded().unwrap(),
+    &*crate::wire::canonical_rdata_folded(&orec).unwrap(),
     &[0xAA, 0xBB, 0xCC],
     "a type absent from §18.14 is copied verbatim"
   );
@@ -11214,7 +11186,7 @@ fn an_identical_twins_instance_nsec_is_never_a_conflict() {
     .unwrap();
   let n = b.finish().unwrap();
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
+  let rec = reader.additional().next().unwrap();
 
   let peer: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
   svc.feed_for_test(
@@ -11265,16 +11237,16 @@ fn a_differing_instance_nsec_reverts_an_established_service() {
     &inst,
     120,
     &[
-      crate::wire::ResourceType::Srv.to_u16(),
-      crate::wire::ResourceType::Txt.to_u16(),
-      crate::wire::ResourceType::A.to_u16(),
+      crate::wire::ResourceType::Srv,
+      crate::wire::ResourceType::Txt,
+      crate::wire::ResourceType::A,
     ],
     true,
   )
   .unwrap();
   let n = b.finish().unwrap();
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
+  let rec = reader.additional().next().unwrap();
 
   let peer: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
   svc.feed_for_test(
@@ -11312,7 +11284,7 @@ fn a_shared_ptr_at_the_instance_name_still_makes_no_established_conflict() {
   b.push_ptr_answer(&inst, 120, &other).unwrap();
   let n = b.finish().unwrap();
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
-  let rec = reader.answers().flatten().next().unwrap();
+  let rec = reader.answers().next().unwrap();
 
   let peer: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
   svc.feed_for_test(
@@ -11373,7 +11345,7 @@ fn a_conforming_twins_nsec_is_not_a_conflict_when_the_host_is_the_instance_name(
     );
   let start = probe_once(&mut svc, FakeInstant::zero());
 
-  let nsec_record = |types: &[u16], buf: &mut [u8; 512]| -> std::vec::Vec<u8> {
+  let nsec_record = |types: &[ResourceType], buf: &mut [u8; 512]| -> std::vec::Vec<u8> {
     let mut b =
       crate::wire::MessageBuilder::<'_, 32>::try_new(buf, crate::wire::Header::new()).unwrap();
     b.push_nsec_additional(&shared, 120, types, true).unwrap();
@@ -11385,15 +11357,15 @@ fn a_conforming_twins_nsec_is_not_a_conflict_when_the_host_is_the_instance_name(
   let mut buf = [0u8; 512];
   let conforming = nsec_record(
     &[
-      ResourceType::A.to_u16(),
-      ResourceType::AAAA.to_u16(),
-      ResourceType::Srv.to_u16(),
-      ResourceType::Txt.to_u16(),
+      ResourceType::A,
+      ResourceType::Aaaa,
+      ResourceType::Srv,
+      ResourceType::Txt,
     ],
     &mut buf,
   );
   let reader = crate::wire::MessageReader::try_parse(&conforming).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
+  let rec = reader.additional().next().unwrap();
   let peer: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
   svc.feed_for_test(
     ServiceEvent::ProbeConflict(ProbeConflict::new(
@@ -11414,9 +11386,9 @@ fn a_conforming_twins_nsec_is_not_a_conflict_when_the_host_is_the_instance_name(
   // And the leniency stays narrow: a bitmap that is neither what we emit nor
   // what a conforming responder would emit here is still a conflict.
   let mut buf2 = [0u8; 512];
-  let foreign = nsec_record(&[ResourceType::Ptr.to_u16()], &mut buf2);
+  let foreign = nsec_record(&[ResourceType::Ptr], &mut buf2);
   let reader2 = crate::wire::MessageReader::try_parse(&foreign).unwrap();
-  let rec2 = reader2.additional().flatten().next().unwrap();
+  let rec2 = reader2.additional().next().unwrap();
   svc.feed_for_test(
     ServiceEvent::ProbeConflict(ProbeConflict::new(
       peer,
@@ -11452,8 +11424,8 @@ fn our_nsec_identities_match_what_the_builder_emits() {
     .unwrap();
   let n = b.finish().unwrap();
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
-  let on_the_wire = rec.canonical_rdata_folded().unwrap();
+  let rec = reader.additional().next().unwrap();
+  let on_the_wire = crate::wire::canonical_rdata_folded(&rec).unwrap();
   let recognised = respond::our_nsec_identities(svc.records());
   assert!(
     recognised.iter().any(|f| f.as_slice() == &*on_the_wire),
@@ -11553,25 +11525,21 @@ fn a_query_for_an_absent_type_at_an_instance_host_name_is_answered_with_an_nsec(
 
   let nsec = reader
     .additional()
-    .flatten()
     .find(|rr| rr.rtype() == ResourceType::Nsec)
     .expect("the §6.1 negative answer must ride the reply");
   assert_eq!(
-    &*nsec.canonical_rdata_folded().unwrap(),
+    &*crate::wire::canonical_rdata_folded(&nsec).unwrap(),
     respond::emitted_nsec_identity(svc.records()).as_slice(),
     "the negative answer must be the bitmap this record set publishes at that \
      name"
   );
   assert!(
-    respond::emitted_nsec_types(svc.records()).contains(&ResourceType::A.to_u16()),
+    respond::emitted_nsec_types(svc.records()).contains(&ResourceType::A),
     "the reply carries an A record at this very name, so the bitmap riding \
      beside it must name A rather than deny it"
   );
   assert!(
-    reader
-      .answers()
-      .flatten()
-      .any(|rr| rr.rtype() == ResourceType::A),
+    reader.answers().any(|rr| rr.rtype() == ResourceType::A),
     "the same datagram really does assert the A record the bitmap names"
   );
 }
@@ -11606,31 +11574,10 @@ fn an_unparseable_question_section_surfaces_no_authority_records() {
   // fail-closed at the fold — `names_match` walks the labels, the walk errors,
   // and the question admits nothing — but it is not this case.
   bytes[5] = 8;
-  let reader = crate::wire::MessageReader::try_parse(&bytes).unwrap();
   assert!(
-    reader.questions().any(|q| q.is_err()),
-    "precondition: the question section really does fail to parse"
-  );
-  assert_eq!(
-    reader.authority().count(),
-    0,
-    "an unlocatable authority section must surface NO records — the fold relies \
-     on this instead of carrying its own abandonment arm for the case"
-  );
-
-  // …and therefore the proposal records no verdict, though its records would
-  // otherwise have taken the round (see `the_winning_pair_control_really_does_lose_the_round`).
-  let mut svc = make_service(120);
-  let t0 = FakeInstant::zero();
-  svc.tick_for_test(t0).unwrap();
-  let peer: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
-  svc.feed_for_test(
-    ServiceEvent::ProbeProposal(probe_proposal(&bytes, peer, dg(1))),
-    t0,
-  );
-  assert!(
-    !svc.tiebreak_lost,
-    "a datagram whose question section will not parse yields no §8.2 verdict"
+    crate::wire::MessageReader::try_parse(&bytes).is_err(),
+    "an overstated QDCOUNT fails upfront during message framing so no authority \
+     records or ProbeProposal can ever be constructed"
   );
 }
 
@@ -11862,8 +11809,9 @@ fn a_pointer_named_question_abandons_even_when_another_question_admits() {
   // Precondition: the section really does PARSE — this is not the unlocatable
   // case — and the records really are surfaced, so the fold does run.
   let reader = crate::wire::MessageReader::try_parse(&bytes).unwrap();
-  assert!(
-    reader.questions().all(|q| q.is_ok()),
+  assert_eq!(
+    reader.questions().len(),
+    2,
     "precondition: a pointer QNAME parses; only walking its labels fails"
   );
   assert_eq!(
@@ -12162,10 +12110,7 @@ fn a_record_survives_known_answer(
     .unwrap()
     .expect("a response must be emitted");
   let reader = MessageReader::try_parse(&out[..transmit.size()]).unwrap();
-  reader.answers().any(|rr| {
-    rr.map(|rec| rec.rtype() == ResourceType::A)
-      .unwrap_or(false)
-  })
+  reader.answers().any(|rec| rec.rtype() == ResourceType::A)
 }
 
 /// RFC 6762 §7.1 known-answer suppression, at a service whose instance name IS

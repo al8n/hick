@@ -259,7 +259,7 @@ fn carries_goodbye(bytes: &[u8]) -> bool {
   let Ok(reader) = MessageReader::try_parse(bytes) else {
     return false;
   };
-  reader.answers().flatten().any(|rec| rec.ttl() == 0)
+  reader.answers().any(|rec| rec.ttl() == 0)
 }
 
 /// Pump the engine over `io` at a 250 ms cadence for `steps` rounds, draining
