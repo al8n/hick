@@ -35,7 +35,7 @@ use rand_core::Rng;
 
 use crate::{
   EndpointPools, Instant, Name, Pool, QueryHandle, ServiceHandle,
-  cache::{Cache, CacheEntry},
+  cache::Cache,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
   error::{
     CancelQueryError, HandleError, HandleTimeoutError, RegisterServiceError,

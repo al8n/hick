@@ -2,7 +2,7 @@ use super::*;
 use crate::{
   SlabPools,
   config::{EndpointConfig, ServiceSpec},
-  event::{QueryUpdate, ServiceUpdate},
+  event::ServiceUpdate,
   records::ServiceRecords,
   transmit::{Transmit, TransmitDelivery},
 };

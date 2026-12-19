@@ -17,9 +17,9 @@ use hick_udp::{
   selfsend::{ClockPair, RxDatagram, SelfSendMatch, SelfSendTracker},
 };
 use mdns_proto::{
-  Endpoint as ProtoEp, EndpointConfig, FamilyAttempt, Provenance, QueryHandle, QueryUpdate,
-  Received, ServiceHandle, ServiceUpdate, SlabPools, TransmitConfirm, WithdrawalToken,
-  WithdrawalTransmit, transmit::Transmit,
+  Endpoint as ProtoEp, EndpointConfig, FamilyAttempt, Provenance, QueryHandle, Received,
+  ServiceHandle, ServiceUpdate, SlabPools, TransmitConfirm, WithdrawalToken, WithdrawalTransmit,
+  transmit::Transmit,
 };
 use rand::{SeedableRng, rngs::StdRng};
 
