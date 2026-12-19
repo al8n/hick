@@ -20,9 +20,11 @@ pub struct LabelTooLongDetail {
 }
 
 impl LabelTooLongDetail {
+  cfg_heap! {
   #[inline(always)]
   pub(crate) const fn new(len: usize) -> Self {
     Self { len }
+  }
   }
 
   /// Bytes in the rejected label.

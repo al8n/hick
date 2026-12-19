@@ -2050,7 +2050,7 @@ fn legacy_response_echoes_id_and_question_and_caps_ttl() {
   let q = reader.questions().next().unwrap();
   assert_eq!(
     q.qtype(),
-    ResourceType::Ptr,
+    crate::wire::ResourceType::Ptr,
     "echoed question keeps its qtype"
   );
   let mut answers = 0usize;
