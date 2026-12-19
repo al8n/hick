@@ -80,3 +80,57 @@ mod tests_slab {
     assert!(!Pool::is_empty(&p));
   }
 }
+
+#[allow(clippy::unwrap_used)]
+mod tests_array_pool {
+  use super::super::{ArrayPool, ArrayPoolFull, Pool};
+
+  #[test]
+  fn array_pool_roundtrip_capacity_and_iterators() {
+    assert!(<ArrayPool<u32, 2> as Pool<u32>>::with_capacity(2).is_ok());
+    let cap_err = <ArrayPool<u32, 2> as Pool<u32>>::with_capacity(3).unwrap_err();
+    assert_eq!(cap_err, ArrayPoolFull);
+    #[cfg(any(feature = "alloc", feature = "std"))]
+    assert_eq!(std::format!("{cap_err}"), "array pool capacity exhausted");
+
+    let mut p: ArrayPool<u32, 3> = ArrayPool::default();
+    assert!(p.is_empty());
+    assert_eq!(p.len(), 0);
+    assert_eq!(p.vacant_key(), Ok(0));
+
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!(p.len(), 3);
+    assert!(!p.is_empty());
+    assert_eq!(p.vacant_key(), Err(ArrayPoolFull));
+    assert_eq!(p.insert(40), Err(ArrayPoolFull));
+
+    assert_eq!(p.try_remove(k1), Some(20));
+    assert_eq!(p.try_remove(k1), None);
+    assert_eq!(p.try_remove(99), None);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p.vacant_key(), Ok(k1));
+
+    *p.get_mut(k0).unwrap() += 5;
+    assert_eq!(p.get(k0), Some(&15));
+    assert_eq!(p.get(k1), None);
+    assert_eq!(p.get(k2), Some(&30));
+
+    let mut sum = 0u32;
+    for (_, v) in p.iter() {
+      sum += *v;
+    }
+    assert_eq!(sum, 45);
+
+    for (_, v) in p.iter_mut() {
+      *v *= 2;
+    }
+    assert_eq!(p.get(k0), Some(&30));
+    assert_eq!(p.get(k2), Some(&60));
+
+    let k1_reused = p.insert(99).unwrap();
+    assert_eq!(k1_reused, k1);
+    assert_eq!(p.len(), 3);
+  }
+}

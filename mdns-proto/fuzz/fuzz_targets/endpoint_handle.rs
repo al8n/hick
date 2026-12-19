@@ -6,14 +6,10 @@ use core::{
 
 use libfuzzer_sys::fuzz_target;
 use mdns_proto::{
-  CollectedAnswer, FamilyAttempt, Instant, Name, Query,
-  cache::CacheEntry,
+  FamilyAttempt, Instant, Name, SlabPools,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
-  endpoint::{Endpoint, EndpointEventEntry, Provenance, Received, ServiceRoute},
-  event::{QueryUpdate, ServiceUpdate},
+  endpoint::{Endpoint, Provenance, Received},
   records::ServiceRecords,
-  slab::Slab,
-  transmit::Transmit,
   wire::ResourceType,
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -34,20 +30,7 @@ impl Instant for FakeInstant {
   }
 }
 
-type FuzzQuery = Query<FakeInstant, Slab<CollectedAnswer>, Slab<QueryUpdate>>;
-
-type FuzzEndpoint = Endpoint<
-  FakeInstant,
-  StdRng,
-  Slab<CacheEntry<FakeInstant>>,
-  Slab<ServiceRoute<FakeInstant, Slab<Transmit>, Slab<ServiceUpdate>>>,
-  Slab<FuzzQuery>,
-  Slab<EndpointEventEntry>,
-  Slab<CollectedAnswer>,
-  Slab<QueryUpdate>,
-  Slab<Transmit>,
-  Slab<ServiceUpdate>,
->;
+type FuzzEndpoint = Endpoint<FakeInstant, StdRng, SlabPools>;
 
 fuzz_target!(|data: &[u8]| {
   if data.is_empty() {

@@ -10,13 +10,11 @@ use std::{
 
 use bytes::Bytes;
 use mdns_proto::{
-  Cache, CollectedAnswer, FamilyAttempt, Instant, Name, Query,
+  Cache, FamilyAttempt, Instant, Name, SlabPools,
   cache::CacheEntry,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
-  endpoint::{Endpoint, EndpointEventEntry, Provenance, Received, ServiceRoute},
-  event::{QueryUpdate, ServiceUpdate},
+  endpoint::{Endpoint, Provenance, Received},
   records::ServiceRecords,
-  transmit::Transmit,
   wire::{
     DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder, MessageReader, NameRef, Rdata,
     ResourceClass, ResourceType,
@@ -47,20 +45,7 @@ impl Instant for PerfInstant {
   }
 }
 
-type PerfQuery = Query<PerfInstant, Slab<CollectedAnswer>, Slab<QueryUpdate>>;
-
-type PerfEndpoint = Endpoint<
-  PerfInstant,
-  StdRng,
-  Slab<CacheEntry<PerfInstant>>,
-  Slab<ServiceRoute<PerfInstant, Slab<Transmit>, Slab<ServiceUpdate>>>,
-  Slab<PerfQuery>,
-  Slab<EndpointEventEntry>,
-  Slab<CollectedAnswer>,
-  Slab<QueryUpdate>,
-  Slab<Transmit>,
-  Slab<ServiceUpdate>,
->;
+type PerfEndpoint = Endpoint<PerfInstant, StdRng, SlabPools>;
 
 fn walk_name(name: &NameRef<'_>) -> usize {
   let mut bytes = 0usize;

@@ -1,30 +1,16 @@
 use super::*;
 use crate::{
-  cache::CacheEntry,
+  SlabPools,
   config::{EndpointConfig, ServiceSpec},
-  event::{QueryUpdate, ServiceUpdate},
-  query::Query,
+  event::ServiceUpdate,
   records::ServiceRecords,
   transmit::{Transmit, TransmitDelivery},
 };
 use std::{net::Ipv4Addr, time::Instant as StdInstant};
 
-type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
-
 type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
-type TestEndp = Endpoint<
-  StdInstant,
-  rand::rngs::StdRng,
-  slab::Slab<CacheEntry<StdInstant>>,
-  slab::Slab<TestSvcRoute>,
-  slab::Slab<TestQuery>,
-  slab::Slab<EndpointEventEntry>,
-  slab::Slab<CollectedAnswer>,
-  slab::Slab<QueryUpdate>,
-  slab::Slab<Transmit>,
-  slab::Slab<ServiceUpdate>,
->;
+type TestEndp = Endpoint<StdInstant, rand::rngs::StdRng, SlabPools>;
 
 fn build_endpoint() -> TestEndp {
   use rand::SeedableRng;
@@ -14852,5 +14838,44 @@ fn debug_and_to_query_into_event() {
   assert!(matches!(
     tq.into_event(),
     crate::event::QueryEvent::Truncated
+  ));
+}
+
+#[test]
+fn static_pools_endpoint_enforces_fixed_capacity_and_routes() {
+  use rand::SeedableRng;
+  type BoundedPools = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 4>;
+  type BoundedEndp = Endpoint<StdInstant, rand::rngs::StdRng, BoundedPools>;
+
+  let rng = rand::rngs::StdRng::from_seed([7u8; 32]);
+  let mut ep = BoundedEndp::try_new(EndpointConfig::new(), rng);
+  let now = StdInstant::now();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("One._ipp._tcp.local.").unwrap();
+  let inst2 = Name::try_from_str("Two._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("bounded.local.").unwrap();
+
+  let mut r1 = ServiceRecords::new(stype.clone(), inst1, host.clone(), 631, 120);
+  r1.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  let h1 = ep.try_register_service(ServiceSpec::new(r1), now).unwrap();
+  assert!(ep.service(h1).is_some());
+
+  // Second registration exceeds SERVICES=1 and surfaces StorageFull cleanly.
+  let mut r2 = ServiceRecords::new(stype, inst2, host, 632, 120);
+  r2.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  assert!(matches!(
+    ep.try_register_service(ServiceSpec::new(r2), now),
+    Err(RegisterServiceError::StorageFull(_))
+  ));
+
+  // Query capacity QUERIES=1 also enforces its bound cleanly.
+  let qn = Name::try_from_str("_http._tcp.local.").unwrap();
+  let _q1 = ep
+    .try_start_query(QuerySpec::new(qn.clone(), ResourceType::Ptr), now)
+    .unwrap();
+  assert!(matches!(
+    ep.try_start_query(QuerySpec::new(qn, ResourceType::Ptr), now),
+    Err(StartQueryError::StorageFull(_))
   ));
 }

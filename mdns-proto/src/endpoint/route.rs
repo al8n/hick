@@ -14,21 +14,14 @@ use super::*;
 /// instant the instant its conflicts are classified and counted at — RFC 6762
 /// §8.1's flood history is folded here, synchronously — rather than whenever a
 /// caller got round to forwarding an event it had been handed.
-pub struct RouteEvents<'a, 'e, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+pub struct RouteEvents<'a, 'e, I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   pub(crate) src: SocketAddr,
-  pub(crate) endpoint: &'e mut Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>,
+  pub(crate) endpoint: &'e mut Endpoint<I, R, P>,
   pub(crate) reader: Option<MessageReader<'a>>,
   /// The instant [`Endpoint::handle`] processed this datagram at, carried in so
   /// the query fan-out weighs the caller's `QuerySpec::with_timeout` window
@@ -249,19 +242,11 @@ pub(crate) enum Section {
   Done,
 }
 
-impl<'a, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
-  RouteEvents<'a, '_, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+impl<'a, I, R, P> RouteEvents<'a, '_, I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   /// Does this datagram's Authority Section carry at least one record proposing
   /// something about `name`? A §8.2 proposal is only worth delivering if it
@@ -778,19 +763,11 @@ where
   }
 }
 
-impl<'a, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> Iterator
-  for RouteEvents<'a, '_, I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+impl<'a, I, R, P> Iterator for RouteEvents<'a, '_, I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   type Item = Result<RouteEvent<'a>, HandleError>;
 

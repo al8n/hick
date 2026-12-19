@@ -20,12 +20,10 @@ use core::{
 
 use mdns_proto::{
   CollectedAnswer, EndpointConfig, Instant, QueryHandle, QuerySpec, ServiceHandle, ServiceSpec,
-  cache::CacheEntry,
-  endpoint::{Endpoint, EndpointEventEntry, FamilyDebt, Provenance, Received, ServiceRoute},
+  SlabPools,
+  endpoint::{Endpoint, FamilyDebt, Provenance, Received},
   error::{RegisterServiceError, StartQueryError},
   event::{EndpointEvent, QueryUpdate, ServiceUpdate},
-  query::Query,
-  slab::Slab,
   transmit::{FamilyAttempt, Transmit, TransmitConfirm, TransmitObligation},
 };
 use rand_core::Rng;
@@ -384,25 +382,7 @@ enum SelfLog {
 }
 
 // Slab-backed pools (the `alloc` tier). Mirrors `hick-reactor`'s `ProtoEndpoint`.
-type AnswerPool = Slab<CollectedAnswer>;
-type UpdatePool = Slab<QueryUpdate>;
-type ProtoQuery<I> = Query<I, AnswerPool, UpdatePool>;
-/// One routing entry, which OWNS the `Service` state machine it routes to. The
-/// engine holds no `Service` of its own and reaches one only through the
-/// endpoint's `*_service*` methods.
-type ProtoServiceRoute<I> = ServiceRoute<I, Slab<Transmit>, Slab<ServiceUpdate>>;
-type ProtoEndpoint<I, R> = Endpoint<
-  I,
-  R,
-  Slab<CacheEntry<I>>,
-  Slab<ProtoServiceRoute<I>>,
-  Slab<ProtoQuery<I>>,
-  Slab<EndpointEventEntry>,
-  AnswerPool,
-  UpdatePool,
-  Slab<Transmit>,
-  Slab<ServiceUpdate>,
->;
+type ProtoEndpoint<I, R> = Endpoint<I, R, SlabPools>;
 
 /// Per-service driver-side state: a queue of app-facing updates, and an
 /// `errored` flag that drops a structurally-dead service out of every pump (so

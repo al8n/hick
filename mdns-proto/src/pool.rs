@@ -69,6 +69,270 @@ pub trait Pool<V> {
   fn iter_mut(&mut self) -> Self::IterMut<'_>;
 }
 
+/// Capacity error returned when an [`ArrayPool`] is full or asked to reserve
+/// more slots than its compile-time capacity `N`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArrayPoolFull;
+
+impl core::fmt::Display for ArrayPoolFull {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str("array pool capacity exhausted")
+  }
+}
+
+impl core::error::Error for ArrayPoolFull {}
+
+/// Fixed-capacity, fallible, zero-allocation [`Pool`] backed by `[Option<V>; N]`.
+///
+/// Suitable for bare-metal or bounded-memory targets that cannot grow storage
+/// dynamically. Constructed without `unsafe` and available in every feature
+/// tier, including `--no-default-features`.
+#[derive(Debug)]
+pub struct ArrayPool<V, const N: usize> {
+  slots: [Option<V>; N],
+  len: usize,
+}
+
+impl<V, const N: usize> Default for ArrayPool<V, N> {
+  #[inline]
+  fn default() -> Self {
+    <Self as Pool<V>>::new()
+  }
+}
+
+/// Immutable iterator over live `(key, &value)` pairs in an [`ArrayPool`].
+#[derive(Debug)]
+pub struct ArrayPoolIter<'a, V> {
+  inner: core::iter::Enumerate<core::slice::Iter<'a, Option<V>>>,
+}
+
+impl<'a, V> Iterator for ArrayPoolIter<'a, V> {
+  type Item = (usize, &'a V);
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    for (idx, slot) in self.inner.by_ref() {
+      if let Some(v) = slot {
+        return Some((idx, v));
+      }
+    }
+    None
+  }
+}
+
+/// Mutable iterator over live `(key, &mut value)` pairs in an [`ArrayPool`].
+#[derive(Debug)]
+pub struct ArrayPoolIterMut<'a, V> {
+  inner: core::iter::Enumerate<core::slice::IterMut<'a, Option<V>>>,
+}
+
+impl<'a, V> Iterator for ArrayPoolIterMut<'a, V> {
+  type Item = (usize, &'a mut V);
+
+  #[inline]
+  fn next(&mut self) -> Option<Self::Item> {
+    for (idx, slot) in self.inner.by_ref() {
+      if let Some(v) = slot {
+        return Some((idx, v));
+      }
+    }
+    None
+  }
+}
+
+impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
+  type Error = ArrayPoolFull;
+
+  type Iter<'a>
+    = ArrayPoolIter<'a, V>
+  where
+    Self: 'a,
+    V: 'a;
+
+  type IterMut<'a>
+    = ArrayPoolIterMut<'a, V>
+  where
+    Self: 'a,
+    V: 'a;
+
+  #[inline]
+  fn new() -> Self {
+    Self {
+      slots: core::array::from_fn(|_| None),
+      len: 0,
+    }
+  }
+
+  #[inline]
+  fn with_capacity(capacity: usize) -> Result<Self, Self::Error>
+  where
+    Self: Sized,
+  {
+    if capacity > N {
+      Err(ArrayPoolFull)
+    } else {
+      Ok(Self::new())
+    }
+  }
+
+  #[inline]
+  fn vacant_key(&self) -> Result<usize, Self::Error> {
+    self
+      .slots
+      .iter()
+      .position(Option::is_none)
+      .ok_or(ArrayPoolFull)
+  }
+
+  #[inline]
+  fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  #[inline]
+  fn len(&self) -> usize {
+    self.len
+  }
+
+  #[inline]
+  fn get(&self, key: usize) -> Option<&V> {
+    self.slots.get(key)?.as_ref()
+  }
+
+  #[inline]
+  fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+    self.slots.get_mut(key)?.as_mut()
+  }
+
+  #[inline]
+  fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+    let (key, slot) = self
+      .slots
+      .iter_mut()
+      .enumerate()
+      .find(|(_, s)| s.is_none())
+      .ok_or(ArrayPoolFull)?;
+    *slot = Some(value);
+    self.len = self.len.saturating_add(1);
+    Ok(key)
+  }
+
+  #[inline]
+  fn try_remove(&mut self, key: usize) -> Option<V> {
+    let removed = self.slots.get_mut(key)?.take()?;
+    self.len = self.len.saturating_sub(1);
+    Some(removed)
+  }
+
+  #[inline]
+  fn iter(&self) -> Self::Iter<'_> {
+    ArrayPoolIter {
+      inner: self.slots.iter().enumerate(),
+    }
+  }
+
+  #[inline]
+  fn iter_mut(&mut self) -> Self::IterMut<'_> {
+    ArrayPoolIterMut {
+      inner: self.slots.iter_mut().enumerate(),
+    }
+  }
+}
+
+cfg_heap! {
+  /// Bundle of all eight backing [`Pool`] types required by an
+  /// [`Endpoint`](crate::Endpoint).
+  ///
+  /// Condenses [`Endpoint`](crate::Endpoint) from ten generic parameters down to
+  /// three (`Endpoint<I, R, P>`), while preserving full static polymorphism over
+  /// dynamic (`SlabPools`) and fixed-capacity (`StaticPools`) storage strategies.
+  pub trait EndpointPools<I: crate::Instant> {
+    /// Backing pool for passive cache entries.
+    type Cache: Pool<crate::cache::CacheEntry<I>>;
+    /// Backing pool for answers collected by an active [`Query`](crate::Query).
+    type Answers: Pool<crate::query::CollectedAnswer>;
+    /// Backing pool for pending [`QueryUpdate`](crate::event::QueryUpdate) notifications.
+    type QueryUpdates: Pool<crate::event::QueryUpdate>;
+    /// Backing pool for pending [`Transmit`](crate::transmit::Transmit) descriptors.
+    type Transmits: Pool<crate::transmit::Transmit>;
+    /// Backing pool for pending [`ServiceUpdate`](crate::event::ServiceUpdate) notifications.
+    type ServiceUpdates: Pool<crate::event::ServiceUpdate>;
+    /// Backing pool for registered [`ServiceRoute`](crate::endpoint::ServiceRoute)s.
+    type Services: Pool<crate::endpoint::ServiceRoute<I, Self::Transmits, Self::ServiceUpdates>>;
+    /// Backing pool for active [`Query`](crate::Query) state machines.
+    type Queries: Pool<crate::query::Query<I, Self::Answers, Self::QueryUpdates>>;
+    /// Backing pool for pending [`EndpointEventEntry`](crate::endpoint::EndpointEventEntry) values.
+    type EndpointEvents: Pool<crate::endpoint::EndpointEventEntry>;
+  }
+
+  /// Dynamic [`slab::Slab`]-backed [`EndpointPools`] implementation for
+  /// alloc-capable targets.
+  #[cfg(feature = "slab")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "slab")))]
+  #[derive(Debug, Default, Clone, Copy)]
+  pub struct SlabPools;
+
+  #[cfg(feature = "slab")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "slab")))]
+  impl<I: crate::Instant> EndpointPools<I> for SlabPools {
+    type Cache = slab::Slab<crate::cache::CacheEntry<I>>;
+    type Answers = slab::Slab<crate::query::CollectedAnswer>;
+    type QueryUpdates = slab::Slab<crate::event::QueryUpdate>;
+    type Transmits = slab::Slab<crate::transmit::Transmit>;
+    type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
+    type Services = slab::Slab<crate::endpoint::ServiceRoute<I, Self::Transmits, Self::ServiceUpdates>>;
+    type Queries = slab::Slab<crate::query::Query<I, Self::Answers, Self::QueryUpdates>>;
+    type EndpointEvents = slab::Slab<crate::endpoint::EndpointEventEntry>;
+  }
+
+  /// Fixed-capacity [`ArrayPool`]-backed [`EndpointPools`] implementation for
+  /// bounded-memory or embedded targets.
+  #[derive(Debug, Default, Clone, Copy)]
+  pub struct StaticPools<
+    const CACHE: usize,
+    const SERVICES: usize,
+    const QUERIES: usize,
+    const EVENTS: usize,
+    const ANSWERS: usize,
+    const QUERY_UPDATES: usize,
+    const TRANSMITS: usize,
+    const SERVICE_UPDATES: usize,
+  >;
+
+  impl<
+    I: crate::Instant,
+    const CACHE: usize,
+    const SERVICES: usize,
+    const QUERIES: usize,
+    const EVENTS: usize,
+    const ANSWERS: usize,
+    const QUERY_UPDATES: usize,
+    const TRANSMITS: usize,
+    const SERVICE_UPDATES: usize,
+  > EndpointPools<I>
+    for StaticPools<
+      CACHE,
+      SERVICES,
+      QUERIES,
+      EVENTS,
+      ANSWERS,
+      QUERY_UPDATES,
+      TRANSMITS,
+      SERVICE_UPDATES,
+    >
+  {
+    type Cache = ArrayPool<crate::cache::CacheEntry<I>, CACHE>;
+    type Answers = ArrayPool<crate::query::CollectedAnswer, ANSWERS>;
+    type QueryUpdates = ArrayPool<crate::event::QueryUpdate, QUERY_UPDATES>;
+    type Transmits = ArrayPool<crate::transmit::Transmit, TRANSMITS>;
+    type ServiceUpdates = ArrayPool<crate::event::ServiceUpdate, SERVICE_UPDATES>;
+    type Services =
+      ArrayPool<crate::endpoint::ServiceRoute<I, Self::Transmits, Self::ServiceUpdates>, SERVICES>;
+    type Queries = ArrayPool<crate::query::Query<I, Self::Answers, Self::QueryUpdates>, QUERIES>;
+    type EndpointEvents = ArrayPool<crate::endpoint::EndpointEventEntry, EVENTS>;
+  }
+}
+
 #[cfg(feature = "slab")]
 #[cfg_attr(docsrs, doc(cfg(feature = "slab")))]
 impl<T> Pool<T> for slab::Slab<T> {

@@ -14,12 +14,9 @@ use std::{
 };
 
 use mdns_proto::{
-  CollectedAnswer, Name, Query,
-  cache::CacheEntry,
+  Name, SlabPools,
   config::{EndpointConfig, QuerySpec},
-  endpoint::{Endpoint, EndpointEventEntry, Provenance, Received, ServiceRoute},
-  event::{QueryUpdate, ServiceUpdate},
-  transmit::Transmit,
+  endpoint::{Endpoint, Provenance, Received},
   wire::{Flags, Header, MessageBuilder, ResourceType},
 };
 use tracing::subscriber::with_default;
@@ -28,20 +25,7 @@ use tracing_core::{
   span::{Attributes, Current, Id, Record},
 };
 
-type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
-
-type Endp = Endpoint<
-  StdInstant,
-  rand::rngs::StdRng,
-  slab::Slab<CacheEntry<StdInstant>>,
-  slab::Slab<ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
-  slab::Slab<TestQuery>,
-  slab::Slab<EndpointEventEntry>,
-  slab::Slab<CollectedAnswer>,
-  slab::Slab<QueryUpdate>,
-  slab::Slab<Transmit>,
-  slab::Slab<ServiceUpdate>,
->;
+type Endp = Endpoint<StdInstant, rand::rngs::StdRng, SlabPools>;
 
 /// A minimal `tracing::Subscriber` that counts events and span-enters.
 #[derive(Clone, Default)]
