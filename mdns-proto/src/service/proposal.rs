@@ -212,7 +212,7 @@ fn fold(
 /// otherwise an unrelated builder detail. If transmission stops lowercasing,
 /// THIS must stop lowercasing in the same change, or our comparison bytes and
 /// our wire bytes diverge and the tiebreak stops being symmetric with every peer.
-fn our_proposal(our: &ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> {
+pub(super) fn our_proposal(our: &ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> {
   let mut set: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
   // SRV — priority(2 BE) + weight(2 BE) + port(2 BE) + wire-form target name.
   {
