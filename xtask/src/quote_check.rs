@@ -574,12 +574,15 @@ const UNTRIAGED: &[(&str, usize)] = &[
   ("mdns-proto/src/endpoint/route.rs", 5),
   ("mdns-proto/src/endpoint/tests.rs", 3),
   ("mdns-proto/src/event.rs", 1),
-  ("mdns-proto/src/service/mod.rs", 8),
+  ("mdns-proto/src/service/announce.rs", 1),
+  ("mdns-proto/src/service/conflict.rs", 1),
+  ("mdns-proto/src/service/mod.rs", 5),
   ("mdns-proto/src/service/proposal.rs", 3),
   ("mdns-proto/src/service/proposal/tests.rs", 1),
   ("mdns-proto/src/service/respond.rs", 4),
   ("mdns-proto/src/service/schedule.rs", 3),
   ("mdns-proto/src/service/tests.rs", 10),
+  ("mdns-proto/src/service/withdraw.rs", 1),
   ("mdns-proto/src/transmit.rs", 5),
 ];
 
