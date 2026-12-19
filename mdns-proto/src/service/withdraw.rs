@@ -362,9 +362,7 @@ fn family_addrs<T: Copy>(
     .map(|(ip, _)| *ip)
     .collect()
 }
-}
 
-cfg_heap! {
 /// A point-in-time snapshot of everything the [`crate::Endpoint`] needs to re-encode
 /// the TTL=0 goodbye for a service being withdrawn.
 ///
@@ -437,9 +435,7 @@ impl WithdrawalSnapshot {
     }
   }
 }
-}
 
-cfg_heap! {
 /// The one-shot §9 conflict-rename goodbye handoff: the OLD instance name's
 /// records plus the per-record ownership of what that name actually advertised.
 ///
