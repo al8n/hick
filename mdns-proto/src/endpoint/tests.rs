@@ -16958,7 +16958,7 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
   assert_eq!(ep.flushed.markers_capacity(), 0);
   assert_eq!(ep.flushed.buckets_capacity(), 0);
   assert_eq!(ep.flushed.names_capacity(), 0);
-  assert_eq!(ep.collected_answers(qh).unwrap().count(), 0);
+  assert_eq!(ep.collected_answers(qh).count(), 0);
 
   // Zero-capacity SERVICES=0 and QUERIES=0 reject cleanly before consuming handles.
   type EmptyPools = crate::StaticPools<0, 0, 0, 0, 0, 0, 0, 0>;
@@ -16976,4 +16976,203 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
     empty.try_start_query(QuerySpec::new(host, ResourceType::A), now),
     Err(StartQueryError::StorageFull(_))
   ));
+}
+
+#[test]
+fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  type ReusePools = crate::StaticPools<16, 2, 2, 4, 8, 4, 4, 4>;
+  type ReuseEndp = Endpoint<StdInstant, rand::rngs::StdRng, ReusePools>;
+
+  let mut ep = ReuseEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([51u8; 32]));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.88:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared-host.local.").unwrap();
+  let make_recs = |label: &str| {
+    let inst = Name::try_from_str(&std::format!("{label}._ipp._tcp.local.")).unwrap();
+    let mut r = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    r.add_a(Ipv4Addr::new(192, 0, 2, 10));
+    r
+  };
+
+  // Register two services in slots 0 and 1, remove slot 0, then register a
+  // replacement so ArrayPool::iter() yields [slot 1 (h1), slot 0 (h2)].
+  let h0 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcA")), now)
+    .unwrap();
+  let h1 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcB")), now)
+    .unwrap();
+  assert!(ep.force_remove_service(h0, now));
+  let h2 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcC")), now)
+    .unwrap();
+
+  // (1) Shared PTR browse question + QR=0 known answer must dispatch to BOTH h1 and h2.
+  let mut q_pkt = [0u8; 256];
+  let q_hdr = Header::new().with_flags(Flags::new());
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut q_pkt, q_hdr).unwrap();
+  qb.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  qb.push_ptr_answer(
+    &stype,
+    120,
+    &Name::try_from_str("SvcC._ipp._tcp.local.").unwrap(),
+  )
+  .unwrap();
+  let q_len = qb.finish().unwrap();
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &q_pkt[..q_len], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let q_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::Question)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(q_targets, std::vec![h1, h2]);
+  let ka_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::KnownAnswer)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ka_targets, std::vec![h1, h2]);
+
+  // (2) QR=0 tentative authority host record + QR=1 authoritative answer AND
+  // additional host conflicts must dispatch to BOTH h1 and h2.
+  let mut auth_pkt = [0u8; 256];
+  let mut ab: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut auth_pkt, q_hdr).unwrap();
+  ab.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 200))
+    .unwrap();
+  let auth_len = ab.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &auth_pkt[..auth_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let auth_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(auth_hc_targets, std::vec![h1, h2]);
+
+  let resp_hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut ans_hc_pkt = [0u8; 256];
+  let mut hb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut ans_hc_pkt, resp_hdr).unwrap();
+  hb.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 201), true)
+    .unwrap();
+  let ans_hc_len = hb.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let ans_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ans_hc_targets, std::vec![h1, h2]);
+  assert!(matches!(
+    ep.poll_service(h1),
+    Some(ServiceUpdate::HostConflict)
+  ));
+  assert!(matches!(
+    ep.poll_service(h2),
+    Some(ServiceUpdate::HostConflict)
+  ));
+
+  // (3) Query fan-out across Answer and Additional sections after multiple
+  // successive lower-index removals and reuses.
+  let q0 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  let q1 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q0).unwrap();
+  let q2 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q1).unwrap();
+  let q3 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q2).unwrap();
+  let q4 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  // Live queries are now slot 1 (q3) followed by reused slot 0 (q4).
+
+  // Answer-section record must yield ToQuery for BOTH q3 and q4.
+  let ans_routed: std::vec::Vec<_> = ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  assert_eq!(ans_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 1);
+  assert_eq!(ep.collected_answers(q4).count(), 1);
+
+  // Additional-section record (QR=1, ARCOUNT=1) must ALSO route both HostConflict
+  // to [h1, h2] and ToQuery to [q3, q4].
+  let mut add_pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];
+  add_pkt.extend_from_slice(b"\x0bshared-host\x05local\x00");
+  add_pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 202]);
+
+  ep.dispatched.clear();
+  let add_routed: std::vec::Vec<_> = ep
+    .handle(now, Received::new(peer, &add_pkt, Provenance::Unknown))
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  let add_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(add_hc_targets, std::vec![h1, h2]);
+  assert_eq!(add_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 2);
+  assert_eq!(ep.collected_answers(q4).count(), 2);
 }
