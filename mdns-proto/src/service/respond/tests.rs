@@ -1294,3 +1294,59 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
     }
   }
 }
+
+#[test]
+fn legacy_unicast_response_emits_uncompressed_srv_target() {
+  use crate::wire::{
+    CompressionMode, DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, MessageReader, Rdata,
+    ResourceClass, ResourceType,
+  };
+
+  let mut probe_buf = [0u8; 64];
+  let b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut probe_buf, Header::new())
+      .unwrap()
+      .with_compression_mode(CompressionMode::Unicast);
+  assert_eq!(b.compression_mode(), CompressionMode::Unicast);
+
+  let recs = dual_stack_records();
+  let qname = crate::Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let mut buf = [0u8; 1500];
+  let (n, _) = super::write_legacy_response(
+    &recs,
+    0x4242,
+    &qname,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  let srv_rr = reader
+    .answers()
+    .find(|r| r.rtype() == ResourceType::Srv)
+    .expect("legacy reply must include SRV answer");
+  let Rdata::Srv(srv) = srv_rr.rdata_view().unwrap() else {
+    panic!("expected SRV rdata");
+  };
+  assert!(
+    srv.target().as_uncompressed_wire().is_some(),
+    "RFC 6762 §6.7/§18.14 legacy unicast SRV target must be uncompressed"
+  );
+
+  // Contrast with multicast announce: SRV target compresses `.local.` suffix.
+  let mcast = announce_bytes(&recs);
+  let m_reader = MessageReader::try_parse(&mcast).unwrap();
+  let m_srv_rr = m_reader
+    .answers()
+    .find(|r| r.rtype() == ResourceType::Srv)
+    .expect("multicast announce must include SRV answer");
+  let Rdata::Srv(m_srv) = m_srv_rr.rdata_view().unwrap() else {
+    panic!("expected multicast SRV rdata");
+  };
+  assert!(
+    m_srv.target().as_uncompressed_wire().is_none(),
+    "multicast mDNS SRV target should remain compressed under RFC 6762 §18.14"
+  );
+}

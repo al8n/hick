@@ -666,7 +666,8 @@ pub(crate) fn write_legacy_meta_response(
       .with_response(true)
       .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
   b.push_question(meta_name, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
   b.push_ptr_answer(meta_name, ttl, records.service_type())?;
@@ -700,7 +701,8 @@ pub(crate) fn write_legacy_response(
       .with_response(true)
       .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
   // Echo the question (no QU bit in a response).
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);

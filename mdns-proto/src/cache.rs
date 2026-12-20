@@ -213,6 +213,11 @@ where
       return Ok(None);
     }
     let rtype = ResourceType::from_u16(rtype.to_u16());
+    // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR, never a
+    // cacheable DNS resource record.
+    if rtype == ResourceType::Opt {
+      return Ok(None);
+    }
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let rdata: RdataBuf = rdata.into();
     // TTL=0 → goodbye (RFC 6762 §10.1). Do NOT delete immediately: shorten the

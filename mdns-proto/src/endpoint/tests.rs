@@ -15012,6 +15012,46 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
     assert_eq!(after.parse_errors, before_badvers.parse_errors);
   }
 
+  // Mixed-bit extended RCODE: header low4 = 1 (FormErr) + EDNS upper8 = 1 =>
+  // BADKEY (17), not truncated FormErr (1).
+  let mut badkey = std::vec![0, 0, 0x84, 0x01, 0, 0, 0, 0, 0, 0, 0, 1];
+  badkey.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  #[cfg(feature = "stats")]
+  let before_badkey = e.stats();
+  let res = e.handle(now, Received::new(src, &badkey, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadKey))
+    ),
+    "extended RCODE 17 must be reported as BadKey, not truncated FormErr"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_badkey.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_badkey.parse_errors);
+  }
+
+  // Inert packet (OwnEcho) with nonzero header RCODE rejects without section parsing.
+  let own_err = [0u8, 0, 0x84, 0x01, 0, 0, 0, 1, 0, 0, 0, 0];
+  #[cfg(feature = "stats")]
+  let before_own_err = e.stats();
+  let res = e.handle(now, Received::new(src, &own_err, Provenance::OwnEcho));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::FormErr))
+    ),
+    "inert packet with nonzero header RCODE must drop with InvalidResponseCode without parsing sections"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_own_err.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_own_err.parse_errors);
+  }
+
   // Malformed OPT: non-root owner name must fail with OptNonRootName and bump
   // parse_errors (not packets_dropped).
   let mut non_root_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];

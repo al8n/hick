@@ -150,13 +150,7 @@ where
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidOpcode(header.flags().opcode()));
     }
-    if header.flags().response_code() != ResponseCode::NoError {
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      self.stats.packets_dropped(1);
-      return Err(HandleError::InvalidResponseCode(
-        header.flags().response_code(),
-      ));
-    }
+    let header_rcode = header.flags().response_code();
     let is_response = header.flags().is_response();
     // Self-loopback detection. The AUTHORITATIVE per-Endpoint self signal is the
     // caller's [`Provenance`]. The driver computes it by content-matching the
@@ -232,6 +226,9 @@ where
       // received datagram; skip section parsing entirely for inert packets.
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
+      if header_rcode != ResponseCode::NoError {
+        return Err(HandleError::InvalidResponseCode(header_rcode));
+      }
       self.datagram_seq = self.datagram_seq.wrapping_add(1);
       return Ok(RouteEvents {
         src,

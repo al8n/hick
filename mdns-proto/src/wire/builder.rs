@@ -668,6 +668,24 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     Ok(Self { inner })
   }
 
+  /// Overrides the [`CompressionMode`] policy (defaults to
+  /// [`CompressionMode::Mdns`]).
+  ///
+  /// Use [`CompressionMode::Unicast`] for RFC 6762 §6.7 legacy unicast replies
+  /// so non-well-known RDATA names such as `SRV` targets are emitted
+  /// uncompressed per RFC 3597 §4 and RFC 6762 §18.14.
+  #[inline]
+  pub const fn with_compression_mode(mut self, mode: CompressionMode) -> Self {
+    self.inner = self.inner.with_compression_mode(mode);
+    self
+  }
+
+  /// Active [`CompressionMode`] policy.
+  #[inline]
+  pub const fn compression_mode(&self) -> CompressionMode {
+    self.inner.compression_mode()
+  }
+
   /// Current builder header (counts reflect entries pushed so far).
   #[inline]
   pub const fn header(&self) -> &Header {

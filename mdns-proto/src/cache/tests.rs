@@ -664,3 +664,40 @@ fn fallible_pool_capacity_error_triggers_reactive_eviction() {
     "the newly inserted entry must be present after the retry"
   );
 }
+
+#[test]
+fn cache_try_insert_ignores_opt_without_evicting() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(1);
+  let now = Instant::now();
+  let host = Name::try_from_str("keep.local.").unwrap();
+  let root = Name::try_from_str(".").unwrap();
+
+  c.try_insert(
+    host.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 0, 2, 1],
+    Duration::from_secs(120),
+    now,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+
+  for opt_type in [ResourceType::Opt, ResourceType::Unknown(41)] {
+    let res = c
+      .try_insert(
+        root.clone(),
+        opt_type,
+        ResourceClass::from_u16(1232),
+        std::vec![],
+        Duration::from_secs(32_768),
+        now,
+        false,
+      )
+      .unwrap();
+    assert!(res.is_none(), "OPT pseudo-RR must never be cached");
+  }
+  assert_eq!(c.len(), 1, "existing cache entry must not be evicted by OPT");
+  assert!(c.contains(&host, ResourceType::A, ResourceClass::In));
+}
