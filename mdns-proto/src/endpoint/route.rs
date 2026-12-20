@@ -1079,7 +1079,7 @@ where
                 if names_match_record(route.name(), &r)
                   || names_match_record(route.host(), &r)
                   || names_match_record(route.service_type(), &r)
-                  || is_meta_query_name(&r.name())
+                  || (is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr)
                 {
                   found = Some((key, ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r))));
                   break;

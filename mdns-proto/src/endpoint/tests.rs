@@ -16389,7 +16389,7 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
   let dispatched: std::vec::Vec<_> = events
     .iter()
     .filter_map(|ev| match ev {
-      TestRoute::ToService(d) if d.kind == DispatchedKind::Question => Some(d.handle),
+      Ok(TestRoute::ToService(d)) if d.kind == DispatchedKind::Question => Some(d.handle),
       _ => None,
     })
     .collect();

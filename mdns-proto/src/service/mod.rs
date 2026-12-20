@@ -4373,18 +4373,16 @@ where
         }
       }
       (_, ServiceEvent::KnownAnswer(ka)) => {
-        // (RFC 6763 §9 + §7.1): a known-answer whose OWNER is the DNS-SD
-        // service-type enumeration meta name can only ever suppress our meta
-        // reply — never one of our normal RRsets — so handle it here and return.
-        // Suppress only when our meta reply is pending, the source is a meta
-        // questioner from this cycle (questioner-source gate), the record is an IN
-        // PTR above the §7.1 half-TTL threshold, and its target is OUR service
-        // type. A meta-owned record that fails any check suppresses nothing.
-        if crate::endpoint::is_meta_query_name(&ka.record().name()) {
+        // (RFC 6763 §9 + §7.1): a PTR known-answer whose OWNER is the DNS-SD
+        // service-type enumeration meta name suppresses only our meta reply.
+        // Non-PTR records (e.g. A/AAAA for an overlapping host at that owner)
+        // fall through to the ordinary §7.1 KAS handler below.
+        if crate::endpoint::is_meta_query_name(&ka.record().name())
+          && ka.record().rtype() == crate::wire::ResourceType::Ptr
+        {
           if self.meta_response_deadline.is_some()
             && self.meta_questioner_srcs.contains(&ka.src())
             && ka.record().mdns_class().class() == crate::wire::ResourceClass::In
-            && ka.record().rtype() == crate::wire::ResourceType::Ptr
             && ka.record().ttl().saturating_mul(2) >= self.records.ttl_secs()
             && let Ok(crate::wire::Rdata::Ptr(p)) = ka.record().rdata_view()
             && crate::endpoint::names_match(self.records.service_type(), &p.target())

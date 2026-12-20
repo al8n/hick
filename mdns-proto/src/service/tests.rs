@@ -12492,4 +12492,37 @@ fn non_ptr_meta_name_questions_stay_silent_unless_owned() {
   assert!(reader.answers().any(|rr| {
     rr.rtype() == ResourceType::A && matches!(rr.rdata_view(), Ok(Rdata::A(a)) if a.addr() == addr)
   }));
+  overlap.note_delivery(t, TransmitDelivery::ALL);
+
+  // 3. Multicast A/IN question + fresh identical A/IN known answer for that
+  // same overlapping host suppresses the host A record per RFC 6762 §7.1.
+  let mut ka_buf: std::vec::Vec<u8> = std::vec::Vec::new();
+  make_a_record_ref(
+    &mut ka_buf,
+    "_services._dns-sd._udp.local.",
+    120,
+    [192, 0, 2, 42],
+  );
+  let (ka_rec, _) = Ref::try_parse(&ka_buf, 0).unwrap();
+  overlap.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    t,
+  );
+  overlap.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_rec)),
+    t,
+  );
+  let t2 = t.advance(200);
+  overlap.tick_for_test(t2).unwrap();
+  let mcast_tx = overlap
+    .poll_transmit(t2, &mut buf)
+    .unwrap()
+    .expect("multicast response for non-suppressed instance records must still emit");
+  let mcast_reader = MessageReader::try_parse(&buf[..mcast_tx.size()]).unwrap();
+  assert!(
+    !mcast_reader
+      .answers()
+      .any(|rr| rr.rtype() == ResourceType::A),
+    "fresh IN A known answer at overlapping meta host name must suppress the host A record"
+  );
 }
