@@ -8,7 +8,10 @@
 
 use derive_more::{Display, IsVariant, TryUnwrap, Unwrap};
 
-use crate::{name::LabelTooLongDetail, wire::*};
+use crate::{
+  name::{LabelTooLongDetail, NameError},
+  wire::*,
+};
 // `Name`/`QueryHandle`/`ServiceHandle` are only carried by the alloc/std-gated
 // error enums below, so gate the import to match (no_std + bare no-default have
 // no `Name`).
@@ -218,6 +221,14 @@ pub enum EncodeError {
   /// Output buffer cannot hold the encoded message.
   #[error(transparent)]
   BufferTooSmall(BufferTooSmallDetail),
+
+  /// A DNS name passed to the encoder failed syntax or length validation.
+  #[error(transparent)]
+  InvalidName(#[from] NameError),
+
+  /// A TXT character-string segment exceeded the 255-byte RFC 1035 §3.3.14 limit.
+  #[error("TXT segment length {0} exceeds maximum 255 bytes")]
+  InvalidTxtSegmentLen(usize),
 
   /// An integer conversion failed during encoding.
   #[error(transparent)]

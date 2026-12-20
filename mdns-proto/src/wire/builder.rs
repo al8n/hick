@@ -16,8 +16,9 @@ cfg_heap! {
   use crate::Name;
 }
 use crate::{
-  constants::{MAX_LABEL_BYTES, MAX_NAME_BYTES},
+  constants::{MAX_LABEL_BYTES, MAX_NAME_BYTES, MAX_POINTER_HOPS},
   error::{BufferTooSmallDetail, EncodeError},
+  name::{LabelTooLongDetail, NameError, NameTooLongDetail, validate_name},
 };
 
 /// Default compression-table size used by [`MessageBuilder`] when the user
@@ -184,6 +185,27 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     self.compression.used = cp.compression_used;
   }
 
+  /// Runs `f` atomically against the builder state, enforcing the 16-bit DNS
+  /// message-length limit (`u16::MAX`) before committing and restoring cursor,
+  /// header, and compression table on any error.
+  fn transactional<F>(&mut self, f: F) -> Result<(), EncodeError>
+  where
+    F: FnOnce(&mut Self) -> Result<(), EncodeError>,
+  {
+    let cp = self.checkpoint();
+    let res = f(self).and_then(|()| {
+      let _ = u16::try_from(self.cursor)?;
+      Ok(())
+    });
+    match res {
+      Ok(()) => Ok(()),
+      Err(err) => {
+        self.restore(cp);
+        Err(err)
+      }
+    }
+  }
+
   // ── Bare `no_std` / `no_alloc` writers (accept `&str` names) ────────
 
   /// Append a question to the message using a dotted DNS name string.
@@ -194,19 +216,20 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     qclass: ResourceClass,
     unicast_response: bool,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(qtype.to_u16())?;
-    let class_raw = qclass.to_u16()
-      | if unicast_response {
-        super::resource_class::UNICAST_RESPONSE_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self
-      .header
-      .set_question_count(self.header.question_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.question_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(qtype.to_u16())?;
+      let class_raw = qclass.to_u16()
+        | if unicast_response {
+          super::resource_class::UNICAST_RESPONSE_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.header.set_question_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an A record answer using a dotted DNS name string.
@@ -221,22 +244,23 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     addr: core::net::Ipv4Addr,
     cache_flush: bool,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::A.to_u16())?;
-    let class_raw = ResourceClass::In.to_u16()
-      | if cache_flush {
-        super::resource_class::CACHE_FLUSH_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self.write_u32(ttl)?;
-    self.write_u16(4)?;
-    self.write_slice(&addr.octets())?;
-    self
-      .header
-      .set_answer_count(self.header.answer_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.answer_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::A.to_u16())?;
+      let class_raw = ResourceClass::In.to_u16()
+        | if cache_flush {
+          super::resource_class::CACHE_FLUSH_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.write_u32(ttl)?;
+      b.write_u16(4)?;
+      b.write_slice(&addr.octets())?;
+      b.header.set_answer_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an AAAA record answer using a dotted DNS name string.
@@ -250,22 +274,23 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     addr: core::net::Ipv6Addr,
     cache_flush: bool,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::AAAA.to_u16())?;
-    let class_raw = ResourceClass::In.to_u16()
-      | if cache_flush {
-        super::resource_class::CACHE_FLUSH_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self.write_u32(ttl)?;
-    self.write_u16(16)?;
-    self.write_slice(&addr.octets())?;
-    self
-      .header
-      .set_answer_count(self.header.answer_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.answer_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::AAAA.to_u16())?;
+      let class_raw = ResourceClass::In.to_u16()
+        | if cache_flush {
+          super::resource_class::CACHE_FLUSH_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.write_u32(ttl)?;
+      b.write_u16(16)?;
+      b.write_slice(&addr.octets())?;
+      b.header.set_answer_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an SRV record answer using dotted DNS name strings.
@@ -285,28 +310,29 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     target: &str,
     cache_flush: bool,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Srv.to_u16())?;
-    let class_raw = ResourceClass::In.to_u16()
-      | if cache_flush {
-        super::resource_class::CACHE_FLUSH_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_u16(priority)?;
-    self.write_u16(weight)?;
-    self.write_u16(port)?;
-    self.write_name_str(target)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_answer_count(self.header.answer_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.answer_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Srv.to_u16())?;
+      let class_raw = ResourceClass::In.to_u16()
+        | if cache_flush {
+          super::resource_class::CACHE_FLUSH_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_u16(priority)?;
+      b.write_u16(weight)?;
+      b.write_u16(port)?;
+      b.write_name_str(target)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_answer_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append a TXT record answer using a dotted DNS name string.
@@ -324,25 +350,26 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     I: IntoIterator<Item = S>,
     S: AsRef<[u8]>,
   {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Txt.to_u16())?;
-    let class_raw = ResourceClass::In.to_u16()
-      | if cache_flush {
-        super::resource_class::CACHE_FLUSH_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_txt_rdata(segments)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_answer_count(self.header.answer_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.answer_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Txt.to_u16())?;
+      let class_raw = ResourceClass::In.to_u16()
+        | if cache_flush {
+          super::resource_class::CACHE_FLUSH_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_txt_rdata(segments)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_answer_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append a PTR record answer using dotted DNS name strings.
@@ -352,19 +379,20 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     target: &str,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Ptr.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_name_str(target)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_answer_count(self.header.answer_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.answer_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Ptr.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_name_str(target)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_answer_count(next_count);
+      Ok(())
+    })
   }
 
   // ── Bare authority-section record writers ───────────────────────────
@@ -376,16 +404,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     addr: core::net::Ipv4Addr,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::A.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    self.write_u16(4)?;
-    self.write_slice(&addr.octets())?;
-    self
-      .header
-      .set_authority_count(self.header.authority_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.authority_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::A.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      b.write_u16(4)?;
+      b.write_slice(&addr.octets())?;
+      b.header.set_authority_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an AAAA record to the authority section using a dotted DNS name string.
@@ -395,16 +424,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     addr: core::net::Ipv6Addr,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::AAAA.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    self.write_u16(16)?;
-    self.write_slice(&addr.octets())?;
-    self
-      .header
-      .set_authority_count(self.header.authority_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.authority_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::AAAA.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      b.write_u16(16)?;
+      b.write_slice(&addr.octets())?;
+      b.header.set_authority_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an SRV record to the authority section using dotted DNS name strings.
@@ -417,22 +447,23 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     port: u16,
     target: &str,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Srv.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_u16(priority)?;
-    self.write_u16(weight)?;
-    self.write_u16(port)?;
-    self.write_name_str(target)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_authority_count(self.header.authority_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.authority_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Srv.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_u16(priority)?;
+      b.write_u16(weight)?;
+      b.write_u16(port)?;
+      b.write_name_str(target)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_authority_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append a TXT record to the authority section using a dotted DNS name string.
@@ -446,19 +477,20 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     I: IntoIterator<Item = S>,
     S: AsRef<[u8]>,
   {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Txt.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_txt_rdata(segments)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_authority_count(self.header.authority_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.authority_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Txt.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_txt_rdata(segments)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_authority_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append a PTR record to the authority section using dotted DNS name strings.
@@ -468,19 +500,20 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     ttl: u32,
     target: &str,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Ptr.to_u16())?;
-    self.write_u16(ResourceClass::In.to_u16())?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    self.write_name_str(target)?;
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_authority_count(self.header.authority_count().saturating_add(1));
-    Ok(())
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.authority_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Ptr.to_u16())?;
+      b.write_u16(ResourceClass::In.to_u16())?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      b.write_name_str(target)?;
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_authority_count(next_count);
+      Ok(())
+    })
   }
 
   /// Append an NSEC record to the **additional** section (RFC 6762 §6.1,
@@ -499,53 +532,54 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     present_types: &[u16],
     cache_flush: bool,
   ) -> Result<(), EncodeError> {
-    self.write_name_str(name)?;
-    self.write_u16(ResourceType::Nsec.to_u16())?;
-    let class_raw = ResourceClass::In.to_u16()
-      | if cache_flush {
-        super::resource_class::CACHE_FLUSH_BIT
-      } else {
-        0
-      };
-    self.write_u16(class_raw)?;
-    self.write_u32(ttl)?;
-    let len_offset = self.cursor;
-    self.write_u16(0)?;
-    let rdata_start = self.cursor;
-    // RFC 6762 §6.1: the NSEC "Next Domain Name" is the owner name itself.
-    self.write_name_str(name)?;
-    // Type bitmap (RFC 4034 §4.1.2). Every mDNS type we assert (A=1, TXT=16,
-    // AAAA=28, SRV=33) lives in window block 0 (types 0..=255), so a single
-    // window suffices. Bit for type T = byte (T/8), mask 0x80 >> (T%8).
-    let mut bitmap = [0u8; 32];
-    let mut max_byte: Option<usize> = None;
-    // `t < 256` bounds `t >> 3` to 0..=31 and `t & 0x07` to 0..=7.
-    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
-    for &t in present_types {
-      if t >= 256 {
-        continue;
+    self.transactional(|b| {
+      let next_count = u16::try_from(u32::from(b.header.additional_count()).saturating_add(1))?;
+      b.write_name_str(name)?;
+      b.write_u16(ResourceType::Nsec.to_u16())?;
+      let class_raw = ResourceClass::In.to_u16()
+        | if cache_flush {
+          super::resource_class::CACHE_FLUSH_BIT
+        } else {
+          0
+        };
+      b.write_u16(class_raw)?;
+      b.write_u32(ttl)?;
+      let len_offset = b.cursor;
+      b.write_u16(0)?;
+      let rdata_start = b.cursor;
+      // RFC 6762 §6.1: the NSEC "Next Domain Name" is the owner name itself.
+      b.write_name_str(name)?;
+      // Type bitmap (RFC 4034 §4.1.2). Every mDNS type we assert (A=1, TXT=16,
+      // AAAA=28, SRV=33) lives in window block 0 (types 0..=255), so a single
+      // window suffices. Bit for type T = byte (T/8), mask 0x80 >> (T%8).
+      let mut bitmap = [0u8; 32];
+      let mut max_byte: Option<usize> = None;
+      // `t < 256` bounds `t >> 3` to 0..=31 and `t & 0x07` to 0..=7.
+      #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]
+      for &t in present_types {
+        if t >= 256 {
+          continue;
+        }
+        let byte_idx = (t >> 3) as usize;
+        let mask = 0x80u8 >> (t & 0x07);
+        if let Some(slot) = bitmap.get_mut(byte_idx) {
+          *slot |= mask;
+          max_byte = Some(max_byte.map_or(byte_idx, |m| m.max(byte_idx)));
+        }
       }
-      let byte_idx = (t >> 3) as usize;
-      let mask = 0x80u8 >> (t & 0x07);
-      if let Some(slot) = bitmap.get_mut(byte_idx) {
-        *slot |= mask;
-        max_byte = Some(max_byte.map_or(byte_idx, |m| m.max(byte_idx)));
+      if let Some(max_byte) = max_byte {
+        let blen = max_byte.saturating_add(1);
+        // `blen` is in 1..=32 because `max_byte < 32`.
+        #[allow(clippy::cast_possible_truncation)]
+        b.write_slice(&[0, blen as u8])?;
+        if let Some(slice) = bitmap.get(..blen) {
+          b.write_slice(slice)?;
+        }
       }
-    }
-    if let Some(max_byte) = max_byte {
-      let blen = max_byte.saturating_add(1);
-      // `blen` is in 1..=32 because `max_byte < 32`.
-      #[allow(clippy::cast_possible_truncation)]
-      self.write_slice(&[0, blen as u8])?;
-      if let Some(slice) = bitmap.get(..blen) {
-        self.write_slice(slice)?;
-      }
-    }
-    self.patch_rdlen(len_offset, rdata_start)?;
-    self
-      .header
-      .set_additional_count(self.header.additional_count().saturating_add(1));
-    Ok(())
+      b.patch_rdlen(len_offset, rdata_start)?;
+      b.header.set_additional_count(next_count);
+      Ok(())
+    })
   }
 
   // ── Heap-tier `&Name` convenience writers ───────────────────────────
@@ -739,10 +773,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     for seg in segments {
       let s = seg.as_ref();
       if s.len() > 255 {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          s.len(),
-          255,
-        )));
+        return Err(EncodeError::InvalidTxtSegmentLen(s.len()));
       }
       // Checked `s.len() <= 255` directly above.
       #[allow(clippy::cast_possible_truncation)]
@@ -772,8 +803,12 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   }
 
   /// Verifies that the wire name encoded in `written` at `offset` matches
-  /// `suffix` label-by-label, ASCII case-insensitively.
+  /// `suffix` label-by-label, ASCII case-insensitively, while reserving one
+  /// pointer hop for the outgoing compression pointer to `offset`.
   fn wire_name_matches_labels(written: &[u8], offset: usize, suffix: &[&[u8]]) -> bool {
+    let Some(max_target_hops) = MAX_POINTER_HOPS.checked_sub(1) else {
+      return false;
+    };
     if offset > MAX_COMPRESSION_OFFSET || offset >= written.len() {
       return false;
     }
@@ -781,7 +816,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       Ok(parsed) => parsed,
       Err(_) => return false,
     };
-    let mut stored = name_ref.labels();
+    let mut stored = name_ref.labels_with_max_hops(max_target_hops);
     let mut wanted = suffix.iter();
     loop {
       match (stored.next(), wanted.next()) {
@@ -799,23 +834,16 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
   /// Writes a dotted DNS name string into the message, using compression where
   /// a suffix has been seen before.
   fn write_name_str(&mut self, s: &str) -> Result<(), EncodeError> {
-    let trimmed = match s.strip_suffix('.') {
-      Some(r) => r,
-      None => s,
-    };
-    if trimmed.is_empty() {
+    validate_name(s)?;
+    if s.is_empty() || s == "." {
       return self.write_byte(0);
     }
-    // Collect labels into a stack-allocated array; max 128 labels per name.
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    // `validate_name` bounds the expanded wire form to `MAX_NAME_BYTES` (255),
+    // which holds at most 127 non-empty labels.
     let mut labels: [&[u8]; 128] = [&[]; 128];
     let mut nlabels = 0usize;
     for label in trimmed.split('.') {
-      if label.is_empty() || nlabels >= labels.len() {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          MAX_NAME_BYTES,
-          self.out.len(),
-        )));
-      }
       if let Some(slot) = labels.get_mut(nlabels) {
         *slot = label.as_bytes();
         nlabels = nlabels.saturating_add(1);
@@ -837,22 +865,17 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     let mut wire_len: usize = 1; // terminating root label
     for &label in labels {
       if label.is_empty() {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          1,
-          self.out.len(),
-        )));
+        return Err(EncodeError::InvalidName(NameError::EmptyLabel));
       }
       if label.len() > usize::from(MAX_LABEL_BYTES) {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          label.len(),
-          self.out.len(),
+        return Err(EncodeError::InvalidName(NameError::LabelTooLong(
+          LabelTooLongDetail::new(label.len()),
         )));
       }
       wire_len = wire_len.saturating_add(1).saturating_add(label.len());
       if wire_len > MAX_NAME_BYTES {
-        return Err(EncodeError::BufferTooSmall(BufferTooSmallDetail::new(
-          wire_len,
-          self.out.len(),
+        return Err(EncodeError::InvalidName(NameError::NameTooLong(
+          NameTooLongDetail::new(wire_len),
         )));
       }
     }
@@ -883,6 +906,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     }
 
     // Emit labels [0..suffix_start) inline, then a pointer (if any).
+    let saved_cursor = self.cursor;
     let saved_comp_used = self.compression.used;
     let mut j = 0usize;
     while j < suffix_start {
@@ -898,6 +922,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       // Checked `label.len() <= MAX_LABEL_BYTES` (63) upfront.
       #[allow(clippy::cast_possible_truncation)]
       if let Err(err) = self.write_byte(label.len() as u8) {
+        self.cursor = saved_cursor;
         self.compression.used = saved_comp_used;
         return Err(err);
       }
@@ -910,6 +935,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       // bytes we transmit and every tiebreak against a byte-comparing peer can
       // disagree.
       if let Err(err) = self.write_slice_lowercase(label) {
+        self.cursor = saved_cursor;
         self.compression.used = saved_comp_used;
         return Err(err);
       }
@@ -937,6 +963,7 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
       None => self.write_byte(0),
     };
     if let Err(err) = term_res {
+      self.cursor = saved_cursor;
       self.compression.used = saved_comp_used;
       return Err(err);
     }

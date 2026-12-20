@@ -5,6 +5,7 @@ use super::{
 use crate::Name;
 use crate::{
   error::EncodeError,
+  name::NameError,
   wire::{HEADER_SIZE, Header, MessageReader, NameRef, Rdata, ResourceClass, ResourceType},
 };
 
@@ -306,19 +307,209 @@ fn bare_write_name_str_without_trailing_dot_root_and_validation() {
   let rec = reader.answers().next().unwrap().unwrap();
   assert_eq!(rec.rdata(), &[0u8]);
 
-  // Invalid inputs (empty internal label, >63-byte label) are rejected cleanly.
+  // Invalid inputs (empty internal label, repeated dots, >63-byte label,
+  // >255-byte expanded wire name) report `EncodeError::InvalidName`, not
+  // `BufferTooSmall`.
   let mut err_buf = [0u8; 512];
   let mut be: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut err_buf, Header::new()).unwrap();
   let err_empty = be
     .push_question_str("a..b.local.", ResourceType::A, ResourceClass::In, false)
     .unwrap_err();
-  assert!(matches!(err_empty, EncodeError::BufferTooSmall(_)));
+  assert!(matches!(
+    err_empty,
+    EncodeError::InvalidName(NameError::EmptyLabel)
+  ));
+  let err_double_dot = be
+    .push_question_str("..", ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(
+    err_double_dot,
+    EncodeError::InvalidName(NameError::EmptyLabel)
+  ));
+  let err_trailing_dots = be
+    .push_question_str("a.local..", ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(
+    err_trailing_dots,
+    EncodeError::InvalidName(NameError::EmptyLabel)
+  ));
   let long_label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // 64 bytes
   let err_long = be
     .push_question_str(long_label, ResourceType::A, ResourceClass::In, false)
     .unwrap_err();
-  assert!(matches!(err_long, EncodeError::BufferTooSmall(_)));
+  assert!(matches!(
+    err_long,
+    EncodeError::InvalidName(NameError::LabelTooLong(_))
+  ));
+  // 63 + 1 + 63 + 1 + 63 + 1 + 62 = 254 chars without trailing dot -> 256 wire bytes.
+  let mut overlong = [b'a'; 254];
+  overlong[63] = b'.';
+  overlong[127] = b'.';
+  overlong[191] = b'.';
+  let overlong_str = core::str::from_utf8(&overlong).unwrap();
+  let err_overlong = be
+    .push_question_str(overlong_str, ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(
+    err_overlong,
+    EncodeError::InvalidName(NameError::NameTooLong(_))
+  ));
+}
+
+#[test]
+fn failed_push_rolls_back_state_for_subsequent_retry() {
+  // 20-byte buffer: "abcdefgh" needs 1 + 8 + 1 + 4 = 14 bytes (26 total),
+  // so the first push fails mid-name. Rollback must restore cursor, header,
+  // and compression table so retrying with "a" produces a valid packet.
+  let mut buf = [0u8; 20];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  let err = b
+    .push_question_str("abcdefgh", ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(err, EncodeError::BufferTooSmall(_)));
+  assert_eq!(b.cursor, HEADER_SIZE);
+  assert_eq!(b.compression.used, 0);
+  assert_eq!(b.header.question_count(), 0);
+
+  b.push_question_str("a", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let n = b.finish().unwrap();
+  assert_eq!(n, HEADER_SIZE + 3 + 4);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().question_count(), 1);
+  let q = reader.questions().next().unwrap().unwrap();
+  assert_labels(*q.qname(), &[b"a"]);
+
+  // Invalid PTR/SRV targets after writing a valid owner name must also roll
+  // back cursor, header, and compression entries recorded for the owner.
+  let mut rbuf = [0u8; 128];
+  let mut rb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut rbuf, Header::new()).unwrap();
+  let err_ptr = rb
+    .push_ptr_answer_str("_svc._tcp.local.", 120, "bad..target.")
+    .unwrap_err();
+  assert!(matches!(
+    err_ptr,
+    EncodeError::InvalidName(NameError::EmptyLabel)
+  ));
+  assert_eq!(rb.cursor, HEADER_SIZE);
+  assert_eq!(rb.compression.used, 0);
+  assert_eq!(rb.header.answer_count(), 0);
+
+  let err_srv = rb
+    .push_srv_answer_str("inst._svc._tcp.local.", 120, 0, 0, 8080, "bad..host.", true)
+    .unwrap_err();
+  assert!(matches!(
+    err_srv,
+    EncodeError::InvalidName(NameError::EmptyLabel)
+  ));
+  assert_eq!(rb.cursor, HEADER_SIZE);
+  assert_eq!(rb.compression.used, 0);
+  assert_eq!(rb.header.answer_count(), 0);
+
+  rb.push_ptr_answer_str("_svc._tcp.local.", 120, "ok._svc._tcp.local.")
+    .unwrap();
+  let rn = rb.finish().unwrap();
+  let rreader = MessageReader::try_parse(&rbuf[..rn]).unwrap();
+  assert_eq!(rreader.header().answer_count(), 1);
+  let rec = rreader.answers().next().unwrap().unwrap();
+  assert!(rec.rtype().is_ptr());
+  assert_labels(*rec.name(), &[b"_svc", b"_tcp", b"local"]);
+}
+
+#[test]
+fn compression_respects_reader_pointer_hop_limit() {
+  // Pushing 34 names x, x.x, ..., x^34 would chain 33 compression pointers if
+  // candidate verification did not reserve one hop for the outgoing pointer.
+  let mut buf = [0u8; 640];
+  let mut b: MessageBuilder<'_, 64> = MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  let mut name_buf = [0u8; 68];
+  for depth in 1..=34usize {
+    let mut len = 0usize;
+    for idx in 0..depth {
+      if idx > 0 {
+        name_buf[len] = b'.';
+        len += 1;
+      }
+      name_buf[len] = b'x';
+      len += 1;
+    }
+    let name = core::str::from_utf8(&name_buf[..len]).unwrap();
+    b.push_question_str(name, ResourceType::A, ResourceClass::In, false)
+      .unwrap();
+  }
+  let n = b.finish().unwrap();
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().question_count(), 34);
+  for (idx, q_res) in reader.questions().enumerate() {
+    let q = q_res.unwrap();
+    let mut count = 0usize;
+    for lbl in q.qname().labels() {
+      assert_eq!(lbl.unwrap(), b"x");
+      count += 1;
+    }
+    assert_eq!(count, idx + 1);
+  }
+}
+
+#[test]
+fn header_count_overflow_fails_and_rolls_back() {
+  let mut buf = [0u8; 64];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new().with_question_count(u16::MAX)).unwrap();
+  let err = b
+    .push_question_str("a.local.", ResourceType::A, ResourceClass::In, false)
+    .unwrap_err();
+  assert!(matches!(err, EncodeError::IntegerConversion(_)));
+  assert_eq!(b.cursor, HEADER_SIZE);
+  assert_eq!(b.compression.used, 0);
+  assert_eq!(b.header.question_count(), u16::MAX);
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn message_exceeding_u16_max_fails_and_preserves_prior_records() {
+  // Header (12) + owner "a" (3) + RR header (10) + 255*256 (65_280) + 229 = 65_534.
+  let seg255 = [b'p'; 255];
+  let seg228 = [b'q'; 228];
+  let mut segs: [&[u8]; 256] = [&seg255[..]; 256];
+  segs[255] = &seg228[..];
+
+  let mut buf = std::vec![0u8; 70_000];
+  let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  b.push_txt_answer_str("a", 120, segs, false).unwrap();
+  assert_eq!(b.cursor, 65_534);
+
+  // Appending an A answer for "x.y" would advance cursor to 65_553 > u16::MAX
+  // (where NameLabels' u16 cursor cannot decode it). Must fail and roll back.
+  let err = b
+    .push_a_answer_str("x.y", 120, core::net::Ipv4Addr::LOCALHOST, false)
+    .unwrap_err();
+  assert!(matches!(err, EncodeError::IntegerConversion(_)));
+  assert_eq!(b.cursor, 65_534);
+  assert_eq!(b.header.answer_count(), 1);
+
+  let n = b.finish().unwrap();
+  assert_eq!(n, 65_534);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().answer_count(), 1);
+  let rec = reader.answers().next().unwrap().unwrap();
+  assert_labels(*rec.name(), &[b"a"]);
+  assert!(rec.rtype().is_txt());
+
+  // Exact u16::MAX (65_535) boundary still succeeds and decodes cleanly.
+  let seg229 = [b'r'; 229];
+  segs[255] = &seg229[..];
+  let mut b_exact: MessageBuilder<'_, 0> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  b_exact.push_txt_answer_str("a", 120, segs, false).unwrap();
+  assert_eq!(b_exact.cursor, usize::from(u16::MAX));
+  let n_exact = b_exact.finish().unwrap();
+  assert_eq!(n_exact, usize::from(u16::MAX));
+  let reader_exact = MessageReader::try_parse(&buf[..n_exact]).unwrap();
+  assert_eq!(reader_exact.header().answer_count(), 1);
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -374,7 +565,13 @@ fn push_txt_authority_rejects_oversized_segment() {
     MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
   // A single TXT segment longer than 255 bytes cannot be length-prefixed.
   let big = [b'a'; 256];
-  assert!(b.push_txt_authority(&name, 120, [big.as_slice()]).is_err());
+  let err = b
+    .push_txt_authority(&name, 120, [big.as_slice()])
+    .unwrap_err();
+  assert!(matches!(err, EncodeError::InvalidTxtSegmentLen(256)));
+  assert_eq!(b.cursor, HEADER_SIZE);
+  assert_eq!(b.compression.used, 0);
+  assert_eq!(b.header.authority_count(), 0);
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -535,18 +732,19 @@ fn push_nsec_additional_into_undersized_buffer_errors() {
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn finish_propagates_record_buffer_error_late() {
-  // After a record fails to fit, `finish` still writes the header into the
-  // reserved 12-byte slot and reports the bytes written so far; the record
-  // error is what the caller observes from the failed `push_*`.
+  // After a record fails to fit, transactional rollback restores cursor and
+  // header counts so `finish` writes a valid 12-byte header with 0 answers.
   let name = Name::try_from_str("a.local.").unwrap();
-  let mut buf = [0u8; 14]; // header + 2 bytes: name's first label won't fit
+  let mut buf = [0u8; 14]; // header + 2 bytes: name's second label won't fit
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
   assert!(
     b.push_a_answer(&name, 120, core::net::Ipv4Addr::LOCALHOST, false)
       .is_err()
   );
-  // The header slot is still finishable.
+  // The header slot is still finishable with rolled-back cursor.
   let n = b.finish().unwrap();
-  assert_eq!(n, 14); // cursor advanced into the 2 spare bytes before failing
+  assert_eq!(n, HEADER_SIZE);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().answer_count(), 0);
 }
