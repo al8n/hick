@@ -12525,4 +12525,126 @@ fn non_ptr_meta_name_questions_stay_silent_unless_owned() {
       .any(|rr| rr.rtype() == ResourceType::A),
     "fresh IN A known answer at overlapping meta host name must suppress the host A record"
   );
+  overlap.note_delivery(t2, TransmitDelivery::ALL);
+
+  // 4. Multi-address overlapping host: partial KAS (only 1 of 2 A / 1 of 2 AAAA
+  // known) must emit the COMPLETE A and AAAA RRsets with cache-flush set so
+  // peers do not expire the known address via RFC 6762 §10.2; complete KAS
+  // (both A or both AAAA known) suppresses that entire RRset independently.
+  let meta2 = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut multi_recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("multi._http._tcp.local.").unwrap(),
+    meta2,
+    80,
+    120,
+  );
+  let a1 = core::net::Ipv4Addr::new(192, 0, 2, 10);
+  let a2 = core::net::Ipv4Addr::new(192, 0, 2, 11);
+  let v6_1 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+  let v6_2 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+  multi_recs.add_a(a1);
+  multi_recs.add_a(a2);
+  multi_recs.add_aaaa(v6_1);
+  multi_recs.add_aaaa(v6_2);
+  let mut multi: Service<FakeInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>> =
+    Service::for_test(
+      ServiceHandle::from_raw(8),
+      multi_recs,
+      FakeInstant::zero(),
+      [8u8; 32],
+      true,
+      true,
+    );
+  let tm0 = drive_to_established(&mut multi);
+
+  // Partial KAS: only a1 and v6_1 are known -> BOTH A and BOTH AAAA must emit.
+  let mut ka1 = std::vec::Vec::new();
+  make_a_record_ref(&mut ka1, "_services._dns-sd._udp.local.", 100, a1.octets());
+  let (ka1_ref, _) = Ref::try_parse(&ka1, 0).unwrap();
+  let mut ka_v6_1 = std::vec::Vec::new();
+  make_aaaa_record_ref(
+    &mut ka_v6_1,
+    "_services._dns-sd._udp.local.",
+    100,
+    v6_1.octets(),
+  );
+  let (ka_v6_1_ref, _) = Ref::try_parse(&ka_v6_1, 0).unwrap();
+  multi.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    tm0,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka1_ref)),
+    tm0,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_v6_1_ref)),
+    tm0,
+  );
+  let tm1 = tm0.advance(200);
+  multi.tick_for_test(tm1).unwrap();
+  let tx_partial = multi.poll_transmit(tm1, &mut buf).unwrap().unwrap();
+  let r_partial = MessageReader::try_parse(&buf[..tx_partial.size()]).unwrap();
+  let emitted_a: std::vec::Vec<_> = r_partial
+    .answers()
+    .filter_map(|rr| match rr.rdata_view() {
+      Ok(Rdata::A(a)) => {
+        assert!(rr.mdns_class().high_bit());
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  let emitted_aaaa: std::vec::Vec<_> = r_partial
+    .answers()
+    .filter_map(|rr| match rr.rdata_view() {
+      Ok(Rdata::Aaaa(a)) => {
+        assert!(rr.mdns_class().high_bit());
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(emitted_a, std::vec![a1, a2]);
+  assert_eq!(emitted_aaaa, std::vec![v6_1, v6_2]);
+  multi.note_delivery(tm1, TransmitDelivery::ALL);
+
+  // Complete A KAS (both a1 and a2 known) + partial AAAA (only v6_1 known):
+  // A RRset is suppressed completely, while BOTH AAAA records still emit.
+  let mut ka2 = std::vec::Vec::new();
+  make_a_record_ref(&mut ka2, "_services._dns-sd._udp.local.", 100, a2.octets());
+  let (ka2_ref, _) = Ref::try_parse(&ka2, 0).unwrap();
+  multi.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka1_ref)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka2_ref)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_v6_1_ref)),
+    tm1,
+  );
+  let tm2 = tm1.advance(200);
+  multi.tick_for_test(tm2).unwrap();
+  let tx_full_a = multi.poll_transmit(tm2, &mut buf).unwrap().unwrap();
+  let r_full_a = MessageReader::try_parse(&buf[..tx_full_a.size()]).unwrap();
+  assert!(
+    !r_full_a.answers().any(|rr| rr.rtype() == ResourceType::A),
+    "complete A known-answer coverage must suppress the whole A RRset"
+  );
+  assert_eq!(
+    r_full_a
+      .answers()
+      .filter(|rr| rr.rtype() == ResourceType::Aaaa)
+      .count(),
+    2,
+    "partial AAAA known-answer coverage must still emit both AAAA records"
+  );
 }

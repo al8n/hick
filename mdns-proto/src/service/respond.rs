@@ -1392,21 +1392,28 @@ where
     }
   }
 
-  // A records (one per address) — canonical: 4 raw octets.
-  for a in records.a_addrs_slice() {
-    let rdata = a.octets();
-    if !hint_matches(ResourceType::A, &rdata) {
-      // A — unique record: set cache-flush bit.
+  // A records (unique RRset — RFC 6762 §10.2): suppress ONLY when every A
+  // address in the RRset is covered by a known-answer hint; otherwise emit the
+  // complete A RRset with cache-flush set so partial suppression never causes
+  // peers to expire surviving addresses.
+  let a_addrs = records.a_addrs_slice();
+  if !a_addrs.is_empty() && !a_addrs.iter().all(|a| hint_matches(ResourceType::A, &a.octets())) {
+    for a in a_addrs {
       b.push_a_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.a.push(*a);
     }
   }
 
-  // AAAA records — canonical: 16 raw octets.
-  for a in records.aaaa_addrs_slice() {
-    let rdata = a.octets();
-    if !hint_matches(ResourceType::Aaaa, &rdata) {
-      // AAAA — unique record: set cache-flush bit.
+  // AAAA records (unique RRset — RFC 6762 §10.2): suppress ONLY when every
+  // AAAA address in the RRset is covered by a known-answer hint; otherwise emit
+  // the complete AAAA RRset with cache-flush set.
+  let aaaa_addrs = records.aaaa_addrs_slice();
+  if !aaaa_addrs.is_empty()
+    && !aaaa_addrs
+      .iter()
+      .all(|a| hint_matches(ResourceType::Aaaa, &a.octets()))
+  {
+    for a in aaaa_addrs {
       b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.aaaa.push(*a);
     }

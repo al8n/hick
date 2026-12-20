@@ -5369,10 +5369,10 @@ where
     // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
     // which is where an announcement's emitted set is built.
     let mut announce_nsec = false;
-    // Per-response KAS suppression count (incremented inside the filter closure
-    // via shared Cell, then bumped into stats after encoding).
+    // Per-response KAS suppression count (derived from records actually
+    // omitted by `write_announce_filtered`, then bumped into stats).
     #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    let kas_suppressed = core::cell::Cell::new(0u64);
+    let mut kas_suppressed = 0u64;
     let n = match kind {
       PendingTransmitKind::Probe => {
         let n = respond::write_probe(&self.records, buf).map_err(|_| {
@@ -5459,15 +5459,10 @@ where
             // `respond::emitted_owner_name`, which is what admitted it. So
             // matching the rtype here IS matching the owner, and there is no
             // second classification left to disagree with the first.
-            let suppressed = hints.iter().any(|slot| match slot {
+            hints.iter().any(|slot| match slot {
               Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
               None => false,
-            });
-            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-            if suppressed {
-              kas_suppressed.set(kas_suppressed.get().saturating_add(1));
-            }
-            suppressed
+            })
           })
           .map_err(|_| {
             warn!(
@@ -5480,6 +5475,21 @@ where
               buf.len(),
             ))
           })?;
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        {
+          kas_suppressed = u64::from(!emitted.ptr())
+            .saturating_add(u64::from(!emitted.srv()))
+            .saturating_add(u64::from(!emitted.txt()));
+          if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
+            kas_suppressed = kas_suppressed
+              .saturating_add(u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX));
+          }
+          if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
+            kas_suppressed = kas_suppressed.saturating_add(
+              u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
+            );
+          }
+        }
         resp_emitted = emitted;
         debug!(
           target: "mdns_proto::service",
@@ -5534,7 +5544,7 @@ where
         if resp_emitted.is_empty() {
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
-            let suppressed = kas_suppressed.get();
+            let suppressed = kas_suppressed;
             if suppressed > 0 {
               s.answers_suppressed_kas(suppressed);
             }
@@ -5546,7 +5556,7 @@ where
         // so a socket failure does NOT inflate the counter.
         // responses_tx is also deferred there.
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        let partial_suppressed = kas_suppressed.get();
+        let partial_suppressed = kas_suppressed;
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.
