@@ -62,7 +62,17 @@ cfg_heap! {
 /// Pluggable backing storage for protocol state machines.
 pub mod pool;
 
-pub use pool::Pool;
+pub use pool::{ArrayPool, ArrayPoolFull, Pool};
+
+cfg_heap! {
+  pub use pool::{EndpointPools, StaticPools};
+}
+#[cfg(all(
+  feature = "slab",
+  any(feature = "alloc", feature = "std", feature = "no-atomic")
+))]
+#[cfg_attr(docsrs, doc(cfg(feature = "slab")))]
+pub use pool::SlabPools;
 
 /// Monotonic time abstraction.
 pub mod time;

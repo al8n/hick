@@ -1119,6 +1119,23 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  /// Terminal service-conflict notification kinds preserved across bounded
+  /// `ServiceUpdates` pool overflow in exact FIFO arrival order.
+  #[derive(Clone, Copy, Eq, PartialEq)]
+  enum TerminalUpdate {
+    Conflict,
+    HostConflict,
+  }
+
+  impl TerminalUpdate {
+    const fn into_update(self) -> ServiceUpdate {
+      match self {
+        Self::Conflict => ServiceUpdate::Conflict,
+        Self::HostConflict => ServiceUpdate::HostConflict,
+      }
+    }
+  }
+
   /// Service state machine. One per registered service.
   ///
   /// One per registered service, OWNED by the
@@ -1166,8 +1183,23 @@ cfg_heap! {
   /// cycle by calling `poll_transmit` until it returns `Ok(None)`.
   pending_transmits: [Option<PendingTransmitKind>; 2],
   rng: Rng,
-  pending_tx: TQ,
+  _pending_tx: core::marker::PhantomData<TQ>,
   pending_updates: EV,
+  /// Insertion-order FIFO of pool keys stored in `pending_updates` for pools
+  /// whose [`Pool::iter`](crate::Pool::iter) does not natively preserve
+  /// insertion order (such as `slab::Slab`). Pools with
+  /// `preserves_insertion_order() == true` (such as
+  /// [`ArrayPool`](crate::ArrayPool)) leave this empty so FIFO delivery incurs
+  /// zero heap allocation.
+  pending_update_order: std::collections::VecDeque<usize>,
+  /// Outstanding flags for terminal conflict notifications (across both
+  /// `pending_updates` and `terminal_overflow`) so duplicate terminal triggers
+  /// coalesce until delivered by [`Self::poll`].
+  outstanding_conflict: bool,
+  outstanding_host_conflict: bool,
+  /// Bounded FIFO overflow queue preserving arrival order for terminal conflict
+  /// notifications when `pending_updates` is full or zero-capacity.
+  terminal_overflow: [Option<TerminalUpdate>; 2],
   /// Most-recently-seen `now`, kept for [`Self::poll_timeout`] — the one
   /// clock-sensitive method with no `now` of its own. It answers "due
   /// immediately" by naming an instant in the past, and this is the only
@@ -1519,8 +1551,12 @@ where
       rename_attempt: 0,
       pending_transmits: [None, None],
       rng,
-      pending_tx: TQ::new(),
+      _pending_tx: core::marker::PhantomData,
       pending_updates: EV::new(),
+      pending_update_order: std::collections::VecDeque::new(),
+      outstanding_conflict: false,
+      outstanding_host_conflict: false,
+      terminal_overflow: [None, None],
       last_now: Some(now),
       kas_hints: [None; KAS_RING_SIZE],
       kas_next_slot: 0,
@@ -1546,6 +1582,13 @@ where
       #[cfg(test)]
       contract_assertions_off: false,
     }
+  }
+
+  /// Test-only: current heap capacity of `pending_update_order`, used to verify
+  /// zero heap allocation for FIFO notification ordering on fixed-capacity pools.
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(crate) fn pending_update_order_capacity(&self) -> usize {
+    self.pending_update_order.capacity()
   }
 
   /// Test-only: take `new_name` without going through a conflict.
@@ -2122,7 +2165,7 @@ where
             // complete: become Established and notify the caller exactly once.
             self.state = ServiceState::Established;
             self.announce_count = 2;
-            let _ = self.pending_updates.insert(ServiceUpdate::Established);
+            self.push_non_terminal_update(ServiceUpdate::Established);
             self.lifecycle_deadline = re_announce_deadline(now, self.records.ttl_secs());
             debug!(
               target: "mdns_proto::service",
@@ -2837,10 +2880,79 @@ where
     self.pending_transmits[0]
   }
 
+  /// Enqueue a non-terminal update (`Established` / `Renamed`) into
+  /// `pending_updates`, refusing to jump ahead of any terminal conflict already
+  /// waiting in `terminal_overflow`.
+  fn push_non_terminal_update(&mut self, update: ServiceUpdate) {
+    let [first, _] = self.terminal_overflow;
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(update)
+      && !self.pending_updates.preserves_insertion_order()
+    {
+      self.pending_update_order.push_back(key);
+    }
+  }
+
+  /// Enqueue a terminal conflict update (`Conflict` / `HostConflict`),
+  /// coalescing duplicates until delivered and preserving arrival order across
+  /// both `pending_updates` and `terminal_overflow`.
+  fn push_terminal_update(&mut self, kind: TerminalUpdate) {
+    let outstanding = match kind {
+      TerminalUpdate::Conflict => &mut self.outstanding_conflict,
+      TerminalUpdate::HostConflict => &mut self.outstanding_host_conflict,
+    };
+    if *outstanding {
+      return;
+    }
+    *outstanding = true;
+    let [first, _] = self.terminal_overflow;
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(kind.into_update())
+    {
+      if !self.pending_updates.preserves_insertion_order() {
+        self.pending_update_order.push_back(key);
+      }
+      return;
+    }
+    let [first, second] = &mut self.terminal_overflow;
+    if first.is_none() {
+      *first = Some(kind);
+    } else if second.is_none() {
+      *second = Some(kind);
+    }
+  }
+
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
-    let entry = self.pending_updates.iter().next().map(|(k, _)| k)?;
-    let upd = self.pending_updates.try_remove(entry);
+    let mut upd = None;
+    if !self.pending_updates.preserves_insertion_order() {
+      while let Some(key) = self.pending_update_order.pop_front() {
+        if let Some(found) = self.pending_updates.try_remove(key) {
+          upd = Some(found);
+          break;
+        }
+      }
+      if self.pending_update_order.is_empty() && self.pending_update_order.capacity() > 16 {
+        self.pending_update_order.shrink_to(16);
+      }
+    }
+    if upd.is_none() {
+      let entry = self.pending_updates.iter().next().map(|(k, _)| k);
+      upd = if let Some(entry) = entry {
+        self.pending_updates.try_remove(entry)
+      } else {
+        let [first, second] = &mut self.terminal_overflow;
+        first.take().map(|kind| {
+          *first = second.take();
+          kind.into_update()
+        })
+      };
+    }
+    match upd {
+      Some(ServiceUpdate::Conflict) => self.outstanding_conflict = false,
+      Some(ServiceUpdate::HostConflict) => self.outstanding_host_conflict = false,
+      _ => {}
+    }
     if upd.is_some() {
       debug!(
         target: "mdns_proto::service",
@@ -4591,7 +4703,7 @@ where
         if self.flood_eligible(hc.datagram()) {
           flood.accept(now, hc.datagram(), self.records.host());
         }
-        let _ = self.pending_updates.insert(ServiceUpdate::HostConflict);
+        self.push_terminal_update(TerminalUpdate::HostConflict);
       }
       _ => {}
     }
@@ -4862,7 +4974,7 @@ where
             let deadline = probe_deadline(now, 0, &mut self.rng);
             outcome = self.restart_probe_cycle(now, deadline, Some(renamed_from), flood);
             self.records.set_instance(new_name.clone());
-            let _ = self.pending_updates.insert(ServiceUpdate::Renamed(
+            self.push_non_terminal_update(ServiceUpdate::Renamed(
               crate::event::ServiceRenamed::new(new_name),
             ));
             // The NEW name has announced nothing, and the old name's
@@ -4888,7 +5000,7 @@ where
             // opening the reclaim-cancel gate on a terminal service.
             self.stale_live_commit_token(Some(renamed_from));
             self.state = ServiceState::Conflicting;
-            let _ = self.pending_updates.insert(ServiceUpdate::Conflict);
+            self.push_terminal_update(TerminalUpdate::Conflict);
             self.lifecycle_deadline = None;
             self.pending_transmits = [None, None];
             self.response_deadline = None;
@@ -5569,7 +5681,6 @@ where
       }
       None => None,
     };
-    let _ = self.pending_tx.iter().next(); // silence unused-field warning
     // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
     // queriers are handled separately via `pending_legacy`.
     Ok(Some(Transmit::new(

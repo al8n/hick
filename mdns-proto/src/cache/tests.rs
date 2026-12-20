@@ -1516,3 +1516,378 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
   assert_eq!(c.count_matching(&smb, ResourceType::Ptr, ResourceClass::In), 512);
   assert_eq!(c.count_matching(&ipp, ResourceType::Ptr, ResourceClass::In), 504);
 }
+
+#[test]
+fn bounded_insert_array_pool_evicts_before_materializing_and_skips_zero_cap() {
+  struct CountingArrayPool<T, const N: usize> {
+    inner: crate::ArrayPool<T, N>,
+    insert_calls: usize,
+  }
+
+  impl<T, const N: usize> Pool<T> for CountingArrayPool<T, N> {
+    type Error = crate::ArrayPoolFull;
+    type Iter<'a>
+      = crate::pool::ArrayPoolIter<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+    type IterMut<'a>
+      = crate::pool::ArrayPoolIterMut<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: crate::ArrayPool::new(),
+        insert_calls: 0,
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: crate::ArrayPool::with_capacity(capacity)?,
+        insert_calls: 0,
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      self.inner.vacant_key()
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&T> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut T> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: T) -> Result<usize, Self::Error> {
+      self.insert_calls = self.insert_calls.saturating_add(1);
+      self.inner.insert(value)
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<T> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+  }
+
+  let now = Instant::now();
+
+  // Zero-capacity ArrayPool: must reject without calling `insert` / materializing.
+  let mut zero: Cache<Instant, CountingArrayPool<CacheEntry<Instant>, 0>> = Cache::new();
+  assert!(
+    zero
+      .try_insert_ref(
+        "zero.local.",
+        ResourceType::A,
+        ResourceClass::In,
+        &[192, 0, 2, 1],
+        Duration::from_secs(30),
+        now,
+        false,
+      )
+      .is_err()
+  );
+  assert_eq!(zero.entries.insert_calls, 0);
+  assert!(zero.is_empty());
+
+  // Small fixed ArrayPool (N=2 < DEFAULT_MAX_ENTRIES=1024): replacing when full
+  // evicts via vacant_key pre-check so each fresh record calls `insert` once.
+  let mut small: Cache<Instant, CountingArrayPool<CacheEntry<Instant>, 2>> = Cache::new();
+  small
+    .try_insert_ref(
+      "a.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 1],
+      Duration::from_secs(10),
+      now,
+      false,
+    )
+    .unwrap();
+  small
+    .try_insert_ref(
+      "b.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 2],
+      Duration::from_secs(60),
+      now,
+      false,
+    )
+    .unwrap();
+  assert_eq!(small.entries.insert_calls, 2);
+
+  small
+    .try_insert_ref(
+      "c.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 3],
+      Duration::from_secs(30),
+      now,
+      false,
+    )
+    .unwrap();
+  assert_eq!(
+    small.entries.insert_calls, 3,
+    "full ArrayPool must evict before materializing so insert runs once, not twice"
+  );
+  assert_eq!(small.len(), 2);
+  assert!(!small.contains(
+    &Name::try_from_str("a.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(small.contains(
+    &Name::try_from_str("b.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(small.contains(
+    &Name::try_from_str("c.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+}
+
+#[test]
+fn bounded_insert_retries_transient_failure_after_proactive_eviction_empties_pool() {
+  #[derive(Debug)]
+  struct TransientErr;
+
+  impl core::fmt::Display for TransientErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("transient insert error")
+    }
+  }
+
+  impl core::error::Error for TransientErr {}
+
+  struct TransientFailPool<T> {
+    inner: slab::Slab<T>,
+    fail_next: bool,
+  }
+
+  impl<T> Pool<T> for TransientFailPool<T> {
+    type Error = TransientErr;
+    type Iter<'a>
+      = slab::Iter<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+    type IterMut<'a>
+      = slab::IterMut<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: slab::Slab::new(),
+        fail_next: false,
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: slab::Slab::with_capacity(capacity),
+        fail_next: false,
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      Ok(self.inner.vacant_key())
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&T> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut T> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: T) -> Result<usize, Self::Error> {
+      if self.fail_next {
+        self.fail_next = false;
+        return Err(TransientErr);
+      }
+      Ok(self.inner.insert(value))
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<T> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+  }
+
+  let now = Instant::now();
+  let mut c: Cache<Instant, TransientFailPool<CacheEntry<Instant>>> = Cache::with_max_entries(1);
+
+  // Fresh empty growable pool transiently failing once must retry and succeed.
+  c.entries.fail_next = true;
+  assert!(
+    c.try_insert_ref(
+      "first.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 1],
+      Duration::from_secs(30),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 1);
+
+  // Proactive eviction empties the 1-entry pool; a transient insert failure
+  // must skip eviction (already empty) yet still retry once and succeed.
+  c.entries.fail_next = true;
+  assert!(
+    c.try_insert_ref(
+      "second.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 2],
+      Duration::from_secs(60),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 1);
+  assert!(!c.contains(
+    &Name::try_from_str("first.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(c.contains(
+    &Name::try_from_str("second.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+}
+
+#[test]
+fn zero_capacity_cache_try_insert_skips_rdata_conversion() {
+  struct NeverConvertRdata;
+
+  #[allow(clippy::from_over_into)]
+  impl Into<RdataBuf> for NeverConvertRdata {
+    fn into(self) -> RdataBuf {
+      panic!("rdata.into() must not be called when cache insert cannot store");
+    }
+  }
+
+  let now = Instant::now();
+  let host = Name::try_from_str("zero-cap.local.").unwrap();
+  let root = Name::try_from_str(".").unwrap();
+
+  let mut zero_pool: Cache<Instant, crate::ArrayPool<CacheEntry<Instant>, 0>> = Cache::new();
+  // Positive TTL cacheable record propagates ArrayPoolFull without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Err(crate::ArrayPoolFull)
+  );
+  // TTL=0 goodbye on empty zero-capacity pool preserves Ok(None) without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::ZERO,
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+  // OPT pseudo-RR preserves Ok(None) without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      root,
+      ResourceType::Opt,
+      ResourceClass::from_u16(1232),
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+
+  // Logical cap 0 preserves Ok(None) without converting rdata.
+  let mut logical_zero: Cache<Instant, crate::ArrayPool<CacheEntry<Instant>, 0>> =
+    Cache::with_max_entries(0);
+  assert_eq!(
+    logical_zero.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+
+  // Empty non-zero pool with TTL=0 goodbye also skips rdata conversion.
+  let mut empty_slab: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::new();
+  assert_eq!(
+    empty_slab.try_insert(
+      host,
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::ZERO,
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+}

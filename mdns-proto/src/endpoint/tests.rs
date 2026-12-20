@@ -1,30 +1,18 @@
 use super::*;
 use crate::{
-  cache::CacheEntry,
+  SlabPools,
   config::{EndpointConfig, ServiceSpec},
-  event::{QueryUpdate, ServiceUpdate},
-  query::Query,
+  event::ServiceUpdate,
   records::ServiceRecords,
   transmit::{Transmit, TransmitDelivery},
 };
 use std::{net::Ipv4Addr, time::Instant as StdInstant};
 
-type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
-
 type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
-type CustomEndp<I> = Endpoint<
-  I,
-  rand::rngs::StdRng,
-  slab::Slab<CacheEntry<I>>,
-  slab::Slab<ServiceRoute<I, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
-  slab::Slab<Query<I, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>>,
-  slab::Slab<EndpointEventEntry>,
-  slab::Slab<CollectedAnswer>,
-  slab::Slab<QueryUpdate>,
-  slab::Slab<Transmit>,
-  slab::Slab<ServiceUpdate>,
->;
+type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
+
+type CustomEndp<I> = Endpoint<I, rand::rngs::StdRng, SlabPools>;
 
 type TestEndp = CustomEndp<StdInstant>;
 
@@ -14885,6 +14873,45 @@ fn debug_and_to_query_into_event() {
 }
 
 #[test]
+fn static_pools_endpoint_enforces_fixed_capacity_and_routes() {
+  use rand::SeedableRng;
+  type BoundedPools = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 4>;
+  type BoundedEndp = Endpoint<StdInstant, rand::rngs::StdRng, BoundedPools>;
+
+  let rng = rand::rngs::StdRng::from_seed([7u8; 32]);
+  let mut ep = BoundedEndp::try_new(EndpointConfig::new(), rng);
+  let now = StdInstant::now();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("One._ipp._tcp.local.").unwrap();
+  let inst2 = Name::try_from_str("Two._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("bounded.local.").unwrap();
+
+  let mut r1 = ServiceRecords::new(stype.clone(), inst1, host.clone(), 631, 120);
+  r1.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  let h1 = ep.try_register_service(ServiceSpec::new(r1), now).unwrap();
+  assert!(ep.service(h1).is_some());
+
+  // Second registration exceeds SERVICES=1 and surfaces StorageFull cleanly.
+  let mut r2 = ServiceRecords::new(stype, inst2, host, 632, 120);
+  r2.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  assert!(matches!(
+    ep.try_register_service(ServiceSpec::new(r2), now),
+    Err(RegisterServiceError::StorageFull(_))
+  ));
+
+  // Query capacity QUERIES=1 also enforces its bound cleanly.
+  let qn = Name::try_from_str("_http._tcp.local.").unwrap();
+  let _q1 = ep
+    .try_start_query(QuerySpec::new(qn.clone(), ResourceType::Ptr), now)
+    .unwrap();
+  assert!(matches!(
+    ep.try_start_query(QuerySpec::new(qn, ResourceType::Ptr), now),
+    Err(StartQueryError::StorageFull(_))
+  ));
+}
+
+#[test]
 fn query_class_and_type_normalization_roundtrips_answers() {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
 
@@ -16512,4 +16539,640 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
     1
   );
   assert!(e.flushed.is_empty());
+}
+
+#[test]
+fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  // Verify unused transmit pool parameter adds zero bytes to ServiceRoute.
+  assert_eq!(
+    core::mem::size_of::<
+      ServiceRoute<StdInstant, crate::ArrayPool<Transmit, 16>, crate::ArrayPool<ServiceUpdate, 1>>,
+    >(),
+    core::mem::size_of::<
+      ServiceRoute<StdInstant, crate::ArrayPool<Transmit, 0>, crate::ArrayPool<ServiceUpdate, 1>>,
+    >(),
+    "Service must not reserve inline storage for unused TQ pool"
+  );
+
+  let host = Name::try_from_str("bounded-host.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+
+  let mut conflict_pkt = [0u8; 256];
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut conflict_pkt, hdr).unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+    .unwrap();
+  let pkt_len = b.finish().unwrap();
+  let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
+
+  // Case 1: SERVICE_UPDATES=1 filled by Established; HostConflict must still
+  // latch and deliver once after Established is drained.
+  {
+    type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
+    type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
+
+    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([11u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    let mut buf = [0u8; 1500];
+    for _ in 0..32 {
+      ep.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = ep.poll_service_transmit(h, t, &mut buf) {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+      if ep.service(h).unwrap().state() == crate::ServiceState::Established {
+        break;
+      }
+      t = ep.poll_service_timeout(h).expect("scheduled").max(t);
+    }
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+
+    // Do NOT poll Established yet so the 1-slot ServiceUpdates pool is full.
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Established)
+    ));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // Case 2: SERVICE_UPDATES=0; HostConflict must still latch and deliver once.
+  {
+    type Pools0 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 0>;
+    type Endp0 = Endpoint<StdInstant, rand::rngs::StdRng, Pools0>;
+
+    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([22u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    let mut buf = [0u8; 1500];
+    for _ in 0..32 {
+      ep.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = ep.poll_service_transmit(h, t, &mut buf) {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+      if ep.service(h).unwrap().state() == crate::ServiceState::Established {
+        break;
+      }
+      t = ep.poll_service_timeout(h).expect("scheduled").max(t);
+    }
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    // Duplicate conflict while latched must still deliver exactly once.
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+}
+
+#[test]
+fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  let host = Name::try_from_str("order-host.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Order._ipp._tcp.local.").unwrap();
+  let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+
+  // Two conflicting A records for the same host in ONE authoritative response.
+  let mut dup_pkt = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut dup_pkt, hdr).unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+    .unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 201), true)
+    .unwrap();
+  let dup_len = b.finish().unwrap();
+
+  // (1) Empty SERVICE_UPDATES=1 pool: two conflicting A records coalesce to ONE HostConflict.
+  {
+    type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
+    type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
+    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([31u8; 32]));
+    let t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=1 must not allocate pending_update_order"
+    );
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // (2) SlabPools: two conflicting A records in one response also coalesce to ONE HostConflict.
+  {
+    let mut ep = build_endpoint();
+    let t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // (3) SERVICE_UPDATES=0: HostConflict arrives first, then rename exhaustion
+  // produces Conflict; poll_service must preserve arrival order (HostConflict -> Conflict).
+  {
+    type Pools0 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 0>;
+    type Endp0 = Endpoint<StdInstant, rand::rngs::StdRng, Pools0>;
+    let max_label = "p".repeat(63);
+    let max_inst = Name::try_from_str(&std::format!("{max_label}._ipp._tcp.local.")).unwrap();
+    let other_host = Name::try_from_str("peer-host.local.").unwrap();
+
+    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([33u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), max_inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    // Advance past Init and confirm first probe so RFC 6762 §8.1 conflict window opens.
+    let mut tx_buf = [0u8; 1500];
+    let mut probed = false;
+    for _ in 0..8 {
+      t = ep.poll_service_timeout(h).expect("probe scheduled").max(t);
+      ep.handle_service_timeout(h, t).unwrap();
+      if ep.poll_service_transmit(h, t, &mut tx_buf).unwrap().is_some() {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+        probed = true;
+        break;
+      }
+    }
+    assert!(probed, "service must emit its first probe");
+
+    // Feed HostConflict first, then differing instance SRV to trigger rename failure.
+    let mut mixed_pkt = [0u8; 512];
+    let mut mb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut mixed_pkt, hdr).unwrap();
+    mb.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+      .unwrap();
+    mb.push_srv_answer(&max_inst, 120, 0, 0, 9999, &other_host, true)
+      .unwrap();
+    let mixed_len = mb.finish().unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &mixed_pkt[..mixed_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    // Next service timeout attempts rename, fails 63-byte label limit, and queues Conflict.
+    let next_t = ep.poll_service_timeout(h).expect("conflict timeout due").max(t);
+    ep.handle_service_timeout(h, next_t).unwrap();
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Conflicting);
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=0 must not allocate pending_update_order"
+    );
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Conflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // (4) SERVICE_UPDATES=2 slot reuse: enqueue Renamed (slot 0) and Established
+  // (slot 1), poll Renamed (frees slot 0), enqueue HostConflict (reuses slot 0);
+  // poll_service must still deliver Established BEFORE HostConflict.
+  {
+    type Pools2 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 2>;
+    type Endp2 = Endpoint<StdInstant, rand::rngs::StdRng, Pools2>;
+    let orig_inst = Name::try_from_str("Reuse._ipp._tcp.local.").unwrap();
+    let other_host = Name::try_from_str("peer-host.local.").unwrap();
+
+    let mut ep = Endp2::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([37u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype, orig_inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    // Emit and confirm first probe, then force one rename (slot 0 = Renamed).
+    let mut tx_buf = [0u8; 1500];
+    for _ in 0..8 {
+      t = ep.poll_service_timeout(h).expect("probe scheduled").max(t);
+      ep.handle_service_timeout(h, t).unwrap();
+      if ep.poll_service_transmit(h, t, &mut tx_buf).unwrap().is_some() {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+        break;
+      }
+    }
+    let mut srv_pkt = [0u8; 256];
+    let mut sb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut srv_pkt, hdr).unwrap();
+    sb.push_srv_answer(&orig_inst, 120, 0, 0, 9999, &other_host, true)
+      .unwrap();
+    let srv_len = sb.finish().unwrap();
+    for ev in ep
+      .handle(t, Received::new(peer, &srv_pkt[..srv_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    // Drive renamed service all the way to Established (slot 1 = Established)
+    // without polling Renamed yet.
+    for _ in 0..32 {
+      t = ep.poll_service_timeout(h).expect("scheduled").max(t);
+      ep.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = ep.poll_service_transmit(h, t, &mut tx_buf) {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+      if ep.service(h).unwrap().state() == crate::ServiceState::Established {
+        break;
+      }
+    }
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+
+    // Drain slot 0 (Renamed), leaving Established in slot 1.
+    assert!(matches!(ep.poll_service(h), Some(ServiceUpdate::Renamed(_))));
+
+    // Enqueue HostConflict — ArrayPool reuses slot 0, yet FIFO order must
+    // deliver the older Established (slot 1) before HostConflict (slot 0).
+    for ev in ep
+      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=2 must not allocate pending_update_order across slot reuse"
+    );
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Established)
+    ));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+}
+
+#[test]
+fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  type ZeroPools = crate::StaticPools<0, 1, 1, 4, 0, 4, 4, 4>;
+  type ZeroEndp = Endpoint<StdInstant, rand::rngs::StdRng, ZeroPools>;
+
+  let mut ep = ZeroEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([41u8; 32]));
+  let now = StdInstant::now();
+  let suffix = std::format!(
+    "{}.{}.{}.local.",
+    "a".repeat(60),
+    "b".repeat(60),
+    "c".repeat(60)
+  );
+  let target = Name::try_from_str(&std::format!("h000.{suffix}")).unwrap();
+  let qh = ep
+    .try_start_query(QuerySpec::new(target, ResourceType::A), now)
+    .unwrap();
+
+  let mut pkt = std::vec![0u8; 4096];
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, hdr).unwrap();
+  for i in 0u8..60 {
+    let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
+    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, 2, i), true)
+      .unwrap();
+  }
+  let len = b.finish().unwrap();
+  let src: SocketAddr = "192.0.2.5:5353".parse().unwrap();
+  for ev in ep
+    .handle(now, Received::new(src, &pkt[..len], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+
+  assert!(ep.cache.is_empty());
+  assert!(ep.flushed.is_empty());
+  assert_eq!(ep.flushed.markers_capacity(), 0);
+  assert_eq!(ep.flushed.buckets_capacity(), 0);
+  assert_eq!(ep.flushed.names_capacity(), 0);
+  assert_eq!(ep.collected_answers(qh).count(), 0);
+
+  // Zero-capacity SERVICES=0 and QUERIES=0 reject cleanly before consuming handles.
+  type EmptyPools = crate::StaticPools<0, 0, 0, 0, 0, 0, 0, 0>;
+  type EmptyEndp = Endpoint<StdInstant, rand::rngs::StdRng, EmptyPools>;
+  let mut empty = EmptyEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([43u8; 32]));
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("None._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("none-host.local.").unwrap();
+  let recs = ServiceRecords::new(stype, inst, host.clone(), 631, 120);
+  assert!(matches!(
+    empty.try_register_service(ServiceSpec::new(recs), now),
+    Err(RegisterServiceError::StorageFull(_))
+  ));
+  assert!(matches!(
+    empty.try_start_query(QuerySpec::new(host, ResourceType::A), now),
+    Err(StartQueryError::StorageFull(_))
+  ));
+}
+
+#[test]
+fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  type ReusePools = crate::StaticPools<16, 2, 2, 4, 8, 4, 4, 4>;
+  type ReuseEndp = Endpoint<StdInstant, rand::rngs::StdRng, ReusePools>;
+
+  let mut ep = ReuseEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([51u8; 32]));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.88:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared-host.local.").unwrap();
+  let make_recs = |label: &str| {
+    let inst = Name::try_from_str(&std::format!("{label}._ipp._tcp.local.")).unwrap();
+    let mut r = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    r.add_a(Ipv4Addr::new(192, 0, 2, 10));
+    r
+  };
+
+  // Register two services in slots 0 and 1, remove slot 0, then register a
+  // replacement so ArrayPool::iter() yields [slot 1 (h1), slot 0 (h2)].
+  let h0 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcA")), now)
+    .unwrap();
+  let h1 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcB")), now)
+    .unwrap();
+  assert!(ep.force_remove_service(h0, now));
+  let h2 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcC")), now)
+    .unwrap();
+
+  // (1) Shared PTR browse question + QR=0 known answer must dispatch to BOTH h1 and h2.
+  let mut q_pkt = [0u8; 256];
+  let q_hdr = Header::new().with_flags(Flags::new());
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut q_pkt, q_hdr).unwrap();
+  qb.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  qb.push_ptr_answer(
+    &stype,
+    120,
+    &Name::try_from_str("SvcC._ipp._tcp.local.").unwrap(),
+  )
+  .unwrap();
+  let q_len = qb.finish().unwrap();
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &q_pkt[..q_len], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let q_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::Question)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(q_targets, std::vec![h1, h2]);
+  let ka_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::KnownAnswer)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ka_targets, std::vec![h1, h2]);
+
+  // (2) QR=0 tentative authority host record + QR=1 authoritative answer AND
+  // additional host conflicts must dispatch to BOTH h1 and h2.
+  let mut auth_pkt = [0u8; 256];
+  let mut ab: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut auth_pkt, q_hdr).unwrap();
+  ab.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 200))
+    .unwrap();
+  let auth_len = ab.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &auth_pkt[..auth_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let auth_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(auth_hc_targets, std::vec![h1, h2]);
+
+  let resp_hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut ans_hc_pkt = [0u8; 256];
+  let mut hb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut ans_hc_pkt, resp_hdr).unwrap();
+  hb.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 201), true)
+    .unwrap();
+  let ans_hc_len = hb.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let ans_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ans_hc_targets, std::vec![h1, h2]);
+  assert!(matches!(
+    ep.poll_service(h1),
+    Some(ServiceUpdate::HostConflict)
+  ));
+  assert!(matches!(
+    ep.poll_service(h2),
+    Some(ServiceUpdate::HostConflict)
+  ));
+
+  // (3) Query fan-out across Answer and Additional sections after multiple
+  // successive lower-index removals and reuses.
+  let q0 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  let q1 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q0).unwrap();
+  let q2 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q1).unwrap();
+  let q3 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q2).unwrap();
+  let q4 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  // Live queries are now slot 1 (q3) followed by reused slot 0 (q4).
+
+  // Answer-section record must yield ToQuery for BOTH q3 and q4.
+  let ans_routed: std::vec::Vec<_> = ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  assert_eq!(ans_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 1);
+  assert_eq!(ep.collected_answers(q4).count(), 1);
+
+  // Additional-section record (QR=1, ARCOUNT=1) must ALSO route both HostConflict
+  // to [h1, h2] and ToQuery to [q3, q4].
+  let mut add_pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];
+  add_pkt.extend_from_slice(b"\x0bshared-host\x05local\x00");
+  add_pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 202]);
+
+  ep.dispatched.clear();
+  let add_routed: std::vec::Vec<_> = ep
+    .handle(now, Received::new(peer, &add_pkt, Provenance::Unknown))
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  let add_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(add_hc_targets, std::vec![h1, h2]);
+  assert_eq!(add_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 2);
+  assert_eq!(ep.collected_answers(q4).count(), 2);
 }

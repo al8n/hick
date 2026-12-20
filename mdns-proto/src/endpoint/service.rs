@@ -2,18 +2,11 @@
 
 use super::*;
 
-impl<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
+impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
   R: Rng,
-  C: Pool<CacheEntry<I>>,
-  SR: Pool<ServiceRoute<I, TQ, EvS>>,
-  QS: Pool<Query<I, AN, EvQ>>,
-  EV: Pool<EndpointEventEntry>,
-  AN: Pool<CollectedAnswer>,
-  EvQ: Pool<QueryUpdate>,
-  TQ: Pool<Transmit>,
-  EvS: Pool<ServiceUpdate>,
+  P: EndpointPools<I>,
 {
   /// Does any LIVE route publish `host` with an A or AAAA set that CONTRADICTS
   /// the one given? `exclude` skips one route key, for a check that re-examines a
@@ -277,6 +270,10 @@ where
         spec.records().host().clone(),
       ));
     }
+    self
+      .services
+      .vacant_key()
+      .map_err(|_| RegisterServiceError::StorageFull(StorageFullError))?;
     let new_h = self.next_service_handle;
     self.next_service_handle = self.next_service_handle.saturating_add(1);
     let handle = ServiceHandle::from_raw(new_h);
@@ -411,7 +408,7 @@ where
   ///
   /// `None` for a handle whose route has been freed.
   #[inline]
-  pub fn service(&self, handle: ServiceHandle) -> Option<&Service<I, TQ, EvS>> {
+  pub fn service(&self, handle: ServiceHandle) -> Option<&Service<I, P::Transmits, P::ServiceUpdates>> {
     self
       .service_key(handle)
       .and_then(|key| self.services.get(key))

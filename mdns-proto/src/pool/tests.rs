@@ -80,3 +80,100 @@ mod tests_slab {
     assert!(!Pool::is_empty(&p));
   }
 }
+
+#[allow(clippy::unwrap_used)]
+mod tests_array_pool {
+  use super::super::{ArrayPool, ArrayPoolFull, Pool};
+
+  #[test]
+  fn array_pool_roundtrip_capacity_and_iterators() {
+    assert!(<ArrayPool<u32, 2> as Pool<u32>>::with_capacity(2).is_ok());
+    let cap_err = <ArrayPool<u32, 2> as Pool<u32>>::with_capacity(3).unwrap_err();
+    assert_eq!(cap_err, ArrayPoolFull);
+    #[cfg(any(feature = "alloc", feature = "std"))]
+    assert_eq!(std::format!("{cap_err}"), "array pool capacity exhausted");
+
+    let mut p: ArrayPool<u32, 3> = ArrayPool::default();
+    assert!(p.is_empty());
+    assert_eq!(p.len(), 0);
+    assert_eq!(p.vacant_key(), Ok(0));
+
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!(p.len(), 3);
+    assert!(!p.is_empty());
+    assert_eq!(p.vacant_key(), Err(ArrayPoolFull));
+    assert_eq!(p.insert(40), Err(ArrayPoolFull));
+
+    assert_eq!(p.try_remove(k1), Some(20));
+    assert_eq!(p.try_remove(k1), None);
+    assert_eq!(p.try_remove(99), None);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p.vacant_key(), Ok(k1));
+
+    *p.get_mut(k0).unwrap() += 5;
+    assert_eq!(p.get(k0), Some(&15));
+    assert_eq!(p.get(k1), None);
+    assert_eq!(p.get(k2), Some(&30));
+
+    let mut sum = 0u32;
+    for (_, v) in p.iter() {
+      sum += *v;
+    }
+    assert_eq!(sum, 45);
+
+    for (_, v) in p.iter_mut() {
+      *v *= 2;
+    }
+    assert_eq!(p.get(k0), Some(&30));
+    assert_eq!(p.get(k2), Some(&60));
+
+    let k1_reused = p.insert(99).unwrap();
+    assert_eq!(k1_reused, k1);
+    assert_eq!(p.len(), 3);
+    assert!(p.preserves_insertion_order());
+    let mut it = p.iter();
+    assert_eq!(it.size_hint(), (3, Some(3)));
+    assert_eq!(it.next(), Some((k0, &30)));
+    assert_eq!(it.next(), Some((k2, &60)));
+    assert_eq!(it.next(), Some((k1_reused, &99)));
+    assert_eq!(it.next(), None);
+  }
+
+  #[test]
+  fn array_pool_preserves_fifo_order_across_slot_reuse_and_zero_cap() {
+    let mut zero: ArrayPool<u32, 0> = Pool::new();
+    assert!(zero.preserves_insertion_order());
+    assert!(zero.is_empty());
+    assert_eq!(zero.vacant_key(), Err(ArrayPoolFull));
+    assert_eq!(zero.insert(1), Err(ArrayPoolFull));
+    assert_eq!(zero.try_remove(0), None);
+    assert_eq!(zero.iter().next(), None);
+    assert_eq!(zero.iter_mut().next(), None);
+
+    let mut p: ArrayPool<u32, 3> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!((k0, k1, k2), (0, 1, 2));
+
+    // Remove head (0), then reuse slot 0 -> order must be [1, 2, 0].
+    assert_eq!(p.try_remove(k0), Some(10));
+    let k0_reused = p.insert(40).unwrap();
+    assert_eq!(k0_reused, 0);
+    let mut it = p.iter();
+    assert_eq!(it.next(), Some((1, &20)));
+    assert_eq!(it.next(), Some((2, &30)));
+    assert_eq!(it.next(), Some((0, &40)));
+    assert_eq!(it.next(), None);
+
+    // Remove tail (0), then head (1), leaving only 2, then drain to empty.
+    assert_eq!(p.try_remove(0), Some(40));
+    assert_eq!(p.try_remove(1), Some(20));
+    assert_eq!(p.iter().next(), Some((2, &30)));
+    assert_eq!(p.try_remove(2), Some(30));
+    assert!(p.is_empty());
+    assert_eq!(p.iter().next(), None);
+  }
+}
