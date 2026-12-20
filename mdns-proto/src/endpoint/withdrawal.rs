@@ -419,9 +419,10 @@ where
               w.next_at = [now, now];
             }
           }
-          if !has_v4 && !has_v6 {
-            continue;
-          }
+          // Rescan after clearing a retained-only family's debt so its earlier
+          // `next_at` cannot carry the other family ahead of an earlier-due
+          // sibling item.
+          continue;
         }
 
         // Choose which families receive this encoded datagram:
@@ -1205,10 +1206,7 @@ cfg_heap! {
     }
     let flush_aaaa_v4 = !retained_v4.iter().any(core::net::IpAddr::is_ipv6);
     let flush_aaaa_v6 = !retained_v6.iter().any(core::net::IpAddr::is_ipv6);
-    if v4_has_aaaa && flush_aaaa_v4 != flush_aaaa_v6 {
-      return false;
-    }
-    true
+    !(v4_has_aaaa && flush_aaaa_v4 != flush_aaaa_v6)
   }
 
   /// The RFC 6762 §10.1 goodbye budget each family owes for `owned`.

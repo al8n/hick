@@ -738,18 +738,21 @@ pub(crate) fn write_legacy_response(
   let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
   let mut truncated = false;
 
-  // Two-pass emission: pass 0 emits every RRset directly matching both `qname`
-  // and `qtype` (even when a host name overlaps a subtype or service-type
-  // owner); pass 1 emits the remaining supplementary RRsets. Each RRset uses
-  // an independent transactional checkpoint so 512-byte truncation rolls back
-  // only complete RRsets and sets `TC=1`.
+  // Two-pass emission: pass 0 (`want_direct = true`) emits every RRset directly
+  // matching both `qname` and `qtype` (even when a host name overlaps a subtype
+  // or service-type owner); pass 1 (`want_direct = false`) emits the remaining
+  // supplementary RRsets. Each RRset uses an independent transactional
+  // checkpoint so overflow rolls back cleanly to only complete RRsets.
+  // Per RFC 2181 §9 and RFC 6762 §18.5, set `TC=1` ONLY when a required
+  // (directly matching) RRset fails to fit; supplementary-only overflows roll
+  // back while leaving `TC=0`.
   for want_direct in [true, false] {
     if is_direct(records.service_type(), ResourceType::Ptr) == want_direct {
       match b.try_with_checkpoint(|scope| {
         scope.push_ptr_answer(records.service_type(), ttl, records.instance())
       }) {
         Ok(()) => emitted.ptr = true,
-        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
     }
@@ -780,7 +783,7 @@ pub(crate) fn write_legacy_response(
         )
       }) {
         Ok(()) => emitted.srv = true,
-        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
     }
@@ -790,7 +793,7 @@ pub(crate) fn write_legacy_response(
         scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)
       }) {
         Ok(()) => emitted.txt = true,
-        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
     }
@@ -805,7 +808,7 @@ pub(crate) fn write_legacy_response(
         Ok(())
       }) {
         Ok(()) => emitted.a.extend_from_slice(a_addrs),
-        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
     }
@@ -820,7 +823,7 @@ pub(crate) fn write_legacy_response(
         Ok(())
       }) {
         Ok(()) => emitted.aaaa.extend_from_slice(aaaa_addrs),
-        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
     }
@@ -832,7 +835,7 @@ pub(crate) fn write_legacy_response(
         if !is_direct(sub, ResourceType::Ptr) {
           match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
             Ok(()) => emitted_subtypes.push(sub.clone()),
-            Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+            Err(EncodeError::BufferTooSmall(_)) => {}
             Err(e) => return Err(e),
           }
         }

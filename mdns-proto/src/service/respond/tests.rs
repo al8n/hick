@@ -1397,8 +1397,8 @@ fn legacy_unicast_response_caps_at_512_rolls_back_rrsets_and_sets_tc() {
     );
     let reader = MessageReader::try_parse(&buf[..n]).unwrap();
     assert!(
-      reader.header().flags().is_truncated(),
-      "oversized legacy reply for {qtype} must set TC=1"
+      !reader.header().flags().is_truncated(),
+      "complete required answer for {qtype} must leave TC=0 when only supplementary records overflow"
     );
     let mut ptr_count = 0usize;
     let mut srv_count = 0usize;
@@ -1492,8 +1492,8 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
   assert!(n <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
   let reader = MessageReader::try_parse(&buf[..n]).unwrap();
   assert!(
-    reader.header().flags().is_truncated(),
-    "8 x 63-byte subtypes must truncate under 512B"
+    !reader.header().flags().is_truncated(),
+    "complete queried subtype PTR must leave TC=0 when only supplementary subtypes overflow"
   );
   let mut wire_sub_ptrs = std::vec::Vec::new();
   for rr in reader.answers() {
@@ -1576,7 +1576,10 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
   .unwrap();
   assert!(n_host <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
   let host_reader = MessageReader::try_parse(&buf[..n_host]).unwrap();
-  assert!(host_reader.header().flags().is_truncated());
+  assert!(
+    !host_reader.header().flags().is_truncated(),
+    "complete host ANY answer must leave TC=0 when only supplementary TXT overflows"
+  );
   assert!(
     host_reader
       .answers()
@@ -1599,7 +1602,10 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
   .unwrap();
   assert!(n_inst <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
   let inst_reader = MessageReader::try_parse(&buf[..n_inst]).unwrap();
-  assert!(inst_reader.header().flags().is_truncated());
+  assert!(
+    !inst_reader.header().flags().is_truncated(),
+    "complete instance ANY answer (SRV + TXT) must leave TC=0 when only supplementary records overflow"
+  );
   assert!(
     inst_reader.answers().any(|r| r.rtype() == ResourceType::Srv),
     "instance ANY query must include SRV"
@@ -1675,4 +1681,70 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     26
   );
   assert_eq!(emitted_st.a_slice().len(), 26);
+
+  // (6) RFC 2181 §9 / RFC 6762 §18.5 TC semantics with oversized TXT
+  // (2 x 255 bytes = 512 bytes of TXT RDATA alone, so TXT never fits in 512B):
+  // - Direct IN A query: complete A fits, supplementary TXT rolls back -> TC=0.
+  // - Direct IN TXT query: required TXT fails to fit -> TC=1.
+  // - Direct instance ANY query: SRV fits, required TXT fails to fit -> TC=1.
+  let mut big_txt_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("big._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  big_txt_recs.add_a(Ipv4Addr::new(192, 0, 2, 55));
+  big_txt_recs.add_txt_segment(std::vec![b'a'; 255]);
+  big_txt_recs.add_txt_segment(std::vec![b'b'; 255]);
+
+  let (n_a, emitted_a) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6661,
+    big_txt_recs.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_a = MessageReader::try_parse(&buf[..n_a]).unwrap();
+  assert!(
+    !r_a.header().flags().is_truncated(),
+    "complete IN A answer must leave TC=0 when oversized supplementary TXT rolls back"
+  );
+  assert_eq!(emitted_a.a_slice(), &[Ipv4Addr::new(192, 0, 2, 55)]);
+  assert!(!emitted_a.txt());
+
+  let (n_txt, emitted_txt) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6662,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_txt = MessageReader::try_parse(&buf[..n_txt]).unwrap();
+  assert!(
+    r_txt.header().flags().is_truncated(),
+    "direct IN TXT query whose required TXT overflows 512B must set TC=1"
+  );
+  assert!(!emitted_txt.txt());
+
+  let (n_any, emitted_any) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6663,
+    big_txt_recs.instance(),
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_any = MessageReader::try_parse(&buf[..n_any]).unwrap();
+  assert!(
+    r_any.header().flags().is_truncated(),
+    "direct instance ANY query whose required TXT overflows 512B must set TC=1"
+  );
+  assert!(emitted_any.srv());
+  assert!(!emitted_any.txt());
 }
