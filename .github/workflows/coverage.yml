@@ -4,17 +4,17 @@ on:
   push:
     branches: [main, refactor/sansio]
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   pull_request:
     paths-ignore:
-      - "**.md"
       - "COPYRIGHT"
       - "LICENSE*"
-      - "**.txt"
+      - "README.md"
+      - "**/CHANGELOG.md"
       - "art/**"
   workflow_dispatch:
 
@@ -40,15 +40,17 @@ jobs:
         include:
           # The Linux leg is the hard gate: it builds the platform-agnostic bulk
           # plus the Linux socket paths, and must stay >= 90% line coverage.
+          # `xtask` is a CI helper binary tested directly in `ci.yml` (`check`),
+          # not a shipped library crate, so exclude it from library coverage.
           - os: ubuntu-latest
             gate: "--fail-under-lines 90"
-            exclude: ""
+            exclude: "--exclude xtask"
           # macOS / Windows add their platform-specific lines to the merge but do
           # not hard-gate: merging surfaces cfg'd-out code that a single host can
           # never count, so the per-OS number is not directly comparable to 90%.
           - os: macos-latest
             gate: ""
-            exclude: ""
+            exclude: "--exclude xtask"
           # The bare-metal crates (hick-smoltcp, hick-embassy) and the hick facade
           # (whose embassy + defmt features pull them in) reference embassy-time,
           # critical-section, and defmt symbols whose providers only exist on an
@@ -60,7 +62,7 @@ jobs:
           # legs, so skip all three here.
           - os: windows-latest
             gate: ""
-            exclude: "--exclude hick --exclude hick-smoltcp --exclude hick-embassy"
+            exclude: "--exclude xtask --exclude hick --exclude hick-smoltcp --exclude hick-embassy"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

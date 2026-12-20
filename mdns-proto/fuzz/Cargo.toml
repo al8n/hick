@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mdns-proto = { path = "..", features = ["std", "slab"] }
+rand = { version = "0.10", default-features = false, features = ["std_rng"] }
 
 [[bin]]
 name = "parse_message"
@@ -21,6 +22,20 @@ bench = false
 [[bin]]
 name = "parse_name"
 path = "fuzz_targets/parse_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip_builder"
+path = "fuzz_targets/roundtrip_builder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "endpoint_handle"
+path = "fuzz_targets/endpoint_handle.rs"
 test = false
 doc = false
 bench = false
