@@ -746,16 +746,6 @@ pub(crate) fn write_legacy_response(
   };
 
   let subtypes = records.subtype_names();
-  let mut distinct_subtypes = 0usize;
-  for (idx, sub) in subtypes.iter().enumerate() {
-    if !subtypes
-      .get(..idx)
-      .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
-    {
-      distinct_subtypes = distinct_subtypes.saturating_add(1);
-    }
-  }
-
   let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
   let mut truncated = false;
 
@@ -780,19 +770,20 @@ pub(crate) fn write_legacy_response(
 
     if want_direct {
       // Directly queried subtype PTRs belong ahead of supplementary records.
-      for (idx, sub) in subtypes.iter().enumerate() {
-        if subtypes
-          .get(..idx)
-          .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
+      // Deduplicate against `emitted_subtypes` (bounded by the 512-byte cap).
+      for sub in subtypes {
+        if !is_direct(sub, ResourceType::Ptr)
+          || emitted_subtypes.iter().any(|seen| seen.same_owner(sub))
         {
           continue;
         }
-        if is_direct(sub, ResourceType::Ptr) {
-          match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
-            Ok(()) => emitted_subtypes.push(sub.clone()),
-            Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-            Err(e) => return Err(e),
+        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+          Ok(()) => emitted_subtypes.push(sub.clone()),
+          Err(EncodeError::BufferTooSmall(_)) => {
+            truncated = true;
+            break;
           }
+          Err(e) => return Err(e),
         }
       }
     }
@@ -828,23 +819,19 @@ pub(crate) fn write_legacy_response(
     let a_addrs = records.a_addrs_slice();
     if !a_addrs.is_empty() && is_direct(records.host(), ResourceType::A) == want_direct {
       // Emit the complete distinct A RRset atomically (RFC 2181 §9),
-      // deduplicating repeated addresses by wire identity.
+      // deduplicating repeated addresses against the 512B-bounded committed set.
+      let mut committed_a: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
       match b.try_with_checkpoint(|scope| {
-        for (idx, a) in a_addrs.iter().enumerate() {
-          if a_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+        for a in a_addrs {
+          if committed_a.contains(a) {
             continue;
           }
           scope.push_a_answer(records.host(), ttl, *a, false)?;
+          committed_a.push(*a);
         }
         Ok(())
       }) {
-        Ok(()) => {
-          for (idx, a) in a_addrs.iter().enumerate() {
-            if !a_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
-              emitted.a.push(*a);
-            }
-          }
-        }
+        Ok(()) => emitted.a = committed_a,
         Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
@@ -854,24 +841,20 @@ pub(crate) fn write_legacy_response(
     if !aaaa_addrs.is_empty() && is_direct(records.host(), ResourceType::Aaaa) == want_direct {
       // Emit the complete distinct AAAA RRset atomically (RFC 2181 §9),
       // deduplicating repeated addresses (e.g. same link-local across multiple
-      // interface scopes) by wire identity while preserving scoped entries on
-      // `ServiceRecords`.
+      // interface scopes) against the 512B-bounded committed set while
+      // preserving original scoped entries on `ServiceRecords`.
+      let mut committed_aaaa: std::vec::Vec<Ipv6Addr> = std::vec::Vec::new();
       match b.try_with_checkpoint(|scope| {
-        for (idx, a) in aaaa_addrs.iter().enumerate() {
-          if aaaa_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+        for a in aaaa_addrs {
+          if committed_aaaa.contains(a) {
             continue;
           }
           scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
+          committed_aaaa.push(*a);
         }
         Ok(())
       }) {
-        Ok(()) => {
-          for (idx, a) in aaaa_addrs.iter().enumerate() {
-            if !aaaa_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
-              emitted.aaaa.push(*a);
-            }
-          }
-        }
+        Ok(()) => emitted.aaaa = committed_aaaa,
         Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
@@ -880,19 +863,16 @@ pub(crate) fn write_legacy_response(
     if !want_direct {
       // Supplementary subtype PTRs come after core resolution records so many
       // unrelated subtypes cannot starve SRV/TXT/A/AAAA under the 512-byte cap.
-      for (idx, sub) in subtypes.iter().enumerate() {
-        if subtypes
-          .get(..idx)
-          .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
+      for sub in subtypes {
+        if is_direct(sub, ResourceType::Ptr)
+          || emitted_subtypes.iter().any(|seen| seen.same_owner(sub))
         {
           continue;
         }
-        if !is_direct(sub, ResourceType::Ptr) {
-          match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
-            Ok(()) => emitted_subtypes.push(sub.clone()),
-            Err(EncodeError::BufferTooSmall(_)) => {}
-            Err(e) => return Err(e),
-          }
+        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+          Ok(()) => emitted_subtypes.push(sub.clone()),
+          Err(EncodeError::BufferTooSmall(_)) => {}
+          Err(e) => return Err(e),
         }
       }
     }
@@ -900,7 +880,7 @@ pub(crate) fn write_legacy_response(
 
   emitted.subtypes = if emitted_subtypes.is_empty() {
     EmittedSubtypes::None
-  } else if emitted_subtypes.len() == distinct_subtypes && distinct_subtypes == subtypes.len() {
+  } else if emitted_subtypes.len() == subtypes.len() {
     EmittedSubtypes::All
   } else {
     EmittedSubtypes::Subset(emitted_subtypes)
@@ -1011,18 +991,20 @@ fn push_goodbye_records<const COMP_N: usize>(
   }
   // RFC 6763 §7.1 subtype PTRs are instance-associated (target = instance), so
   // they are withdrawn with the instance records (TTL 0, shared → no flush bit).
-  match subtypes {
-    EmittedSubtypes::None => {}
-    EmittedSubtypes::All => {
-      for sub in records.subtype_names() {
-        b.push_ptr_answer(sub, 0, records.instance())?;
-      }
+  // Deduplicate by owner name so repeated configured subtypes under `All`
+  // encode identically to a deduplicated `Subset` and fit in a 512B buffer.
+  let sub_slice: &[crate::Name] = match subtypes {
+    EmittedSubtypes::None => &[],
+    EmittedSubtypes::All => records.subtype_names(),
+    EmittedSubtypes::Subset(names) => names.as_slice(),
+  };
+  let mut emitted_subtypes: std::vec::Vec<&crate::Name> = std::vec::Vec::new();
+  for sub in sub_slice {
+    if emitted_subtypes.iter().any(|seen| seen.same_owner(sub)) {
+      continue;
     }
-    EmittedSubtypes::Subset(names) => {
-      for sub in names {
-        b.push_ptr_answer(sub, 0, records.instance())?;
-      }
-    }
+    b.push_ptr_answer(sub, 0, records.instance())?;
+    emitted_subtypes.push(sub);
   }
   for a in a_addrs {
     b.push_a_answer(records.host(), 0, a, flush_a)?;

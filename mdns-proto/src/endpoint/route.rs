@@ -944,7 +944,8 @@ where
               // of one type emitting the identical meta-PTR is benign (receivers
               // dedup the identical RR); true per-type dedup would require
               // state-aware, cross-service handling at the driver layer.
-              || is_meta_query_name(&qname)))
+              || (is_meta_query_name(&qname)
+                && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any))))
             {
               found = Some((
                 key,

@@ -1883,4 +1883,37 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     })
     .count();
   assert_eq!(sub_count, 1);
+
+  // (9) Many distinct configured subtypes (256): an unrelated host A query
+  // emits the complete A answer with TC=0 and tracks only the bounded distinct
+  // supplementary subtype subset without scanning quadratically.
+  let mut many_subs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  many_subs.add_a(Ipv4Addr::new(192, 0, 2, 77));
+  for i in 0u16..256 {
+    let label = std::format!("_s{i}");
+    many_subs.add_subtype(&label).unwrap();
+  }
+  let (n_many, emitted_many) = super::write_legacy_response(
+    &many_subs,
+    0x7773,
+    many_subs.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_many <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let r_many = MessageReader::try_parse(&buf[..n_many]).unwrap();
+  assert!(!r_many.header().flags().is_truncated());
+  assert_eq!(emitted_many.a_slice(), &[Ipv4Addr::new(192, 0, 2, 77)]);
+  assert!(matches!(
+    emitted_many.emitted_subtypes(),
+    super::EmittedSubtypes::Subset(v) if !v.is_empty() && v.len() < 256
+  ));
 }

@@ -16281,3 +16281,121 @@ fn persistent_ipv4_wouldblock_with_25ms_polls_does_not_starve_ipv6_goodbye() {
     "IPv6 must finish its full goodbye budget before the ceiling despite 25 ms IPv4 WouldBlock retries"
   );
 }
+
+#[test]
+fn mixed_all_and_subset_duplicate_subtypes_fit_in_512b_goodbye() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("dup._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  for _ in 0..40 {
+    recs.add_subtype("_a").unwrap();
+  }
+  let sub_a = recs.subtype_names()[0].clone();
+
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // With 40 duplicate configured subtypes, deduplication inside write_goodbye
+  // must keep the shared dual-stack goodbye well inside a 512-byte buffer.
+  let mut buf = [0u8; 512];
+  let tx = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("deduplicated All/Subset goodbye must fit in 512 bytes");
+  assert!(tx.debt().v4_owed() && tx.debt().v6_owed());
+  let r = MessageReader::try_parse(&buf[..tx.len()]).unwrap();
+  let owners: std::vec::Vec<_> = r
+    .answers()
+    .map(|rr| {
+      assert_eq!(rr.ttl(), 0);
+      Name::from_wire_labels(rr.name().labels()).unwrap()
+    })
+    .collect();
+  assert_eq!(owners.len(), 1);
+  assert!(owners[0].same_owner(&sub_a));
+}
+
+#[test]
+fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+
+  let non_owner_recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    Name::try_from_str("Normal._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("normal.local.").unwrap(),
+    631,
+    120,
+  );
+  let _non_owner = e
+    .try_register_service(ServiceSpec::new(non_owner_recs), now)
+    .unwrap();
+
+  let mut overlap_recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("Overlap._http._tcp.local.").unwrap(),
+    meta.clone(),
+    80,
+    120,
+  );
+  overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, 42));
+  let overlap = e
+    .try_register_service(ServiceSpec::new(overlap_recs), now)
+    .unwrap();
+
+  let mut pkt = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, Header::new().with_id(0x42).with_flags(Flags::new()))
+      .unwrap();
+  b.push_question(&meta, ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let len = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.5:40000".parse().unwrap();
+  let events = route_events(&mut e, now, Received::new(src, &pkt[..len], Provenance::Unknown));
+  let dispatched: std::vec::Vec<_> = events
+    .iter()
+    .filter_map(|ev| match ev {
+      TestRoute::ToService(d) if d.kind == DispatchedKind::Question => Some(d.handle),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    dispatched,
+    std::vec![overlap],
+    "A/IN query for _services._dns-sd._udp.local. must route only to the service owning that host"
+  );
+}

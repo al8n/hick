@@ -4224,20 +4224,24 @@ where
           return;
         }
         let src = sq.src();
+        let qname = sq.question().qname();
+        let qtype = sq.question().qtype();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
-        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>`. The reply
-        // advertises no instance records and latches no goodbye ownership, so it
-        // is fully independent of the normal response cycle below (§9).
-        // A 5353 querier is on the multicast group → schedule a jittered
-        // MULTICAST reply; a legacy (non-5353) resolver is NOT on the group, so
-        // it gets a UNICAST meta echo instead.
-        if crate::endpoint::is_meta_query_name(&sq.question().qname()) {
+        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>` only when
+        // QTYPE asks for PTR or ANY. A non-PTR/non-ANY question for the meta
+        // name falls through to ordinary owner matching so an overlapping
+        // owner is answered normally and non-owners remain silent.
+        if crate::endpoint::is_meta_query_name(&qname)
+          && matches!(
+            qtype,
+            crate::wire::ResourceType::Ptr | crate::wire::ResourceType::Any
+          )
+        {
           if src.port() != crate::constants::MDNS_PORT {
             if self.pending_legacy.len() < MAX_LEGACY_RESPONSES
               && let Ok(meta) = crate::Name::try_from_str(crate::endpoint::DNS_SD_META_QUERY_NAME)
             {
               let query_id = sq.query_id();
-              let qtype = sq.question().qtype();
               let dup = self
                 .pending_legacy
                 .iter()
@@ -4282,6 +4286,25 @@ where
           }
           return;
         }
+        // Only answer questions targeting an owner name this service actually
+        // publishes (also ensures non-PTR/non-ANY meta-name queries remain
+        // silent for non-owners).
+        let matched_owner = if crate::endpoint::names_match(self.records.service_type(), &qname) {
+          Some(self.records.service_type())
+        } else if crate::endpoint::names_match(self.records.instance(), &qname) {
+          Some(self.records.instance())
+        } else if crate::endpoint::names_match(self.records.host(), &qname) {
+          Some(self.records.host())
+        } else {
+          self
+            .records
+            .subtype_names()
+            .iter()
+            .find(|s| crate::endpoint::names_match(s, &qname))
+        };
+        let Some(matched_owner) = matched_owner else {
+          return;
+        };
         // RFC 6762 §6.7 legacy unicast. A querier whose source port
         // is not 5353 is a non-mDNS resolver — NOT joined to the multicast
         // group, so a multicast response never reaches it. Queue a direct,
@@ -4290,51 +4313,27 @@ where
         // cycle below, and one entry per distinct querier.
         if src.port() != crate::constants::MDNS_PORT {
           if self.pending_legacy.len() < MAX_LEGACY_RESPONSES {
-            let qname = sq.question().qname();
-            // Echo our matching name: case-insensitively equal to the
-            // querier's qname, but byte-correct since it is our own
-            // validated Name (avoids lossy NameRef→Name reconstruction).
-            let echo = if crate::endpoint::names_match(self.records.service_type(), &qname) {
-              Some(self.records.service_type().clone())
-            } else if crate::endpoint::names_match(self.records.instance(), &qname) {
-              Some(self.records.instance().clone())
-            } else if crate::endpoint::names_match(self.records.host(), &qname) {
-              Some(self.records.host().clone())
-            } else {
-              // a legacy subtype browse (`<sub>._sub.<type>`). Echo the
-              // matched subtype name — write_legacy_response emits the subtype
-              // PTR as part of the full record set, so the resolver gets it.
-              self
-                .records
-                .subtype_names()
-                .iter()
-                .find(|s| crate::endpoint::names_match(s, &qname))
-                .cloned()
-            };
-            if let Some(name) = echo {
-              let qtype = sq.question().qtype();
-              let query_id = sq.query_id();
-              // dedup on the FULL request key, not just `dst` — a
-              // resolver reuses one socket for distinct transactions (A+AAAA,
-              // different query IDs), and each must get its own ID-echoing
-              // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
-              let dup = self.pending_legacy.iter().any(|l| {
-                l.dst == src
-                  && l.query_id == query_id
-                  && l.qtype == qtype
-                  && l.qclass == qclass
-                  && l.name == name
+            let query_id = sq.query_id();
+            // dedup on the FULL request key, not just `dst` — a
+            // resolver reuses one socket for distinct transactions (A+AAAA,
+            // different query IDs), and each must get its own ID-echoing
+            // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
+            let dup = self.pending_legacy.iter().any(|l| {
+              l.dst == src
+                && l.query_id == query_id
+                && l.qtype == qtype
+                && l.qclass == qclass
+                && l.name == *matched_owner
+            });
+            if !dup {
+              self.pending_legacy.push(LegacyResp {
+                dst: src,
+                query_id,
+                name: matched_owner.clone(),
+                qtype,
+                qclass,
+                is_meta: false,
               });
-              if !dup {
-                self.pending_legacy.push(LegacyResp {
-                  dst: src,
-                  query_id,
-                  name,
-                  qtype,
-                  qclass,
-                  is_meta: false,
-                });
-              }
             }
           }
           return;
