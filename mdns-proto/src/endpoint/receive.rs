@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Upper bound on retained per-packet cache-flush marker entries on [`Endpoint`].
+/// Covers normal mDNS datagrams without reallocating while releasing oversized
+/// burst scratch after a packet finishes.
+const MAX_RETAINED_FLUSH_MARKERS: usize = 64;
+
+/// Upper bound on retained canonical owner-name bytes backing
+/// [`Endpoint::flushed_scratch`].
+const MAX_RETAINED_FLUSH_NAME_BYTES: usize = 4096;
+
 impl<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS>
 where
   I: Instant,
@@ -480,6 +489,16 @@ where
             }
           },
         );
+      }
+      // Clear and cap retained scratch so a single burst datagram with many
+      // compressed names does not pin large heap buffers permanently.
+      self.flushed_scratch.clear();
+      self.flushed_names.clear();
+      if self.flushed_scratch.capacity() > MAX_RETAINED_FLUSH_MARKERS {
+        self.flushed_scratch.shrink_to(MAX_RETAINED_FLUSH_MARKERS);
+      }
+      if self.flushed_names.capacity() > MAX_RETAINED_FLUSH_NAME_BYTES {
+        self.flushed_names.shrink_to(MAX_RETAINED_FLUSH_NAME_BYTES);
       }
     }
 

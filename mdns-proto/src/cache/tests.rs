@@ -971,3 +971,345 @@ fn cache_try_insert_ignores_opt_without_evicting() {
   assert_eq!(c.len(), 1, "existing cache entry must not be evicted by OPT");
   assert!(c.contains(&host, ResourceType::A, ResourceClass::In));
 }
+
+#[test]
+fn sweep_expired_removes_in_forward_pool_order_preserving_eviction_tiebreak() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(2);
+  let t0 = Instant::now();
+
+  let a = Name::try_from_str("a.local.").unwrap();
+  let b = Name::try_from_str("b.local.").unwrap();
+  let x = Name::try_from_str("x.local.").unwrap();
+  let y = Name::try_from_str("y.local.").unwrap();
+  let z = Name::try_from_str("z.local.").unwrap();
+
+  let ka = c
+    .try_insert(
+      a,
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![1],
+      Duration::from_secs(1),
+      t0,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  let kb = c
+    .try_insert(
+      b,
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![2],
+      Duration::from_secs(1),
+      t0,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  assert_eq!((ka, kb), (0, 1));
+
+  // Forward removal removes key 0 then key 1, so slab's LIFO free-list hands
+  // out key 1 then key 0 on the next two inserts (matching pre-index order).
+  let t1 = t0 + Duration::from_secs(2);
+  assert_eq!(c.sweep_expired(t1), 2);
+
+  let kx = c
+    .try_insert(
+      x.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![3],
+      Duration::from_secs(30),
+      t1,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  let ky = c
+    .try_insert(
+      y.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![4],
+      Duration::from_secs(30),
+      t1,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  assert_eq!((kx, ky), (1, 0));
+
+  // Equal deadlines tie-break by lowest pool iteration key (key 0 = y.local.).
+  c.try_insert(
+    z.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![5],
+    Duration::from_secs(30),
+    t1,
+    false,
+  )
+  .unwrap();
+  assert!(c.contains(&x, ResourceType::A, ResourceClass::In));
+  assert!(!c.contains(&y, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&z, ResourceType::A, ResourceClass::In));
+}
+
+#[test]
+fn bounded_insert_retries_reactively_when_insert_fails_despite_vacant_key() {
+  #[derive(Debug)]
+  struct GrowLimitReached;
+
+  impl core::fmt::Display for GrowLimitReached {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("grow limit reached")
+    }
+  }
+
+  impl core::error::Error for GrowLimitReached {}
+
+  struct GrowFailPool<T> {
+    inner: slab::Slab<T>,
+  }
+
+  impl<T> Pool<T> for GrowFailPool<T> {
+    type Error = GrowLimitReached;
+    type Iter<'a>
+      = slab::Iter<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+    type IterMut<'a>
+      = slab::IterMut<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: slab::Slab::new(),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: slab::Slab::with_capacity(capacity),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      // Simulates a growable fallible pool that predicts a vacant slot yet can
+      // still fail inside `insert` when memory/capacity is exhausted.
+      Ok(self.inner.vacant_key())
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&T> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut T> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: T) -> Result<usize, Self::Error> {
+      if self.inner.len() >= 2 {
+        return Err(GrowLimitReached);
+      }
+      Ok(self.inner.insert(value))
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<T> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+  }
+
+  let mut c: Cache<Instant, GrowFailPool<CacheEntry<Instant>>> = Cache::with_max_entries(10);
+  let now = Instant::now();
+  let early = Name::try_from_str("early.local.").unwrap();
+  let late = Name::try_from_str("late.local.").unwrap();
+  let fresh = Name::try_from_str("fresh.local.").unwrap();
+  let fresh2 = Name::try_from_str("fresh2.local.").unwrap();
+
+  c.try_insert(
+    early.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![1],
+    Duration::from_secs(10),
+    now,
+    false,
+  )
+  .unwrap();
+  c.try_insert(
+    late.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![2],
+    Duration::from_secs(60),
+    now,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 2);
+
+  // `try_insert`: pool fails at len==2 even though `vacant_key()` succeeded;
+  // reactive eviction must drop `early.local.` and retry once.
+  assert!(
+    c.try_insert(
+      fresh.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![3],
+      Duration::from_secs(30),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 2);
+  assert!(!c.contains(&early, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&late, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&fresh, ResourceType::A, ResourceClass::In));
+
+  // `try_insert_ref`: same reactive eviction + retry path must drop `fresh.local.`.
+  assert!(
+    c.try_insert_ref(
+      "fresh2.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[4],
+      Duration::from_secs(45),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 2);
+  assert!(!c.contains(&fresh, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&late, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&fresh2, ResourceType::A, ResourceClass::In));
+}
+
+#[test]
+fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
+  let check_parity = |idx: &CacheIndex, model: &[(u64, usize)]| {
+    assert_eq!(idx.len, model.len());
+    for h in [0u64, 1, 2, 14, 15, 14 + 16, 15 + 16, 15 + 32] {
+      let mut got = std::vec::Vec::new();
+      idx.for_each_key(h, |k| got.push(k));
+      got.sort_unstable();
+      let mut want: std::vec::Vec<usize> = model
+        .iter()
+        .filter_map(|&(mh, mk)| (mh == h).then_some(mk))
+        .collect();
+      want.sort_unstable();
+      assert_eq!(got, want, "retain mismatch for hash {h:#x}");
+    }
+  };
+
+  let pairs: [(u64, usize); 11] = [
+    (15, 100),
+    (15, 101),
+    (15, 102),
+    (15 + 16, 200),
+    (15 + 32, 201),
+    (0, 300),
+    (0, 301),
+    (14, 400),
+    (14 + 16, 401),
+    (1, 500),
+    (2, 600),
+  ];
+  for mask in [0u16, 0x0001, 0x0555, 0x02AA, 0x0401, 0x07FF] {
+    let mut idx = CacheIndex::new();
+    let mut model = std::vec::Vec::new();
+    for &(h, k) in &pairs {
+      idx.insert(h, k);
+      model.push((h, k));
+    }
+    let keep_set: std::vec::Vec<usize> = pairs
+      .iter()
+      .enumerate()
+      .filter_map(|(i, &(_, k))| ((mask >> i) & 1 == 1).then_some(k))
+      .collect();
+    idx.retain(|k| keep_set.contains(&k));
+    model.retain(|&(_, k)| keep_set.contains(&k));
+    check_parity(&idx, &model);
+  }
+
+  // 1024 same-owner IN PTR records sharing one hash bucket: partial sweeps of
+  // 512 and 511 entries exercise the O(cap) bulk compaction path cleanly.
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(1024);
+  let base = Instant::now();
+  let owner = Name::try_from_str("_http._tcp.local.").unwrap();
+  for i in 0u16..1024 {
+    let ttl = if i < 512 {
+      Duration::from_secs(10)
+    } else if i < 1023 {
+      Duration::from_secs(20)
+    } else {
+      Duration::from_secs(60)
+    };
+    let rdata = i.to_be_bytes();
+    c.try_insert_ref(
+      owner.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      ttl,
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  assert_eq!(c.len(), 1024);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1024);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(15)), 512);
+  assert_eq!(c.len(), 512);
+  assert_eq!(c.index.len, 512);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 512);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(25)), 511);
+  assert_eq!(c.len(), 1);
+  assert_eq!(c.index.len, 1);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1);
+
+  // The sole surviving record (1023) still deduplicates in place.
+  let survivor_rdata = 1023u16.to_be_bytes();
+  c.try_insert_ref(
+    owner.as_str(),
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &survivor_rdata,
+    Duration::from_secs(60),
+    base + Duration::from_secs(25),
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+  assert_eq!(c.index.len, 1);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(100)), 1);
+  assert!(c.is_empty());
+  assert_eq!(c.index.len, 0);
+}

@@ -8,7 +8,7 @@
 use crate::{
   backend::{RdataBuf, rdata_from_slice},
   error::{BufferTooShortDetail, CanonicalRdataError, ParseError},
-  wire::{CanonicalRdataForm, Ref},
+  wire::{CanonicalRdataForm, Ref, ResourceType},
 };
 
 /// Stack buffer size covering every typical mDNS record (A/AAAA/PTR/SRV/TXT/NSEC)
@@ -40,14 +40,44 @@ pub(crate) fn write_canonical_rdata(
   with_canonical_rdata(record, form, |bytes| out.extend_from_slice(bytes))
 }
 
+/// Returns `true` when `raw` is a sequence of well-formed DNS
+/// `<character-string>` segments (`<len><bytes>...`) terminating cleanly at
+/// `raw.len()`.
+fn is_valid_txt_wire(raw: &[u8]) -> bool {
+  let mut pos = 0usize;
+  while let Some(&seg_len) = raw.get(pos) {
+    let Some(next) = pos
+      .checked_add(1)
+      .and_then(|p| p.checked_add(usize::from(seg_len)))
+    else {
+      return false;
+    };
+    if next > raw.len() {
+      return false;
+    }
+    pos = next;
+  }
+  pos == raw.len()
+}
+
 /// Expands `record`'s canonical RDATA under `form` into a stack buffer (or a
 /// temporary heap buffer only when it exceeds [`STACK_CAP`]) and passes the
 /// resulting slice to `f`.
+///
+/// Valid non-empty `TXT` records contain no embedded domain names and are not
+/// case-folded under any canonical form, so they borrow `record.rdata()`
+/// directly with zero stack copy and zero heap allocation regardless of length.
 pub(crate) fn with_canonical_rdata<R>(
   record: &Ref<'_>,
   form: CanonicalRdataForm,
   f: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, ParseError> {
+  if record.rtype() == ResourceType::Txt {
+    let raw = record.rdata();
+    if !raw.is_empty() && is_valid_txt_wire(raw) {
+      return Ok(f(raw));
+    }
+  }
   let mut stack = [0u8; STACK_CAP];
   match record.write_canonical_rdata_into(form, &mut stack) {
     Ok(n) => Ok(f(stack.get(..n).unwrap_or(&[]))),

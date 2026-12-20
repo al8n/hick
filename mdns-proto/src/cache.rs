@@ -96,6 +96,16 @@ const DEFAULT_MAX_ENTRIES: usize = 1024;
 /// Minimum power-of-two slot table capacity for [`CacheIndex`].
 const MIN_INDEX_CAP: usize = 16;
 
+/// Minimum expired-entry count in a partial sweep before [`Cache::sweep_expired`]
+/// compacts [`CacheIndex`] in one `O(cap)` bulk pass instead of per-key backward
+/// shifts, avoiding `O(k * L)` work on large shared-hash RRset clusters.
+const BULK_RETAIN_THRESHOLD: usize = 8;
+
+/// Upper bound on retained capacity for [`Cache::scratch_keys`] after a sweep or
+/// cache-flush clamp, matching the default cache cap so normal caches never
+/// reallocate while custom huge-cap bursts release temporary scratch.
+const MAX_RETAINED_SCRATCH_KEYS: usize = DEFAULT_MAX_ENTRIES;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum IndexSlot {
   Empty,
@@ -261,6 +271,91 @@ impl CacheIndex {
   fn clear(&mut self) {
     self.slots.fill(IndexSlot::Empty);
     self.len = 0;
+  }
+
+  /// Removes every slot for which `keep(key)` is `false` and compacts surviving
+  /// probe clusters in place in `O(cap)` time without allocating.
+  fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+    let cap = self.slots.len();
+    if cap == 0 || self.len == 0 {
+      return;
+    }
+    // Load factor stays <= 75%, so at least one slot is already `Empty` before
+    // deletions. Because no original cluster crosses `orig_empty`, linearizing
+    // slot ranks starting at `(orig_empty + 1) & mask` removes wrap-around and
+    // ensures `home_rank <= pos_rank` for every surviving entry.
+    let Some(orig_empty) = self
+      .slots
+      .iter()
+      .position(|s| matches!(*s, IndexSlot::Empty))
+    else {
+      return;
+    };
+
+    for slot in &mut self.slots {
+      if let IndexSlot::Occupied { key, .. } = *slot
+        && !keep(key)
+      {
+        *slot = IndexSlot::Empty;
+        self.len = self.len.saturating_sub(1);
+      }
+    }
+    if self.len == 0 {
+      return;
+    }
+
+    let mask = cap.wrapping_sub(1);
+    let base = orig_empty.wrapping_add(1) & mask;
+    let mut run_start = 0usize;
+    let mut run_end = 0usize;
+
+    for pos_rank in 0..cap.saturating_sub(1) {
+      let pos_idx = base.wrapping_add(pos_rank) & mask;
+      let Some(IndexSlot::Occupied { hash, key }) = self.slots.get(pos_idx).copied() else {
+        continue;
+      };
+      let home_idx = Self::home_slot(hash, mask);
+      let home_rank = home_idx.wrapping_sub(base) & mask;
+      if home_rank > pos_rank {
+        continue;
+      }
+      // Every slot in `[run_start, run_end)` is guaranteed `Occupied` and
+      // `run_end <= pos_rank`, so a probe starting inside that run jumps
+      // directly to `run_end` in O(1).
+      let mut dst_rank = if (run_start..run_end).contains(&home_rank) {
+        run_end
+      } else {
+        home_rank
+      };
+      while dst_rank < pos_rank {
+        let dst_idx = base.wrapping_add(dst_rank) & mask;
+        if matches!(self.slots.get(dst_idx), Some(IndexSlot::Empty)) {
+          break;
+        }
+        dst_rank = dst_rank.saturating_add(1);
+      }
+      if dst_rank < pos_rank {
+        let dst_idx = base.wrapping_add(dst_rank) & mask;
+        if let Some(dst) = self.slots.get_mut(dst_idx) {
+          *dst = IndexSlot::Occupied { hash, key };
+        }
+        if let Some(src) = self.slots.get_mut(pos_idx) {
+          *src = IndexSlot::Empty;
+        }
+      }
+      let new_start = home_rank;
+      let new_end = dst_rank.saturating_add(1);
+      if run_start == run_end {
+        run_start = new_start;
+        run_end = new_end;
+      } else if new_start <= run_end && new_end >= run_start {
+        run_start = run_start.min(new_start);
+        run_end = run_end.max(new_end);
+      } else if new_end.saturating_sub(new_start) > run_end.saturating_sub(run_start) {
+        run_start = new_start;
+        run_end = new_end;
+      }
+    }
   }
 
   fn find_key(&self, hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
@@ -463,7 +558,18 @@ where
     ) {
       LookupOutcome::Done(res) => Ok(res),
       LookupOutcome::Insert { hash, expires_at } => {
-        self.insert_fresh(hash, CacheEntry::new(name, rtype, rclass, rdata, expires_at, now))
+        let name_ref = &name;
+        let rdata_ref = &rdata;
+        self.insert_fresh(hash, rtype, expires_at, || {
+          CacheEntry::new(
+            name_ref.clone(),
+            rtype,
+            rclass,
+            rdata_ref.clone(),
+            expires_at,
+            now,
+          )
+        })
       }
     }
   }
@@ -497,14 +603,16 @@ where
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {
       LookupOutcome::Done(res) => Ok(res),
-      LookupOutcome::Insert { hash, expires_at } => {
-        let owned_name = Name::from_canonical_str(name);
-        let owned_rdata = crate::backend::rdata_from_slice(rdata);
-        self.insert_fresh(
-          hash,
-          CacheEntry::new(owned_name, rtype, rclass, owned_rdata, expires_at, now),
+      LookupOutcome::Insert { hash, expires_at } => self.insert_fresh(hash, rtype, expires_at, || {
+        CacheEntry::new(
+          Name::from_canonical_str(name),
+          rtype,
+          rclass,
+          crate::backend::rdata_from_slice(rdata),
+          expires_at,
+          now,
         )
-      }
+      }),
     }
   }
 
@@ -573,11 +681,14 @@ where
         }
       });
       let mut any_clamped = false;
-      while let Some(key) = self.scratch_keys.pop() {
+      for key in self.scratch_keys.drain(..) {
         if let Some(entry) = self.entries.get_mut(key) {
           entry.expires_at = deadline;
           any_clamped = true;
         }
+      }
+      if self.scratch_keys.capacity() > MAX_RETAINED_SCRATCH_KEYS {
+        self.scratch_keys.shrink_to(MAX_RETAINED_SCRATCH_KEYS);
       }
       if any_clamped {
         self.note_min_expiry_lower_bound(deadline);
@@ -623,10 +734,15 @@ where
     LookupOutcome::Insert { hash, expires_at }
   }
 
-  fn insert_fresh(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<Option<usize>, P::Error> {
-    let rtype = entry.rtype();
+  fn insert_fresh(
+    &mut self,
+    hash: u64,
+    rtype: ResourceType,
+    expires_at: I,
+    make_entry: impl FnMut() -> CacheEntry<I>,
+  ) -> Result<Option<usize>, P::Error> {
     let _ = rtype;
-    let result = self.bounded_insert(hash, entry).map(Some);
+    let result = self.bounded_insert(hash, expires_at, make_entry).map(Some);
     if result.is_ok() {
       trace!(
         target: "mdns_proto::cache",
@@ -688,25 +804,33 @@ where
     }
   }
 
-  /// Insert `entry` into the backing pool while respecting `max_entries`
-  /// without cloning `entry`.
+  /// Insert an entry produced by `make_entry` into the backing pool while
+  /// respecting `max_entries`.
   ///
   /// Algorithm:
   /// 1. Proactive eviction: if the pool is at or above `max_entries`, evict the
   ///    soonest-expiring entry BEFORE inserting.
-  /// 2. Reactive eviction: if a fixed-capacity pool still has no vacant slot
-  ///    (capacity below `max_entries`), evict the soonest-expiring entry once
-  ///    before moving `entry` into the pool.
-  /// 3. Insert into the pool and secondary index and update `min_expiry`.
-  fn bounded_insert(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<usize, P::Error> {
+  /// 2. Attempt the insert once (`make_entry` runs only once on the common path).
+  /// 3. Reactive eviction + single retry: if the pool returns an error (either a
+  ///    fixed-capacity pool or a growable fallible pool whose allocation fails at
+  ///    insertion time), evict the soonest-expiring entry and retry once.
+  /// 4. Record the new key in the secondary index and update `min_expiry`.
+  fn bounded_insert(
+    &mut self,
+    hash: u64,
+    expires_at: I,
+    mut make_entry: impl FnMut() -> CacheEntry<I>,
+  ) -> Result<usize, P::Error> {
     if self.entries.len() >= self.max_entries {
       self.evict_soonest(true);
     }
-    if self.entries.vacant_key().is_err() {
-      self.evict_soonest(false);
-    }
-    let expires_at = entry.expires_at();
-    let key = self.entries.insert(entry)?;
+    let key = match self.entries.insert(make_entry()) {
+      Ok(k) => k,
+      Err(_) => {
+        self.evict_soonest(false);
+        self.entries.insert(make_entry())?
+      }
+    };
     self.index.insert(hash, key);
     self.note_min_expiry_lower_bound(expires_at);
     Ok(key)
@@ -732,18 +856,27 @@ where
       }
     }
     let clearing_all = self.scratch_keys.len() == self.entries.len();
+    let bulk_retain = !clearing_all && self.scratch_keys.len() >= BULK_RETAIN_THRESHOLD;
     let mut removed = 0usize;
-    while let Some(key) = self.scratch_keys.pop() {
+    for key in self.scratch_keys.drain(..) {
       if let Some(entry) = self.entries.try_remove(key) {
         removed = removed.saturating_add(1);
-        if !clearing_all {
+        if !clearing_all && !bulk_retain {
           let h = hash_key(entry.name().as_str(), entry.rtype(), entry.rclass());
           self.index.remove(h, key);
         }
       }
     }
-    if clearing_all && removed > 0 {
-      self.index.clear();
+    if clearing_all && self.entries.is_empty() {
+      if removed > 0 {
+        self.index.clear();
+      }
+    } else if (bulk_retain || clearing_all) && removed > 0 {
+      let entries = &self.entries;
+      self.index.retain(|k| entries.get(k).is_some());
+    }
+    if self.scratch_keys.capacity() > MAX_RETAINED_SCRATCH_KEYS {
+      self.scratch_keys.shrink_to(MAX_RETAINED_SCRATCH_KEYS);
     }
     self.min_expiry = next_min;
     self.min_expiry_dirty = false;

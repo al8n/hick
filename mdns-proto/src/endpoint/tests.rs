@@ -16399,3 +16399,53 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
     "A/IN query for _services._dns-sd._udp.local. must route only to the service owning that host"
   );
 }
+
+#[test]
+fn handle_caps_retained_flush_scratch_after_burst_packet() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let suffix = std::format!(
+    "{}.{}.{}.local.",
+    "a".repeat(60),
+    "b".repeat(60),
+    "c".repeat(60)
+  );
+
+  let mut pkt = std::vec![0u8; 8192];
+  let header = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, header).unwrap();
+  for i in 0u8..100 {
+    let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
+    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, 2, i), true)
+      .unwrap();
+  }
+  let len = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.5:5353".parse().unwrap();
+  let _ = route_events(
+    &mut e,
+    now,
+    Received::new(src, &pkt[..len], Provenance::Unknown),
+  );
+
+  assert_eq!(e.cache.len(), 100);
+  assert!(e.flushed_scratch.is_empty());
+  assert!(e.flushed_names.is_empty());
+  assert!(
+    e.flushed_scratch.capacity() <= 64,
+    "flushed_scratch retained oversized capacity {}",
+    e.flushed_scratch.capacity()
+  );
+  assert!(
+    e.flushed_names.capacity() <= 4096,
+    "flushed_names retained oversized capacity {}",
+    e.flushed_names.capacity()
+  );
+}

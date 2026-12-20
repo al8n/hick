@@ -60,8 +60,8 @@ pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] = [
   ResourceType::Nsec,
 ];
 
-/// Stack scratch size covering every SRV (<= 261 B), NSEC (<= 319 B), and
-/// typical TXT canonical identity form without heap allocation.
+/// Stack scratch size covering every SRV (<= 261 B) and NSEC (<= 319 B)
+/// canonical identity form without heap allocation.
 const CANONICAL_FORM_STACK_CAP: usize = 512;
 
 /// Writes a DNS name in canonical lowercase wire form (length-prefixed labels
@@ -98,33 +98,6 @@ fn write_canonical_wire_name_into(name_str: &str, out: &mut [u8]) -> Option<usiz
   cursor.checked_add(1)
 }
 
-#[allow(single_use_lifetimes)]
-fn write_canonical_txt_into<'a>(
-  segments: impl Iterator<Item = &'a [u8]>,
-  out: &mut [u8],
-) -> Option<usize> {
-  let mut cursor = 0usize;
-  let mut wrote_any = false;
-  for seg in segments {
-    if seg.len() <= usize::from(u8::MAX) {
-      #[allow(clippy::cast_possible_truncation)]
-      {
-        *out.get_mut(cursor)? = seg.len() as u8;
-      }
-      cursor = cursor.checked_add(1)?;
-      let end = cursor.checked_add(seg.len())?;
-      out.get_mut(cursor..end)?.copy_from_slice(seg);
-      cursor = end;
-      wrote_any = true;
-    }
-  }
-  if !wrote_any {
-    *out.get_mut(cursor)? = 0;
-    cursor = cursor.checked_add(1)?;
-  }
-  Some(cursor)
-}
-
 /// Whether `rtype` belongs to [`INSTANCE_CANONICAL_RTYPES`] — i.e., whether a
 /// service emits any canonical instance-owned RRset of this type.
 pub(crate) const fn has_instance_canonical_form(rtype: ResourceType) -> bool {
@@ -156,13 +129,31 @@ fn matches_srv_form(records: &ServiceRecords, peer: &[u8]) -> bool {
 }
 
 fn matches_txt_form(records: &ServiceRecords, peer: &[u8]) -> bool {
-  let mut buf = [0u8; CANONICAL_FORM_STACK_CAP];
-  if let Some(len) = write_canonical_txt_into(records.txt_segments(), &mut buf) {
-    return buf.get(..len) == Some(peer);
+  let mut rest = peer;
+  let mut wrote_any = false;
+  for seg in records.txt_segments() {
+    if seg.len() > usize::from(u8::MAX) {
+      continue;
+    }
+    let Some((&wire_len, after_len)) = rest.split_first() else {
+      return false;
+    };
+    if usize::from(wire_len) != seg.len() {
+      return false;
+    }
+    let Some((wire_seg, tail)) = after_len.split_at_checked(seg.len()) else {
+      return false;
+    };
+    if wire_seg != seg {
+      return false;
+    }
+    rest = tail;
+    wrote_any = true;
   }
-  let mut heap = std::vec::Vec::new();
-  write_canonical_txt(records.txt_segments(), &mut heap);
-  heap.as_slice() == peer
+  if !wrote_any {
+    return peer == [0u8];
+  }
+  rest.is_empty()
 }
 
 fn matches_nsec_form(records: &ServiceRecords, types: &[ResourceType], peer: &[u8]) -> bool {
