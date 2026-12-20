@@ -2672,3 +2672,277 @@ fn a_host_address_known_answer_suppresses_where_the_instance_name_is_the_host_na
      the INSTANCE name is a different RRset and must not suppress it"
   );
 }
+
+#[test]
+fn non_in_class_legacy_and_meta_questions_are_ignored() {
+  use crate::{event::ServiceQuestion, wire::QuestionRef};
+
+  let mut svc = make_service(120);
+  let now = drive_to_established(&mut svc);
+  let legacy: core::net::SocketAddr = "192.0.2.9:40000".parse().unwrap();
+  let mut buf = [0u8; 1500];
+
+  for (qname, qtype_raw) in [
+    ("_ipp._tcp.local.", 12u16),
+    ("_services._dns-sd._udp.local.", 12u16),
+  ] {
+    let mut qbuf: std::vec::Vec<u8> = std::vec::Vec::new();
+    for label in qname.trim_end_matches('.').split('.') {
+      #[allow(clippy::cast_possible_truncation)]
+      qbuf.push(label.len() as u8);
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype_raw.to_be_bytes());
+    qbuf.extend_from_slice(&3u16.to_be_bytes()); // QCLASS = CH (3)
+    let (qref, _) = QuestionRef::try_parse(&qbuf, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, legacy, 0x1234)),
+      now,
+    );
+  }
+
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "unsupported QCLASS (CH) must not queue a legacy or legacy-meta reply"
+  );
+}
+
+#[test]
+fn non_ptr_meta_name_questions_stay_silent_unless_owned() {
+  use crate::{
+    event::ServiceQuestion,
+    wire::{MessageReader, QuestionRef, Rdata, ResourceType},
+  };
+
+  let mut qbuf: std::vec::Vec<u8> = std::vec::Vec::new();
+  for label in "_services._dns-sd._udp.local."
+    .trim_end_matches('.')
+    .split('.')
+  {
+    #[allow(clippy::cast_possible_truncation)]
+    qbuf.push(label.len() as u8);
+    qbuf.extend_from_slice(label.as_bytes());
+  }
+  qbuf.push(0u8);
+  qbuf.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+  qbuf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+  let (qref, _) = QuestionRef::try_parse(&qbuf, 0).unwrap();
+
+  // 1. Ordinary service not owning `_services._dns-sd._udp.local.` must stay
+  // silent for both legacy and multicast A/IN queries at that name.
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let legacy: core::net::SocketAddr = "192.0.2.9:40000".parse().unwrap();
+  let mcast: core::net::SocketAddr = "192.0.2.9:5353".parse().unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, legacy, 0x5501)),
+    now,
+  );
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  let mut buf = [0u8; 1500];
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "non-owner must not emit an empty authoritative NOERROR reply for A/IN meta query"
+  );
+  now = now.advance(600);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "non-owner must not schedule a multicast meta-PTR for A/IN meta query"
+  );
+
+  // 2. Service whose host overlaps `_services._dns-sd._udp.local.` takes the
+  // ordinary legacy path and answers with its A record.
+  let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("overlap._http._tcp.local.").unwrap(),
+    meta,
+    80,
+    120,
+  );
+  let addr = core::net::Ipv4Addr::new(192, 0, 2, 42);
+  recs.add_a(addr);
+  let mut overlap: Service<FakeInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>> =
+    Service::for_test(
+      ServiceHandle::from_raw(7),
+      recs,
+      FakeInstant::zero(),
+      [7u8; 32],
+      true,
+      true,
+    );
+  let t = drive_to_established(&mut overlap);
+  overlap.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, legacy, 0x5502)),
+    t,
+  );
+  let tx = overlap
+    .poll_transmit(t, &mut buf)
+    .unwrap()
+    .expect("overlapping host owner must answer A/IN legacy query");
+  let reader = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+  assert!(!reader.header().flags().is_truncated());
+  assert!(reader.answers().any(|rr| {
+    rr.rtype() == ResourceType::A && matches!(rr.rdata_view(), Ok(Rdata::A(a)) if a.addr() == addr)
+  }));
+  overlap.note_delivery(t, TransmitDelivery::ALL);
+
+  // 3. Multicast A/IN question + fresh identical A/IN known answer for that
+  // same overlapping host suppresses the host A record per RFC 6762 §7.1.
+  let mut ka_buf: std::vec::Vec<u8> = std::vec::Vec::new();
+  make_a_record_ref(
+    &mut ka_buf,
+    "_services._dns-sd._udp.local.",
+    120,
+    [192, 0, 2, 42],
+  );
+  let (ka_rec, _) = Ref::try_parse(&ka_buf, 0).unwrap();
+  overlap.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    t,
+  );
+  overlap.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_rec)),
+    t,
+  );
+  let t2 = t.advance(200);
+  overlap.tick_for_test(t2).unwrap();
+  let mcast_tx = overlap
+    .poll_transmit(t2, &mut buf)
+    .unwrap()
+    .expect("multicast response for non-suppressed instance records must still emit");
+  let mcast_reader = MessageReader::try_parse(&buf[..mcast_tx.size()]).unwrap();
+  assert!(
+    !mcast_reader
+      .answers()
+      .any(|rr| rr.rtype() == ResourceType::A),
+    "fresh IN A known answer at overlapping meta host name must suppress the host A record"
+  );
+  overlap.note_delivery(t2, TransmitDelivery::ALL);
+
+  // 4. Multi-address overlapping host: partial KAS (only 1 of 2 A / 1 of 2 AAAA
+  // known) must emit the COMPLETE A and AAAA RRsets with cache-flush set so
+  // peers do not expire the known address via RFC 6762 §10.2; complete KAS
+  // (both A or both AAAA known) suppresses that entire RRset independently.
+  let meta2 = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut multi_recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("multi._http._tcp.local.").unwrap(),
+    meta2,
+    80,
+    120,
+  );
+  let a1 = core::net::Ipv4Addr::new(192, 0, 2, 10);
+  let a2 = core::net::Ipv4Addr::new(192, 0, 2, 11);
+  let v6_1 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+  let v6_2 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+  multi_recs.add_a(a1);
+  multi_recs.add_a(a2);
+  multi_recs.add_aaaa(v6_1);
+  multi_recs.add_aaaa(v6_2);
+  let mut multi: Service<FakeInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>> =
+    Service::for_test(
+      ServiceHandle::from_raw(8),
+      multi_recs,
+      FakeInstant::zero(),
+      [8u8; 32],
+      true,
+      true,
+    );
+  let tm0 = drive_to_established(&mut multi);
+
+  // Partial KAS: only a1 and v6_1 are known -> BOTH A and BOTH AAAA must emit.
+  let mut ka1 = std::vec::Vec::new();
+  make_a_record_ref(&mut ka1, "_services._dns-sd._udp.local.", 100, a1.octets());
+  let (ka1_ref, _) = Ref::try_parse(&ka1, 0).unwrap();
+  let mut ka_v6_1 = std::vec::Vec::new();
+  make_aaaa_record_ref(
+    &mut ka_v6_1,
+    "_services._dns-sd._udp.local.",
+    100,
+    v6_1.octets(),
+  );
+  let (ka_v6_1_ref, _) = Ref::try_parse(&ka_v6_1, 0).unwrap();
+  multi.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    tm0,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka1_ref)),
+    tm0,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_v6_1_ref)),
+    tm0,
+  );
+  let tm1 = tm0.advance(200);
+  multi.tick_for_test(tm1).unwrap();
+  let tx_partial = multi.poll_transmit(tm1, &mut buf).unwrap().unwrap();
+  let r_partial = MessageReader::try_parse(&buf[..tx_partial.size()]).unwrap();
+  let emitted_a: std::vec::Vec<_> = r_partial
+    .answers()
+    .filter_map(|rr| match rr.rdata_view() {
+      Ok(Rdata::A(a)) => {
+        assert!(rr.mdns_class().high_bit());
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  let emitted_aaaa: std::vec::Vec<_> = r_partial
+    .answers()
+    .filter_map(|rr| match rr.rdata_view() {
+      Ok(Rdata::Aaaa(a)) => {
+        assert!(rr.mdns_class().high_bit());
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(emitted_a, std::vec![a1, a2]);
+  assert_eq!(emitted_aaaa, std::vec![v6_1, v6_2]);
+  multi.note_delivery(tm1, TransmitDelivery::ALL);
+
+  // Complete A KAS (both a1 and a2 known) + partial AAAA (only v6_1 known):
+  // A RRset is suppressed completely, while BOTH AAAA records still emit.
+  let mut ka2 = std::vec::Vec::new();
+  make_a_record_ref(&mut ka2, "_services._dns-sd._udp.local.", 100, a2.octets());
+  let (ka2_ref, _) = Ref::try_parse(&ka2, 0).unwrap();
+  multi.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka1_ref)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka2_ref)),
+    tm1,
+  );
+  multi.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, ka_v6_1_ref)),
+    tm1,
+  );
+  let tm2 = tm1.advance(200);
+  multi.tick_for_test(tm2).unwrap();
+  let tx_full_a = multi.poll_transmit(tm2, &mut buf).unwrap().unwrap();
+  let r_full_a = MessageReader::try_parse(&buf[..tx_full_a.size()]).unwrap();
+  assert!(
+    !r_full_a.answers().any(|rr| rr.rtype() == ResourceType::A),
+    "complete A known-answer coverage must suppress the whole A RRset"
+  );
+  assert_eq!(
+    r_full_a
+      .answers()
+      .filter(|rr| rr.rtype() == ResourceType::Aaaa)
+      .count(),
+    2,
+    "partial AAAA known-answer coverage must still emit both AAAA records"
+  );
+}

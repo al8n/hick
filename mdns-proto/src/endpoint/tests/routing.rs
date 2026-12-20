@@ -71,7 +71,7 @@ fn advance_after_encode_failure_is_a_noop_for_an_unknown_index() {
   let mut e = build_endpoint();
   let now = StdInstant::now();
   // No withdrawal item at this index → the lookup misses and it returns early.
-  e.advance_after_encode_failure(9999, now, false);
+  e.advance_after_encode_failure(9999, now, [true, true], [false, false]);
 }
 
 
@@ -2947,5 +2947,561 @@ fn an_ipv4_only_and_an_ipv6_only_service_may_share_a_host() {
     ),
     Err(RegisterServiceError::HostAddressesDiffer(_))
   ));
+}
+
+#[test]
+fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.41:5353".parse().unwrap();
+  let now = StdInstant::now();
+  let host = Name::try_from_str("badvers.local.").unwrap();
+  let h = e
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+
+  // QR=1, header RCODE=0, ANCOUNT=1 (A record), ARCOUNT=1 (root OPT with
+  // extended RCODE upper byte 1 => BADVERS = 16).
+  let mut badvers = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  badvers.extend_from_slice(b"\x07badvers\x05local\x00");
+  badvers.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 9]);
+  badvers.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before_badvers = e.stats();
+  let res = e.handle(now, Received::new(src, &badvers, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadVers))
+    ),
+    "BADVERS response must be rejected with InvalidResponseCode(BadVers)"
+  );
+  assert_eq!(e.cache.len(), 0, "BADVERS response must not populate cache");
+  assert_eq!(
+    e.collected_answers(h).count(),
+    0,
+    "BADVERS response must not feed active queries"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_badvers.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_badvers.parse_errors);
+  }
+
+  // Mixed-bit extended RCODE: header low4 = 1 (FormErr) + EDNS upper8 = 1 =>
+  // BADKEY (17), not truncated FormErr (1).
+  let mut badkey = std::vec![0, 0, 0x84, 0x01, 0, 0, 0, 0, 0, 0, 0, 1];
+  badkey.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  #[cfg(feature = "stats")]
+  let before_badkey = e.stats();
+  let res = e.handle(now, Received::new(src, &badkey, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadKey))
+    ),
+    "extended RCODE 17 must be reported as BadKey, not truncated FormErr"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_badkey.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_badkey.parse_errors);
+  }
+
+  // Inert packet (OwnEcho) with nonzero header RCODE rejects without section parsing.
+  let own_err = [0u8, 0, 0x84, 0x01, 0, 0, 0, 1, 0, 0, 0, 0];
+  #[cfg(feature = "stats")]
+  let before_own_err = e.stats();
+  let res = e.handle(now, Received::new(src, &own_err, Provenance::OwnEcho));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::FormErr))
+    ),
+    "inert packet with nonzero header RCODE must drop with InvalidResponseCode without parsing sections"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_own_err.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_own_err.parse_errors);
+  }
+
+  // Malformed OPT: non-root owner name must fail with OptNonRootName and bump
+  // parse_errors (not packets_dropped).
+  let mut non_root_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];
+  non_root_opt.extend_from_slice(b"\x03bad\x00");
+  non_root_opt.extend_from_slice(&[0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before_non_root = e.stats();
+  let res = e.handle(now, Received::new(src, &non_root_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(crate::error::ParseError::OptNonRootName))
+    ),
+    "non-root OPT must be rejected with ParseError::OptNonRootName"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_non_root.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_non_root.packets_dropped);
+  }
+
+  // Malformed OPT: duplicate OPT in Additional must fail with DuplicateOpt.
+  let mut dup_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 2];
+  for _ in 0..2 {
+    dup_opt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  }
+  #[cfg(feature = "stats")]
+  let before_dup = e.stats();
+  let res = e.handle(now, Received::new(src, &dup_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(crate::error::ParseError::DuplicateOpt))
+    ),
+    "duplicate OPT must be rejected with ParseError::DuplicateOpt"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_dup.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_dup.packets_dropped);
+  }
+
+  // Malformed EDNS option TLV (truncated 1-byte RDATA [0]) alongside a valid A
+  // answer must fail with ParseError::MalformedEdnsOption and leave cache clean.
+  let mut bad_edns_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_opt.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_opt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 19]);
+  bad_edns_opt.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_opt = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(
+        crate::error::ParseError::MalformedEdnsOption(_)
+      ))
+    ),
+    "truncated EDNS option TLV must fail with MalformedEdnsOption"
+  );
+  assert_eq!(e.cache.len(), 0);
+  assert_eq!(e.collected_answers(h).count(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_bad_opt.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_bad_opt.packets_dropped);
+  }
+
+  // Unsupported EDNS version (version = 1, TTL = 0x0001_0000) must be rejected
+  // with InvalidResponseCode(BadVers) and bump packets_dropped (not parse_errors).
+  let mut bad_edns_ver = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_ver.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_ver.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 20]);
+  bad_edns_ver.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_ver = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_ver, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadVers))
+    ),
+    "unsupported EDNS version must be rejected with BadVers"
+  );
+  assert_eq!(e.cache.len(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_bad_ver.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_bad_ver.parse_errors);
+  }
+}
+
+#[test]
+fn valid_edns_opt_is_excluded_from_cache_answers_and_routing() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.42:5353".parse().unwrap();
+  let now = StdInstant::now();
+
+  let root = Name::try_from_str(".").unwrap();
+  let root_q = e
+    .try_start_query(
+      QuerySpec::new(root.clone(), ResourceType::Any).with_qclass(ResourceClass::Any),
+      now,
+    )
+    .unwrap();
+
+  // QR=1, RCODE=0, ANCOUNT=1 (host.local. A), ARCOUNT=1 (valid root OPT with
+  // UDP size 1232 and DO=1 so raw TTL is 0x0000_8000 = 32768).
+  let mut pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  pkt.extend_from_slice(b"\x04host\x05local\x00");
+  pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 12]);
+  pkt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before = e.stats();
+  let evs: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == root_q)),
+    "EDNS OPT must never route as a ToQuery answer"
+  );
+  assert_eq!(
+    e.collected_answers(root_q).count(),
+    0,
+    "EDNS OPT must never be collected by a root ANY/ANY query"
+  );
+  assert_eq!(
+    e.cache.len(),
+    1,
+    "only the ordinary A record may enter the cache, never the EDNS OPT"
+  );
+  assert!(e.cache.contains(
+    &Name::try_from_str("host.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(!e.cache.contains(&root, ResourceType::Opt, ResourceClass::from_u16(1232)));
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(
+      after.answers_rx,
+      before.answers_rx + 1,
+      "answers_rx must count only ordinary records, excluding OPT"
+    );
+  }
+
+  // Direct Query::handle_event also ignores OPT pseudo-RRs.
+  let reader = MessageReader::try_parse(&pkt).unwrap();
+  let opt_rr = reader.additional().next().unwrap();
+  assert_eq!(opt_rr.rtype(), ResourceType::Opt);
+  let mut direct_q = TestQuery::try_new(
+    QueryHandle::from_raw(99),
+    root,
+    ResourceType::Any,
+    ResourceClass::Any,
+    1,
+    false,
+    None,
+  );
+  direct_q.handle_event(QueryEvent::Answer(opt_rr), now);
+  assert_eq!(direct_q.collected_answers().count(), 0);
+}
+
+#[test]
+fn qr1_response_questions_are_ignored_in_all_answering_mode() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let other = Name::try_from_str("other.local.").unwrap();
+  let mut buf = [0u8; 512];
+  let mut hdr = Header::new();
+  hdr.flags_mut().set_response(true);
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, hdr).unwrap();
+  b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  b.push_a_answer(&other, 120, Ipv4Addr::new(192, 0, 2, 51), false)
+    .unwrap();
+  let n = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.52:5353".parse().unwrap();
+  let events: std::vec::Vec<_> =
+    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::NotFromUs))
+      .into_iter()
+      .map(Result::unwrap)
+      .collect();
+  assert!(
+    !events
+      .iter()
+      .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question())),
+    "RFC 6762 §6: questions in QR=1 responses must be ignored"
+  );
+  assert!(
+    e.cache.contains(&other, ResourceType::A, ResourceClass::In),
+    "answers in the same QR=1 response must still be observed"
+  );
+}
+
+#[test]
+fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+
+  let non_owner_recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    Name::try_from_str("Normal._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("normal.local.").unwrap(),
+    631,
+    120,
+  );
+  let _non_owner = e
+    .try_register_service(ServiceSpec::new(non_owner_recs), now)
+    .unwrap();
+
+  let mut overlap_recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("Overlap._http._tcp.local.").unwrap(),
+    meta.clone(),
+    80,
+    120,
+  );
+  overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, 42));
+  let overlap = e
+    .try_register_service(ServiceSpec::new(overlap_recs), now)
+    .unwrap();
+
+  let mut pkt = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, Header::new().with_id(0x42).with_flags(Flags::new()))
+      .unwrap();
+  b.push_question(&meta, ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let len = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.5:40000".parse().unwrap();
+  let events = route_events(&mut e, now, Received::new(src, &pkt[..len], Provenance::Unknown));
+  let dispatched: std::vec::Vec<_> = events
+    .iter()
+    .filter_map(|ev| match ev {
+      Ok(TestRoute::ToService(d)) if d.kind == DispatchedKind::Question => Some(d.handle),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    dispatched,
+    std::vec![overlap],
+    "A/IN query for _services._dns-sd._udp.local. must route only to the service owning that host"
+  );
+}
+
+#[test]
+fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  type ReusePools = crate::StaticPools<16, 2, 2, 4, 8, 4, 4, 4>;
+  type ReuseEndp = Endpoint<StdInstant, rand::rngs::StdRng, ReusePools>;
+
+  let mut ep = ReuseEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([51u8; 32]));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.88:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared-host.local.").unwrap();
+  let make_recs = |label: &str| {
+    let inst = Name::try_from_str(&std::format!("{label}._ipp._tcp.local.")).unwrap();
+    let mut r = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    r.add_a(Ipv4Addr::new(192, 0, 2, 10));
+    r
+  };
+
+  // Register two services in slots 0 and 1, remove slot 0, then register a
+  // replacement so ArrayPool::iter() yields [slot 1 (h1), slot 0 (h2)].
+  let h0 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcA")), now)
+    .unwrap();
+  let h1 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcB")), now)
+    .unwrap();
+  assert!(ep.force_remove_service(h0, now));
+  let h2 = ep
+    .try_register_service(ServiceSpec::new(make_recs("SvcC")), now)
+    .unwrap();
+
+  // (1) Shared PTR browse question + QR=0 known answer must dispatch to BOTH h1 and h2.
+  let mut q_pkt = [0u8; 256];
+  let q_hdr = Header::new().with_flags(Flags::new());
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut q_pkt, q_hdr).unwrap();
+  qb.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  qb.push_ptr_answer(
+    &stype,
+    120,
+    &Name::try_from_str("SvcC._ipp._tcp.local.").unwrap(),
+  )
+  .unwrap();
+  let q_len = qb.finish().unwrap();
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &q_pkt[..q_len], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let q_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::Question)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(q_targets, std::vec![h1, h2]);
+  let ka_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::KnownAnswer)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ka_targets, std::vec![h1, h2]);
+
+  // (2) QR=0 tentative authority host record + QR=1 authoritative answer AND
+  // additional host conflicts must dispatch to BOTH h1 and h2.
+  let mut auth_pkt = [0u8; 256];
+  let mut ab: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut auth_pkt, q_hdr).unwrap();
+  ab.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 200))
+    .unwrap();
+  let auth_len = ab.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &auth_pkt[..auth_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let auth_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(auth_hc_targets, std::vec![h1, h2]);
+
+  let resp_hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut ans_hc_pkt = [0u8; 256];
+  let mut hb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut ans_hc_pkt, resp_hdr).unwrap();
+  hb.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 201), true)
+    .unwrap();
+  let ans_hc_len = hb.finish().unwrap();
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  let ans_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(ans_hc_targets, std::vec![h1, h2]);
+  assert!(matches!(
+    ep.poll_service(h1),
+    Some(ServiceUpdate::HostConflict)
+  ));
+  assert!(matches!(
+    ep.poll_service(h2),
+    Some(ServiceUpdate::HostConflict)
+  ));
+
+  // (3) Query fan-out across Answer and Additional sections after multiple
+  // successive lower-index removals and reuses.
+  let q0 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  let q1 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q0).unwrap();
+  let q2 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q1).unwrap();
+  let q3 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  ep.cancel_query(q2).unwrap();
+  let q4 = ep
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+  // Live queries are now slot 1 (q3) followed by reused slot 0 (q4).
+
+  // Answer-section record must yield ToQuery for BOTH q3 and q4.
+  let ans_routed: std::vec::Vec<_> = ep
+    .handle(
+      now,
+      Received::new(peer, &ans_hc_pkt[..ans_hc_len], Provenance::Unknown),
+    )
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  assert_eq!(ans_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 1);
+  assert_eq!(ep.collected_answers(q4).count(), 1);
+
+  // Additional-section record (QR=1, ARCOUNT=1) must ALSO route both HostConflict
+  // to [h1, h2] and ToQuery to [q3, q4].
+  let mut add_pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];
+  add_pkt.extend_from_slice(b"\x0bshared-host\x05local\x00");
+  add_pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 202]);
+
+  ep.dispatched.clear();
+  let add_routed: std::vec::Vec<_> = ep
+    .handle(now, Received::new(peer, &add_pkt, Provenance::Unknown))
+    .unwrap()
+    .filter_map(|ev| match ev.unwrap() {
+      RouteEvent::ToQuery(tq) => Some(tq.handle()),
+      RouteEvent::CacheUpdated => None,
+    })
+    .collect();
+  let add_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(add_hc_targets, std::vec![h1, h2]);
+  assert_eq!(add_routed, std::vec![q3, q4]);
+  assert_eq!(ep.collected_answers(q3).count(), 2);
+  assert_eq!(ep.collected_answers(q4).count(), 2);
 }
 

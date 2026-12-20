@@ -145,12 +145,15 @@ cfg_heap! {
   use conflict::{PeerRdata, rename_with_suffix};
   pub(crate) use withdraw::{RenameGoodbyeHandoff, WithdrawalSnapshot};
   use withdraw::{GoodbyeOwnership, SendClass, any_family};
+  #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
+  use withdraw::RecordExposure;
 
   // Re-exported for `endpoint` (`EmittedRecords`, `write_goodbye`, etc.) and `service/tests`.
   #[allow(unused_imports)]
   pub(crate) use respond::{
-    EmittedRecords, INSTANCE_CANONICAL_RTYPES, RecordSection, canonical_rdata_forms,
-    instance_rtype_exposed, matches_transmitted_rdata_form, multicast_dst, transmitted_envelope,
+    EmittedRecords, EmittedSubtypes, INSTANCE_CANONICAL_RTYPES, RecordSection,
+    canonical_rdata_forms, instance_rtype_exposed, matches_transmitted_rdata_form, multicast_dst,
+    transmitted_envelope,
     transmitted_rdata_forms, write_goodbye,
   };
   // Re-exported for `query` (`FamilyPatience`, `PhaseAdvance`, `classify_advance`) and `service/tests`.
@@ -481,6 +484,23 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  /// Terminal service-conflict notification kinds preserved across bounded
+  /// `ServiceUpdates` pool overflow in exact FIFO arrival order.
+  #[derive(Clone, Copy, Eq, PartialEq)]
+  enum TerminalUpdate {
+    Conflict,
+    HostConflict,
+  }
+
+  impl TerminalUpdate {
+    const fn into_update(self) -> ServiceUpdate {
+      match self {
+        Self::Conflict => ServiceUpdate::Conflict,
+        Self::HostConflict => ServiceUpdate::HostConflict,
+      }
+    }
+  }
+
   /// Service state machine. One per registered service.
   ///
   /// One per registered service, OWNED by the
@@ -528,8 +548,23 @@ cfg_heap! {
   /// cycle by calling `poll_transmit` until it returns `Ok(None)`.
   pending_transmits: [Option<PendingTransmitKind>; 2],
   rng: Rng,
-  pending_tx: TQ,
+  _pending_tx: core::marker::PhantomData<TQ>,
   pending_updates: EV,
+  /// Insertion-order FIFO of pool keys stored in `pending_updates` for pools
+  /// whose [`Pool::iter`](crate::Pool::iter) does not natively preserve
+  /// insertion order (such as `slab::Slab`). Pools with
+  /// `preserves_insertion_order() == true` (such as
+  /// [`ArrayPool`](crate::ArrayPool)) leave this empty so FIFO delivery incurs
+  /// zero heap allocation.
+  pending_update_order: std::collections::VecDeque<usize>,
+  /// Outstanding flags for terminal conflict notifications (across both
+  /// `pending_updates` and `terminal_overflow`) so duplicate terminal triggers
+  /// coalesce until delivered by [`Self::poll`].
+  outstanding_conflict: bool,
+  outstanding_host_conflict: bool,
+  /// Bounded FIFO overflow queue preserving arrival order for terminal conflict
+  /// notifications when `pending_updates` is full or zero-capacity.
+  terminal_overflow: [Option<TerminalUpdate>; 2],
   /// Most-recently-seen `now`, kept for [`Self::poll_timeout`] — the one
   /// clock-sensitive method with no `now` of its own. It answers "due
   /// immediately" by naming an instant in the past, and this is the only
@@ -880,8 +915,12 @@ where
       rename_attempt: 0,
       pending_transmits: [None, None],
       rng,
-      pending_tx: TQ::new(),
+      _pending_tx: core::marker::PhantomData,
       pending_updates: EV::new(),
+      pending_update_order: std::collections::VecDeque::new(),
+      outstanding_conflict: false,
+      outstanding_host_conflict: false,
+      terminal_overflow: [None, None],
       last_now: Some(now),
       kas_hints: [None; KAS_RING_SIZE],
       kas_next_slot: 0,
@@ -907,6 +946,13 @@ where
       #[cfg(test)]
       contract_assertions_off: false,
     }
+  }
+
+  /// Test-only: current heap capacity of `pending_update_order`, used to verify
+  /// zero heap allocation for FIFO notification ordering on fixed-capacity pools.
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(crate) fn pending_update_order_capacity(&self) -> usize {
+    self.pending_update_order.capacity()
   }
 
   /// Test-only: take `new_name` without going through a conflict.
@@ -1105,6 +1151,35 @@ where
     &self.goodbye.all.aaaa
   }
 
+  /// Confirmed-advertised host IPv4 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_a_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv4Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .a
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.a_on.iter().copied())
+  }
+
+  /// Confirmed-advertised host IPv6 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_aaaa_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv6Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .aaaa
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.aaaa_on.iter().copied())
+  }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
   /// This is the minimum of `lifecycle_deadline` and `response_deadline`
@@ -1260,10 +1335,79 @@ where
     self.pending_transmits[0]
   }
 
+  /// Enqueue a non-terminal update (`Established` / `Renamed`) into
+  /// `pending_updates`, refusing to jump ahead of any terminal conflict already
+  /// waiting in `terminal_overflow`.
+  pub(super) fn push_non_terminal_update(&mut self, update: ServiceUpdate) {
+    let [first, _] = self.terminal_overflow;
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(update)
+      && !self.pending_updates.preserves_insertion_order()
+    {
+      self.pending_update_order.push_back(key);
+    }
+  }
+
+  /// Enqueue a terminal conflict update (`Conflict` / `HostConflict`),
+  /// coalescing duplicates until delivered and preserving arrival order across
+  /// both `pending_updates` and `terminal_overflow`.
+  fn push_terminal_update(&mut self, kind: TerminalUpdate) {
+    let outstanding = match kind {
+      TerminalUpdate::Conflict => &mut self.outstanding_conflict,
+      TerminalUpdate::HostConflict => &mut self.outstanding_host_conflict,
+    };
+    if *outstanding {
+      return;
+    }
+    *outstanding = true;
+    let [first, _] = self.terminal_overflow;
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(kind.into_update())
+    {
+      if !self.pending_updates.preserves_insertion_order() {
+        self.pending_update_order.push_back(key);
+      }
+      return;
+    }
+    let [first, second] = &mut self.terminal_overflow;
+    if first.is_none() {
+      *first = Some(kind);
+    } else if second.is_none() {
+      *second = Some(kind);
+    }
+  }
+
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
-    let entry = self.pending_updates.iter().next().map(|(k, _)| k)?;
-    let upd = self.pending_updates.try_remove(entry);
+    let mut upd = None;
+    if !self.pending_updates.preserves_insertion_order() {
+      while let Some(key) = self.pending_update_order.pop_front() {
+        if let Some(found) = self.pending_updates.try_remove(key) {
+          upd = Some(found);
+          break;
+        }
+      }
+      if self.pending_update_order.is_empty() && self.pending_update_order.capacity() > 16 {
+        self.pending_update_order.shrink_to(16);
+      }
+    }
+    if upd.is_none() {
+      let entry = self.pending_updates.iter().next().map(|(k, _)| k);
+      upd = if let Some(entry) = entry {
+        self.pending_updates.try_remove(entry)
+      } else {
+        let [first, second] = &mut self.terminal_overflow;
+        first.take().map(|kind| {
+          *first = second.take();
+          kind.into_update()
+        })
+      };
+    }
+    match upd {
+      Some(ServiceUpdate::Conflict) => self.outstanding_conflict = false,
+      Some(ServiceUpdate::HostConflict) => self.outstanding_host_conflict = false,
+      _ => {}
+    }
     if upd.is_some() {
       debug!(
         target: "mdns_proto::service",
@@ -1731,22 +1875,32 @@ where
         }
       }
       (ServiceState::Established | ServiceState::Announcing(_), ServiceEvent::Question(sq)) => {
+        let qclass = sq.question().mdns_class().class();
+        if !matches!(
+          qclass,
+          crate::wire::ResourceClass::In | crate::wire::ResourceClass::Any
+        ) {
+          return;
+        }
         let src = sq.src();
+        let qname = sq.question().qname();
+        let qtype = sq.question().qtype();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
-        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>`. The reply
-        // advertises no instance records and latches no goodbye ownership, so it
-        // is fully independent of the normal response cycle below (§9).
-        // A 5353 querier is on the multicast group → schedule a jittered
-        // MULTICAST reply; a legacy (non-5353) resolver is NOT on the group, so
-        // it gets a UNICAST meta echo instead.
-        if crate::endpoint::is_meta_query_name(&sq.question().qname()) {
+        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>` only when
+        // QTYPE asks for PTR or ANY. A non-PTR/non-ANY question for the meta
+        // name falls through to ordinary owner matching so an overlapping
+        // owner is answered normally and non-owners remain silent.
+        if crate::endpoint::is_meta_query_name(&qname)
+          && matches!(
+            qtype,
+            crate::wire::ResourceType::Ptr | crate::wire::ResourceType::Any
+          )
+        {
           if src.port() != crate::constants::MDNS_PORT {
             if self.pending_legacy.len() < MAX_LEGACY_RESPONSES
               && let Ok(meta) = crate::Name::try_from_str(crate::endpoint::DNS_SD_META_QUERY_NAME)
             {
               let query_id = sq.query_id();
-              let qtype = sq.question().qtype();
-              let qclass = sq.question().mdns_class().class();
               let dup = self
                 .pending_legacy
                 .iter()
@@ -1791,6 +1945,25 @@ where
           }
           return;
         }
+        // Only answer questions targeting an owner name this service actually
+        // publishes (also ensures non-PTR/non-ANY meta-name queries remain
+        // silent for non-owners).
+        let matched_owner = if crate::endpoint::names_match(self.records.service_type(), &qname) {
+          Some(self.records.service_type())
+        } else if crate::endpoint::names_match(self.records.instance(), &qname) {
+          Some(self.records.instance())
+        } else if crate::endpoint::names_match(self.records.host(), &qname) {
+          Some(self.records.host())
+        } else {
+          self
+            .records
+            .subtype_names()
+            .iter()
+            .find(|s| crate::endpoint::names_match(s, &qname))
+        };
+        let Some(matched_owner) = matched_owner else {
+          return;
+        };
         // RFC 6762 §6.7 legacy unicast. A querier whose source port
         // is not 5353 is a non-mDNS resolver — NOT joined to the multicast
         // group, so a multicast response never reaches it. Queue a direct,
@@ -1799,52 +1972,27 @@ where
         // cycle below, and one entry per distinct querier.
         if src.port() != crate::constants::MDNS_PORT {
           if self.pending_legacy.len() < MAX_LEGACY_RESPONSES {
-            let qname = sq.question().qname();
-            // Echo our matching name: case-insensitively equal to the
-            // querier's qname, but byte-correct since it is our own
-            // validated Name (avoids lossy NameRef→Name reconstruction).
-            let echo = if crate::endpoint::names_match(self.records.service_type(), &qname) {
-              Some(self.records.service_type().clone())
-            } else if crate::endpoint::names_match(self.records.instance(), &qname) {
-              Some(self.records.instance().clone())
-            } else if crate::endpoint::names_match(self.records.host(), &qname) {
-              Some(self.records.host().clone())
-            } else {
-              // a legacy subtype browse (`<sub>._sub.<type>`). Echo the
-              // matched subtype name — write_legacy_response emits the subtype
-              // PTR as part of the full record set, so the resolver gets it.
-              self
-                .records
-                .subtype_names()
-                .iter()
-                .find(|s| crate::endpoint::names_match(s, &qname))
-                .cloned()
-            };
-            if let Some(name) = echo {
-              let qtype = sq.question().qtype();
-              let qclass = sq.question().mdns_class().class();
-              let query_id = sq.query_id();
-              // dedup on the FULL request key, not just `dst` — a
-              // resolver reuses one socket for distinct transactions (A+AAAA,
-              // different query IDs), and each must get its own ID-echoing
-              // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
-              let dup = self.pending_legacy.iter().any(|l| {
-                l.dst == src
-                  && l.query_id == query_id
-                  && l.qtype == qtype
-                  && l.qclass == qclass
-                  && l.name == name
+            let query_id = sq.query_id();
+            // dedup on the FULL request key, not just `dst` — a
+            // resolver reuses one socket for distinct transactions (A+AAAA,
+            // different query IDs), and each must get its own ID-echoing
+            // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
+            let dup = self.pending_legacy.iter().any(|l| {
+              l.dst == src
+                && l.query_id == query_id
+                && l.qtype == qtype
+                && l.qclass == qclass
+                && l.name == *matched_owner
+            });
+            if !dup {
+              self.pending_legacy.push(LegacyResp {
+                dst: src,
+                query_id,
+                name: matched_owner.clone(),
+                qtype,
+                qclass,
+                is_meta: false,
               });
-              if !dup {
-                self.pending_legacy.push(LegacyResp {
-                  dst: src,
-                  query_id,
-                  name,
-                  qtype,
-                  qclass,
-                  is_meta: false,
-                });
-              }
             }
           }
           return;
@@ -1884,18 +2032,16 @@ where
         }
       }
       (_, ServiceEvent::KnownAnswer(ka)) => {
-        // (RFC 6763 §9 + §7.1): a known-answer whose OWNER is the DNS-SD
-        // service-type enumeration meta name can only ever suppress our meta
-        // reply — never one of our normal RRsets — so handle it here and return.
-        // Suppress only when our meta reply is pending, the source is a meta
-        // questioner from this cycle (questioner-source gate), the record is an IN
-        // PTR above the §7.1 half-TTL threshold, and its target is OUR service
-        // type. A meta-owned record that fails any check suppresses nothing.
-        if crate::endpoint::is_meta_query_name(&ka.record().name()) {
+        // (RFC 6763 §9 + §7.1): a PTR known-answer whose OWNER is the DNS-SD
+        // service-type enumeration meta name suppresses only our meta reply.
+        // Non-PTR records (e.g. A/AAAA for an overlapping host at that owner)
+        // fall through to the ordinary §7.1 KAS handler below.
+        if crate::endpoint::is_meta_query_name(&ka.record().name())
+          && ka.record().rtype() == crate::wire::ResourceType::Ptr
+        {
           if self.meta_response_deadline.is_some()
             && self.meta_questioner_srcs.contains(&ka.src())
             && ka.record().mdns_class().class() == crate::wire::ResourceClass::In
-            && ka.record().rtype() == crate::wire::ResourceType::Ptr
             && ka.record().ttl().saturating_mul(2) >= self.records.ttl_secs()
             && let Ok(crate::wire::Rdata::Ptr(p)) = ka.record().rdata_view()
             && crate::endpoint::names_match(self.records.service_type(), &p.target())
@@ -2103,7 +2249,7 @@ where
         if self.flood_eligible(hc.datagram()) {
           flood.accept(now, hc.datagram(), self.records.host());
         }
-        let _ = self.pending_updates.insert(ServiceUpdate::HostConflict);
+        self.push_terminal_update(TerminalUpdate::HostConflict);
       }
       _ => {}
     }
@@ -2310,13 +2456,13 @@ where
           // still owes them a §10.1 retraction; only `multicast` decides whether
           // an echo of them can exist.
           let instance_only = |e: &respond::EmittedRecords| {
-            respond::EmittedRecords::new(
+            respond::EmittedRecords::with_emitted_subtypes(
               e.ptr(),
               e.srv(),
               e.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              e.subtypes(),
+              e.emitted_subtypes().clone(),
               e.nsec(),
             )
           };
@@ -2375,7 +2521,7 @@ where
             let deadline = probe_deadline(now, 0, &mut self.rng);
             outcome = self.restart_probe_cycle(now, deadline, Some(renamed_from), flood);
             self.records.set_instance(new_name.clone());
-            let _ = self.pending_updates.insert(ServiceUpdate::Renamed(
+            self.push_non_terminal_update(ServiceUpdate::Renamed(
               crate::event::ServiceRenamed::new(new_name),
             ));
             // The NEW name has announced nothing, and the old name's
@@ -2401,7 +2547,7 @@ where
             // opening the reclaim-cancel gate on a terminal service.
             self.stale_live_commit_token(Some(renamed_from));
             self.state = ServiceState::Conflicting;
-            let _ = self.pending_updates.insert(ServiceUpdate::Conflict);
+            self.push_terminal_update(TerminalUpdate::Conflict);
             self.lifecycle_deadline = None;
             self.pending_transmits = [None, None];
             self.response_deadline = None;
@@ -2883,10 +3029,10 @@ where
     // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
     // which is where an announcement's emitted set is built.
     let mut announce_nsec = false;
-    // Per-response KAS suppression count (incremented inside the filter closure
-    // via shared Cell, then bumped into stats after encoding).
+    // Per-response KAS suppression count (derived from records actually
+    // omitted by `write_announce_filtered`, then bumped into stats).
     #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    let kas_suppressed = core::cell::Cell::new(0u64);
+    let mut kas_suppressed = 0u64;
     let n = match kind {
       PendingTransmitKind::Probe => {
         let n = respond::write_probe(&self.records, buf).map_err(|_| {
@@ -2973,15 +3119,10 @@ where
             // `respond::emitted_owner_name`, which is what admitted it. So
             // matching the rtype here IS matching the owner, and there is no
             // second classification left to disagree with the first.
-            let suppressed = hints.iter().any(|slot| match slot {
+            hints.iter().any(|slot| match slot {
               Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
               None => false,
-            });
-            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-            if suppressed {
-              kas_suppressed.set(kas_suppressed.get().saturating_add(1));
-            }
-            suppressed
+            })
           })
           .map_err(|_| {
             warn!(
@@ -2994,6 +3135,21 @@ where
               buf.len(),
             ))
           })?;
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        {
+          kas_suppressed = u64::from(!emitted.ptr())
+            .saturating_add(u64::from(!emitted.srv()))
+            .saturating_add(u64::from(!emitted.txt()));
+          if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
+            kas_suppressed = kas_suppressed
+              .saturating_add(u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX));
+          }
+          if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
+            kas_suppressed = kas_suppressed.saturating_add(
+              u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
+            );
+          }
+        }
         resp_emitted = emitted;
         debug!(
           target: "mdns_proto::service",
@@ -3048,7 +3204,7 @@ where
         if resp_emitted.is_empty() {
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
-            let suppressed = kas_suppressed.get();
+            let suppressed = kas_suppressed;
             if suppressed > 0 {
               s.answers_suppressed_kas(suppressed);
             }
@@ -3060,7 +3216,7 @@ where
         // so a socket failure does NOT inflate the counter.
         // responses_tx is also deferred there.
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        let partial_suppressed = kas_suppressed.get();
+        let partial_suppressed = kas_suppressed;
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.
@@ -3072,7 +3228,6 @@ where
       }
       None => None,
     };
-    let _ = self.pending_tx.iter().next(); // silence unused-field warning
     // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
     // queriers are handled separately via `pending_legacy`.
     Ok(Some(Transmit::new(

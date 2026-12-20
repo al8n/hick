@@ -93,13 +93,14 @@ pub enum NameError {
 
 cfg_heap! {
 /// Validates that `s` is a syntactically acceptable DNS name (per-label and
-/// total length, no empty internal labels). Trailing `.` (FQDN form) is
-/// permitted.
+/// total length, no empty internal labels). Both `""` and `"."` denote the
+/// canonical DNS root; a single trailing `.` (FQDN form) is permitted on
+/// non-root names.
 fn validate_name(s: &str) -> Result<(), NameError> {
   if s.len() > MAX_NAME_BYTES {
     return Err(NameError::NameTooLong(NameTooLongDetail::new(s.len())));
   }
-  if s.is_empty() {
+  if s.is_empty() || s == "." {
     return Ok(());
   }
   let trimmed = match s.strip_suffix('.') {
@@ -117,7 +118,7 @@ fn validate_name(s: &str) -> Result<(), NameError> {
       return Err(NameError::EmptyLabel);
     }
     let len = label.len();
-    if len > MAX_LABEL_BYTES as usize {
+    if len > usize::from(MAX_LABEL_BYTES) {
       return Err(NameError::LabelTooLong(LabelTooLongDetail::new(len)));
     }
     wire_len = wire_len.saturating_add(1).saturating_add(len);
@@ -262,10 +263,11 @@ cfg_heap! {
 impl Name {
   /// Constructs a [`Name`] from a string, validating label lengths and total
   /// length, normalizing to canonical lowercase FQDN form (a trailing `.` is
-  /// ensured for every non-empty name; the DNS root stays `""`).
+  /// ensured for every non-empty name; both `""` and `"."` normalize to the
+  /// canonical DNS root `""`).
   pub fn try_from_str(s: &str) -> Result<Self, NameError> {
     validate_name(s)?;
-    if s.is_empty() {
+    if s.is_empty() || s == "." {
       return Ok(Self(NameInner::from("")));
     }
     let has_trailing_dot = s.ends_with('.');

@@ -64,8 +64,8 @@ impl CollectedAnswer {
     seq: u64,
   ) -> Self {
     Self {
-      rtype,
-      rclass,
+      rtype: ResourceType::from_u16(rtype.to_u16()),
+      rclass: crate::wire::MdnsClass::from_raw(rclass.to_u16()).class(),
       rdata: rdata.into(),
       rdata_key: None,
       seq,
@@ -234,8 +234,8 @@ where
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
       qname,
-      qtype,
-      qclass,
+      qtype: ResourceType::from_u16(qtype.to_u16()),
+      qclass: crate::wire::MdnsClass::new(qclass, unicast_response).class(),
       txid,
       retry_count: 0,
       // No retry is scheduled yet: the first send is driven by
@@ -472,6 +472,11 @@ where
         if record.ttl() == 0 {
           return;
         }
+        // RFC 6891 §6.1.1: OPT is an EDNS0 message-level pseudo-RR, never a
+        // query answer.
+        if record.rtype() == ResourceType::Opt {
+          return;
+        }
         // qtype filter: drop if rtype doesn't match (unless query is Any).
         let qtype = self.qtype;
         if qtype != ResourceType::Any && record.rtype() != qtype {
@@ -481,6 +486,15 @@ where
         let rclass = record.mdns_class().class();
         let qclass = self.qclass;
         if qclass != ResourceClass::Any && rclass != qclass {
+          return;
+        }
+
+        // A zero logical cap or zero-capacity backing pool cannot store any
+        // answer; short-circuit before canonicalizing so no stack or heap RDATA
+        // buffer is materialized.
+        if self.max_answers == 0
+          || (self.answers.is_empty() && self.answers.vacant_key().is_err())
+        {
           return;
         }
 
@@ -507,10 +521,6 @@ where
                 );
                 return;
               }
-            }
-            // A zero cap collects nothing.
-            if self.max_answers == 0 {
-              return;
             }
             // Store the rdata in canonical (decompressed) wire form preserving
             // original case for display; only keep a separate key buffer when

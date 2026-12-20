@@ -11,8 +11,11 @@ mod withdrawal;
 
 pub(super) type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
+pub(super) type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
 
-pub(super) type TestEndp = Endpoint<StdInstant, rand::rngs::StdRng, SlabPools>;
+pub(super) type CustomEndp<I> = Endpoint<I, rand::rngs::StdRng, SlabPools>;
+
+pub(super) type TestEndp = CustomEndp<StdInstant>;
 
 
 pub(super) fn build_endpoint() -> TestEndp {

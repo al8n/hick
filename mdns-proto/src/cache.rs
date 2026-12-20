@@ -6,7 +6,7 @@ use crate::{
   Instant, Name, Pool,
   backend::RdataBuf,
   trace::*,
-  wire::{ResourceClass, ResourceType},
+  wire::{MdnsClass, ResourceClass, ResourceType},
 };
 
 /// One cached resource record.
@@ -93,22 +93,40 @@ impl<I: Instant> CacheEntry<I> {
 /// Default maximum number of cache entries before eviction kicks in.
 const DEFAULT_MAX_ENTRIES: usize = 1024;
 
-/// Minimum power-of-two slot table capacity for [`CacheIndex`].
+/// Minimum power-of-two bucket table capacity for [`CacheIndex`].
 const MIN_INDEX_CAP: usize = 16;
 
+/// Minimum expired-entry count in a partial sweep before [`Cache::sweep_expired`]
+/// compacts [`CacheIndex`] in one `O(cap + len)` bulk retain pass instead of
+/// per-key chain removals.
+const BULK_RETAIN_THRESHOLD: usize = 8;
+
+/// Upper bound on retained capacity for [`Cache::scratch_keys`] after a sweep or
+/// cache-flush clamp, matching the default cache cap so normal caches never
+/// reallocate while custom huge-cap bursts release temporary scratch.
+const MAX_RETAINED_SCRATCH_KEYS: usize = DEFAULT_MAX_ENTRIES;
+
+/// Sentinel node index indicating an empty bucket or chain boundary.
+const NONE: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum IndexSlot {
-  Empty,
-  Occupied { hash: u64, key: usize },
+struct IndexNode {
+  rrset_hash: u64,
+  exact_hash: u64,
+  key: usize,
+  rrset_prev: u32,
+  rrset_next: u32,
+  exact_prev: u32,
+  exact_next: u32,
 }
 
 /// Deterministic FNV-1a + SplitMix64 hash of the canonical `(name, rtype, rclass)`
-/// cache identity.
+/// RRset identity.
 ///
 /// The index is strictly a hint: every lookup verifies full `(name, rtype, rclass)`
 /// equality against the live [`CacheEntry`] in the backing pool.
 #[inline]
-fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
+pub(crate) fn hash_rrset(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
   let mut h: u64 = 0xcbf2_9ce4_8422_2325;
   for &b in name.as_bytes() {
     h ^= u64::from(b);
@@ -125,28 +143,50 @@ fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
   h ^ (h >> 31)
 }
 
-/// Open-addressed secondary index mapping `(name, rtype, rclass)` hashes to
-/// backing pool keys, with backward-shift deletion and capacity retention across
-/// sweeps.
-///
-/// Multiple pool entries may share the same `(name, rtype, rclass)` (multi-record
-/// RRsets) or collide in hash; each live entry occupies one distinct slot in the
-/// contiguous probe run starting at its home bucket `(hash as usize) & mask`.
+/// Deterministic hash of the full `(name, rtype, rclass, rdata)` record
+/// identity built from `rrset_hash` and canonical folded `rdata`.
+#[inline]
+fn hash_exact(rrset_hash: u64, rdata: &[u8]) -> u64 {
+  let mut h = rrset_hash ^ 0x9e37_79b9_7f4a_7c15;
+  for &b in rdata {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  h ^= u64::try_from(rdata.len()).unwrap_or(u64::MAX);
+  h = h.wrapping_mul(0x0100_0000_01b3);
+  h ^= h >> 30;
+  h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  h ^= h >> 27;
+  h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+  h ^ (h >> 31)
+}
+
+/// Dual-chain flat-arena secondary index mapping both RRset identity
+/// `(name, rtype, rclass)` and exact record identity `(name, rtype, rclass, rdata)`
+/// to backing pool keys, with `O(1)` insertion, `O(1)` exact dedup/goodbye/removal,
+/// `O(cap + len)` rehash and bulk retain, and capacity retention across sweeps.
 struct CacheIndex {
-  slots: std::vec::Vec<IndexSlot>,
-  len: usize,
+  rrset_buckets: std::vec::Vec<u32>,
+  exact_buckets: std::vec::Vec<u32>,
+  nodes: std::vec::Vec<IndexNode>,
 }
 
 impl CacheIndex {
   const fn new() -> Self {
     Self {
-      slots: std::vec::Vec::new(),
-      len: 0,
+      rrset_buckets: std::vec::Vec::new(),
+      exact_buckets: std::vec::Vec::new(),
+      nodes: std::vec::Vec::new(),
     }
   }
 
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  fn len(&self) -> usize {
+    self.nodes.len()
+  }
+
   #[inline]
-  fn home_slot(hash: u64, mask: usize) -> usize {
+  fn bucket_of(hash: u64, mask: usize) -> usize {
     // Low bits of the 64-bit hash modulo the power-of-two table mask; truncation
     // on 32-bit targets is intentional.
     #[allow(clippy::cast_possible_truncation)]
@@ -154,11 +194,17 @@ impl CacheIndex {
     raw & mask
   }
 
-  fn insert(&mut self, hash: u64, key: usize) {
-    let cap = self.slots.len();
-    let next_len = self.len.saturating_add(1);
-    // Keep load factor <= 75% so at least 25% of slots stay empty and probe runs
-    // remain O(1) expected length.
+  fn insert(&mut self, rrset_hash: u64, exact_hash: u64, key: usize) {
+    let Ok(node_idx) = u32::try_from(self.nodes.len()) else {
+      return;
+    };
+    if node_idx == NONE {
+      return;
+    }
+    let cap = self.rrset_buckets.len();
+    let next_len = self.nodes.len().saturating_add(1);
+    // Keep load factor <= 75% so both RRset and exact chains stay O(1) expected
+    // length without linear-probing spillover.
     if cap == 0 || next_len.saturating_mul(4) > cap.saturating_mul(3) {
       let new_cap = if cap == 0 {
         MIN_INDEX_CAP
@@ -167,147 +213,329 @@ impl CacheIndex {
       };
       self.rehash(new_cap);
     }
-    if self.insert_into_table(hash, key) {
-      self.len = self.len.saturating_add(1);
+    let cap = self.rrset_buckets.len();
+    if cap == 0 {
+      return;
+    }
+    let mask = cap.wrapping_sub(1);
+    let rb = Self::bucket_of(rrset_hash, mask);
+    let eb = Self::bucket_of(exact_hash, mask);
+    let old_rrset_head = self.rrset_buckets.get(rb).copied().unwrap_or(NONE);
+    let old_exact_head = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
+    self.nodes.push(IndexNode {
+      rrset_hash,
+      exact_hash,
+      key,
+      rrset_prev: NONE,
+      rrset_next: old_rrset_head,
+      exact_prev: NONE,
+      exact_next: old_exact_head,
+    });
+    if let Some(head) = self.rrset_buckets.get_mut(rb) {
+      *head = node_idx;
+    }
+    if old_rrset_head != NONE
+      && let Ok(old_idx) = usize::try_from(old_rrset_head)
+      && let Some(old_node) = self.nodes.get_mut(old_idx)
+    {
+      old_node.rrset_prev = node_idx;
+    }
+    if let Some(head) = self.exact_buckets.get_mut(eb) {
+      *head = node_idx;
+    }
+    if old_exact_head != NONE
+      && let Ok(old_idx) = usize::try_from(old_exact_head)
+      && let Some(old_node) = self.nodes.get_mut(old_idx)
+    {
+      old_node.exact_prev = node_idx;
     }
   }
 
-  fn insert_into_table(&mut self, hash: u64, key: usize) -> bool {
-    let cap = self.slots.len();
+  /// Re-links every live node in `self.nodes` into both bucket tables in a
+  /// single `O(cap + len)` pass with zero probing and zero heap allocation.
+  fn rebuild_buckets(&mut self) {
+    let cap = self.rrset_buckets.len();
     if cap == 0 {
-      return false;
+      return;
     }
+    self.rrset_buckets.fill(NONE);
+    self.exact_buckets.fill(NONE);
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      if let Some(slot) = self.slots.get_mut(idx)
-        && matches!(*slot, IndexSlot::Empty)
-      {
-        *slot = IndexSlot::Occupied { hash, key };
-        return true;
+    for idx in 0..self.nodes.len() {
+      let Ok(node_idx) = u32::try_from(idx) else {
+        break;
+      };
+      let Some((rrset_hash, exact_hash)) = self
+        .nodes
+        .get(idx)
+        .map(|n| (n.rrset_hash, n.exact_hash))
+      else {
+        break;
+      };
+      let rb = Self::bucket_of(rrset_hash, mask);
+      let eb = Self::bucket_of(exact_hash, mask);
+      let old_rrset_head = self.rrset_buckets.get(rb).copied().unwrap_or(NONE);
+      let old_exact_head = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
+      if let Some(node) = self.nodes.get_mut(idx) {
+        node.rrset_prev = NONE;
+        node.rrset_next = old_rrset_head;
+        node.exact_prev = NONE;
+        node.exact_next = old_exact_head;
       }
-      idx = idx.wrapping_add(1) & mask;
+      if let Some(head) = self.rrset_buckets.get_mut(rb) {
+        *head = node_idx;
+      }
+      if old_rrset_head != NONE
+        && let Ok(old_idx) = usize::try_from(old_rrset_head)
+        && let Some(old_node) = self.nodes.get_mut(old_idx)
+      {
+        old_node.rrset_prev = node_idx;
+      }
+      if let Some(head) = self.exact_buckets.get_mut(eb) {
+        *head = node_idx;
+      }
+      if old_exact_head != NONE
+        && let Ok(old_idx) = usize::try_from(old_exact_head)
+        && let Some(old_node) = self.nodes.get_mut(old_idx)
+      {
+        old_node.exact_prev = node_idx;
+      }
     }
-    false
   }
 
   fn rehash(&mut self, new_cap: usize) {
-    let new_cap = new_cap.max(MIN_INDEX_CAP).next_power_of_two();
-    let old = core::mem::replace(&mut self.slots, std::vec![IndexSlot::Empty; new_cap]);
-    self.len = 0;
-    for slot in old {
-      if let IndexSlot::Occupied { hash, key } = slot
-        && self.insert_into_table(hash, key)
-      {
-        self.len = self.len.saturating_add(1);
-      }
-    }
+    let Some(new_cap) = new_cap.max(MIN_INDEX_CAP).checked_next_power_of_two() else {
+      return;
+    };
+    self.rrset_buckets.resize(new_cap, NONE);
+    self.exact_buckets.resize(new_cap, NONE);
+    self.rebuild_buckets();
   }
 
-  fn remove(&mut self, hash: u64, key: usize) -> bool {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+  fn remove(&mut self, rrset_hash: u64, exact_hash: u64, key: usize) -> bool {
+    let cap = self.exact_buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return false;
     }
     let mask = cap.wrapping_sub(1);
-    let mut hole = Self::home_slot(hash, mask);
-    let mut found = false;
-    for _ in 0..cap {
-      match self.slots.get(hole).copied() {
-        Some(IndexSlot::Empty) | None => return false,
-        Some(IndexSlot::Occupied { hash: sh, key: sk }) if sh == hash && sk == key => {
-          found = true;
-          break;
-        }
-        Some(IndexSlot::Occupied { .. }) => {
-          hole = hole.wrapping_add(1) & mask;
-        }
+    let eb = Self::bucket_of(exact_hash, mask);
+    let mut cur = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
+    let mut found: Option<usize> = None;
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        break;
       }
-    }
-    if !found {
-      return false;
-    }
-    if let Some(slot) = self.slots.get_mut(hole) {
-      *slot = IndexSlot::Empty;
-    }
-    self.len = self.len.saturating_sub(1);
-
-    // Backward-shift displaced entries in the remainder of this probe cluster so
-    // every surviving entry (including hash collisions and duplicate RRset keys)
-    // stays in a contiguous non-empty run from its home bucket without tombstones.
-    let mut cursor = hole.wrapping_add(1) & mask;
-    for _ in 0..cap {
-      let (ch, ck) = match self.slots.get(cursor).copied() {
-        Some(IndexSlot::Occupied { hash: ch, key: ck }) => (ch, ck),
-        _ => break,
+      let Ok(idx) = usize::try_from(cur) else {
+        break;
       };
-      let ideal = Self::home_slot(ch, mask);
-      let dist_hole = hole.wrapping_sub(ideal) & mask;
-      let dist_cursor = cursor.wrapping_sub(ideal) & mask;
-      if dist_hole < dist_cursor {
-        if let Some(dst) = self.slots.get_mut(hole) {
-          *dst = IndexSlot::Occupied { hash: ch, key: ck };
-        }
-        if let Some(src) = self.slots.get_mut(cursor) {
-          *src = IndexSlot::Empty;
-        }
-        hole = cursor;
+      let Some(node) = self.nodes.get(idx) else {
+        break;
+      };
+      if node.exact_hash == exact_hash && node.rrset_hash == rrset_hash && node.key == key {
+        found = Some(idx);
+        break;
       }
-      cursor = cursor.wrapping_add(1) & mask;
+      cur = node.exact_next;
+    }
+    let Some(target_idx) = found else {
+      return false;
+    };
+    let Some(target) = self.nodes.get(target_idx).copied() else {
+      return false;
+    };
+
+    // Unlink `target` from BOTH chains BEFORE popping the arena tail, so if the
+    // tail node was adjacent to `target` in either chain its links are already
+    // updated and never dangle at `target_idx`.
+    let rb = Self::bucket_of(target.rrset_hash, mask);
+    if target.rrset_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(target.rrset_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.rrset_next = target.rrset_next;
+      }
+    } else if let Some(head) = self.rrset_buckets.get_mut(rb) {
+      *head = target.rrset_next;
+    }
+    if target.rrset_next != NONE
+      && let Ok(next_idx) = usize::try_from(target.rrset_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.rrset_prev = target.rrset_prev;
+    }
+
+    if target.exact_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(target.exact_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.exact_next = target.exact_next;
+      }
+    } else if let Some(head) = self.exact_buckets.get_mut(eb) {
+      *head = target.exact_next;
+    }
+    if target.exact_next != NONE
+      && let Ok(next_idx) = usize::try_from(target.exact_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.exact_prev = target.exact_prev;
+    }
+
+    // Compact `nodes` in O(1) by moving the tail node into `target_idx` and
+    // rewriting its immediate neighbors in both chains.
+    let Some(moved) = self.nodes.pop() else {
+      return true;
+    };
+    if target_idx == self.nodes.len() {
+      return true;
+    }
+    let Ok(new_idx) = u32::try_from(target_idx) else {
+      return true;
+    };
+    if let Some(slot) = self.nodes.get_mut(target_idx) {
+      *slot = moved;
+    }
+    if moved.rrset_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(moved.rrset_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.rrset_next = new_idx;
+      }
+    } else {
+      let moved_rb = Self::bucket_of(moved.rrset_hash, mask);
+      if let Some(head) = self.rrset_buckets.get_mut(moved_rb) {
+        *head = new_idx;
+      }
+    }
+    if moved.rrset_next != NONE
+      && let Ok(next_idx) = usize::try_from(moved.rrset_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.rrset_prev = new_idx;
+    }
+
+    if moved.exact_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(moved.exact_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.exact_next = new_idx;
+      }
+    } else {
+      let moved_eb = Self::bucket_of(moved.exact_hash, mask);
+      if let Some(head) = self.exact_buckets.get_mut(moved_eb) {
+        *head = new_idx;
+      }
+    }
+    if moved.exact_next != NONE
+      && let Ok(next_idx) = usize::try_from(moved.exact_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.exact_prev = new_idx;
     }
     true
   }
 
   fn clear(&mut self) {
-    self.slots.fill(IndexSlot::Empty);
-    self.len = 0;
+    self.rrset_buckets.fill(NONE);
+    self.exact_buckets.fill(NONE);
+    self.nodes.clear();
   }
 
-  fn find_key(&self, hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+  /// Removes every node for which `keep(key)` is `false` and re-links surviving
+  /// nodes into both bucket tables in `O(cap + len)` time without allocating.
+  fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+    if self.nodes.is_empty() {
+      return;
+    }
+    self.nodes.retain(|node| keep(node.key));
+    self.rebuild_buckets();
+  }
+
+  fn find_exact(&self, exact_hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    let cap = self.exact_buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return None;
     }
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      match self.slots.get(idx).copied() {
-        Some(IndexSlot::Empty) | None => return None,
-        Some(IndexSlot::Occupied { hash: sh, key }) => {
-          if sh == hash && pred(key) {
-            return Some(key);
-          }
-        }
+    let mut cur = self
+      .exact_buckets
+      .get(Self::bucket_of(exact_hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return None;
       }
-      idx = idx.wrapping_add(1) & mask;
+      let idx = usize::try_from(cur).ok()?;
+      let node = self.nodes.get(idx)?;
+      if node.exact_hash == exact_hash && pred(node.key) {
+        return Some(node.key);
+      }
+      cur = node.exact_next;
     }
     None
   }
 
-  fn for_each_key(&self, hash: u64, mut f: impl FnMut(usize)) {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+  fn find_rrset(&self, rrset_hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    let cap = self.rrset_buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
+      return None;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut cur = self
+      .rrset_buckets
+      .get(Self::bucket_of(rrset_hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return None;
+      }
+      let idx = usize::try_from(cur).ok()?;
+      let node = self.nodes.get(idx)?;
+      if node.rrset_hash == rrset_hash && pred(node.key) {
+        return Some(node.key);
+      }
+      cur = node.rrset_next;
+    }
+    None
+  }
+
+  fn for_each_rrset(&self, rrset_hash: u64, mut f: impl FnMut(usize)) {
+    let cap = self.rrset_buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return;
     }
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      match self.slots.get(idx).copied() {
-        Some(IndexSlot::Empty) | None => return,
-        Some(IndexSlot::Occupied { hash: sh, key }) => {
-          if sh == hash {
-            f(key);
-          }
-        }
+    let mut cur = self
+      .rrset_buckets
+      .get(Self::bucket_of(rrset_hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return;
       }
-      idx = idx.wrapping_add(1) & mask;
+      let Ok(idx) = usize::try_from(cur) else {
+        return;
+      };
+      let Some(node) = self.nodes.get(idx) else {
+        return;
+      };
+      if node.rrset_hash == rrset_hash {
+        f(node.key);
+      }
+      cur = node.rrset_next;
     }
   }
 }
 
 enum LookupOutcome<I> {
   Done(Option<usize>),
-  Insert { hash: u64, expires_at: I },
+  Insert {
+    rrset_hash: u64,
+    exact_hash: u64,
+    expires_at: I,
+  },
 }
 
 /// Passive record cache.
@@ -399,6 +627,13 @@ where
     self.entries.len() == 0
   }
 
+  /// Whether the cache cannot store any entry (logical cap `0` or an empty
+  /// zero-capacity backing pool).
+  #[inline]
+  pub(crate) fn is_zero_capacity(&self) -> bool {
+    self.max_entries == 0 || (self.entries.is_empty() && self.entries.vacant_key().is_err())
+  }
+
   #[inline]
   fn note_min_expiry_lower_bound(&mut self, candidate: I) {
     if !self.min_expiry_dirty {
@@ -445,6 +680,21 @@ where
     if self.max_entries == 0 {
       return Ok(None);
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR, never a
+    // cacheable DNS resource record.
+    if rtype == ResourceType::Opt {
+      return Ok(None);
+    }
+    if ttl == Duration::ZERO && self.entries.is_empty() {
+      return Ok(None);
+    }
+    if self.entries.is_empty()
+      && let Err(err) = self.entries.vacant_key()
+    {
+      return Err(err);
+    }
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let rdata: RdataBuf = rdata.into();
     match self.lookup_or_update(
       name.as_str(),
@@ -456,8 +706,23 @@ where
       cache_flush,
     ) {
       LookupOutcome::Done(res) => Ok(res),
-      LookupOutcome::Insert { hash, expires_at } => {
-        self.insert_fresh(hash, CacheEntry::new(name, rtype, rclass, rdata, expires_at, now))
+      LookupOutcome::Insert {
+        rrset_hash,
+        exact_hash,
+        expires_at,
+      } => {
+        let name_ref = &name;
+        let rdata_ref = &rdata;
+        self.insert_fresh(rrset_hash, exact_hash, rtype, expires_at, || {
+          CacheEntry::new(
+            name_ref.clone(),
+            rtype,
+            rclass,
+            rdata_ref.clone(),
+            expires_at,
+            now,
+          )
+        })
       }
     }
   }
@@ -483,16 +748,37 @@ where
     if self.max_entries == 0 {
       return Ok(None);
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR, never a
+    // cacheable DNS resource record.
+    if rtype == ResourceType::Opt {
+      return Ok(None);
+    }
+    if ttl == Duration::ZERO && self.entries.is_empty() {
+      return Ok(None);
+    }
+    if self.entries.is_empty()
+      && let Err(err) = self.entries.vacant_key()
+    {
+      return Err(err);
+    }
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {
       LookupOutcome::Done(res) => Ok(res),
-      LookupOutcome::Insert { hash, expires_at } => {
-        let owned_name = Name::from_canonical_str(name);
-        let owned_rdata = crate::backend::rdata_from_slice(rdata);
-        self.insert_fresh(
-          hash,
-          CacheEntry::new(owned_name, rtype, rclass, owned_rdata, expires_at, now),
+      LookupOutcome::Insert {
+        rrset_hash,
+        exact_hash,
+        expires_at,
+      } => self.insert_fresh(rrset_hash, exact_hash, rtype, expires_at, || {
+        CacheEntry::new(
+          Name::from_canonical_str(name),
+          rtype,
+          rclass,
+          crate::backend::rdata_from_slice(rdata),
+          expires_at,
+          now,
         )
-      }
+      }),
     }
   }
 
@@ -508,7 +794,8 @@ where
     now: I,
     cache_flush: bool,
   ) -> LookupOutcome<I> {
-    let hash = hash_key(name, rtype, rclass);
+    let rrset_hash = hash_rrset(name, rtype, rclass);
+    let exact_hash = hash_exact(rrset_hash, rdata);
 
     // TTL=0 → goodbye (RFC 6762 §10.1). Do NOT delete immediately: shorten the
     // matching entry to expire in ONE SECOND. Only ever SHORTENS — never extends
@@ -516,7 +803,7 @@ where
     if ttl == Duration::ZERO {
       if let Some(deadline) = now.checked_add_duration(Duration::from_secs(1)) {
         let entries = &self.entries;
-        let victim = self.index.find_key(hash, |key| {
+        let victim = self.index.find_exact(exact_hash, |key| {
           entries.get(key).is_some_and(|entry| {
             entry.rtype() == rtype
               && entry.rclass() == rclass
@@ -542,7 +829,7 @@ where
       self.scratch_keys.clear();
       let entries = &self.entries;
       let scratch = &mut self.scratch_keys;
-      self.index.for_each_key(hash, |key| {
+      self.index.for_each_rrset(rrset_hash, |key| {
         let Some(entry) = entries.get(key) else {
           return;
         };
@@ -562,11 +849,14 @@ where
         }
       });
       let mut any_clamped = false;
-      while let Some(key) = self.scratch_keys.pop() {
+      for key in self.scratch_keys.drain(..) {
         if let Some(entry) = self.entries.get_mut(key) {
           entry.expires_at = deadline;
           any_clamped = true;
         }
+      }
+      if self.scratch_keys.capacity() > MAX_RETAINED_SCRATCH_KEYS {
+        self.scratch_keys.shrink_to(MAX_RETAINED_SCRATCH_KEYS);
       }
       if any_clamped {
         self.note_min_expiry_lower_bound(deadline);
@@ -575,9 +865,10 @@ where
 
     let expires_at = now.checked_add_duration(ttl).unwrap_or(now);
 
-    // Deduplicate: refresh the expiration of an existing matching entry.
+    // Deduplicate in O(1) via exact-identity hash: refresh an existing matching
+    // entry without scanning sibling RRset members.
     let entries = &self.entries;
-    let update_key = self.index.find_key(hash, |key| {
+    let update_key = self.index.find_exact(exact_hash, |key| {
       entries.get(key).is_some_and(|entry| {
         entry.rtype() == rtype
           && entry.rclass() == rclass
@@ -609,13 +900,25 @@ where
       return LookupOutcome::Done(Some(key));
     }
 
-    LookupOutcome::Insert { hash, expires_at }
+    LookupOutcome::Insert {
+      rrset_hash,
+      exact_hash,
+      expires_at,
+    }
   }
 
-  fn insert_fresh(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<Option<usize>, P::Error> {
-    let rtype = entry.rtype();
+  fn insert_fresh(
+    &mut self,
+    rrset_hash: u64,
+    exact_hash: u64,
+    rtype: ResourceType,
+    expires_at: I,
+    make_entry: impl FnMut() -> CacheEntry<I>,
+  ) -> Result<Option<usize>, P::Error> {
     let _ = rtype;
-    let result = self.bounded_insert(hash, entry).map(Some);
+    let result = self
+      .bounded_insert(rrset_hash, exact_hash, expires_at, make_entry)
+      .map(Some);
     if result.is_ok() {
       trace!(
         target: "mdns_proto::cache",
@@ -654,8 +957,9 @@ where
     }
     if let Some((vk, _)) = victim {
       if let Some(removed) = self.entries.try_remove(vk) {
-        let h = hash_key(removed.name().as_str(), removed.rtype(), removed.rclass());
-        self.index.remove(h, vk);
+        let rh = hash_rrset(removed.name().as_str(), removed.rtype(), removed.rclass());
+        let eh = hash_exact(rh, removed.rdata_slice());
+        self.index.remove(rh, eh, vk);
       }
       self.min_expiry = second_exp;
       self.min_expiry_dirty = false;
@@ -677,26 +981,47 @@ where
     }
   }
 
-  /// Insert `entry` into the backing pool while respecting `max_entries`
-  /// without cloning `entry`.
+  /// Insert an entry produced by `make_entry` into the backing pool while
+  /// respecting `max_entries`.
   ///
   /// Algorithm:
   /// 1. Proactive eviction: if the pool is at or above `max_entries`, evict the
   ///    soonest-expiring entry BEFORE inserting.
-  /// 2. Reactive eviction: if a fixed-capacity pool still has no vacant slot
-  ///    (capacity below `max_entries`), evict the soonest-expiring entry once
-  ///    before moving `entry` into the pool.
-  /// 3. Insert into the pool and secondary index and update `min_expiry`.
-  fn bounded_insert(&mut self, hash: u64, entry: CacheEntry<I>) -> Result<usize, P::Error> {
+  /// 2. Fixed-capacity pre-check: if `vacant_key()` reports the backing pool is
+  ///    already full (e.g. `ArrayPool<_, CACHE>` with `CACHE < max_entries`),
+  ///    return the error immediately on a zero-capacity pool without calling
+  ///    `make_entry`, or evict the soonest-expiring entry once before calling
+  ///    `make_entry` so the entry is materialized only once.
+  /// 3. Reactive fallback + single retry: if a growable fallible pool still
+  ///    returns an error from `insert`, evict the soonest-expiring entry and
+  ///    retry once.
+  /// 4. Record the new key in the secondary index and update `min_expiry`.
+  fn bounded_insert(
+    &mut self,
+    rrset_hash: u64,
+    exact_hash: u64,
+    expires_at: I,
+    mut make_entry: impl FnMut() -> CacheEntry<I>,
+  ) -> Result<usize, P::Error> {
     if self.entries.len() >= self.max_entries {
       self.evict_soonest(true);
     }
-    if self.entries.vacant_key().is_err() {
+    if let Err(err) = self.entries.vacant_key() {
+      if self.entries.is_empty() {
+        return Err(err);
+      }
       self.evict_soonest(false);
     }
-    let expires_at = entry.expires_at();
-    let key = self.entries.insert(entry)?;
-    self.index.insert(hash, key);
+    let key = match self.entries.insert(make_entry()) {
+      Ok(k) => k,
+      Err(_) => {
+        if !self.entries.is_empty() {
+          self.evict_soonest(false);
+        }
+        self.entries.insert(make_entry())?
+      }
+    };
+    self.index.insert(rrset_hash, exact_hash, key);
     self.note_min_expiry_lower_bound(expires_at);
     Ok(key)
   }
@@ -721,18 +1046,28 @@ where
       }
     }
     let clearing_all = self.scratch_keys.len() == self.entries.len();
+    let bulk_retain = !clearing_all && self.scratch_keys.len() >= BULK_RETAIN_THRESHOLD;
     let mut removed = 0usize;
-    while let Some(key) = self.scratch_keys.pop() {
+    for key in self.scratch_keys.drain(..) {
       if let Some(entry) = self.entries.try_remove(key) {
         removed = removed.saturating_add(1);
-        if !clearing_all {
-          let h = hash_key(entry.name().as_str(), entry.rtype(), entry.rclass());
-          self.index.remove(h, key);
+        if !clearing_all && !bulk_retain {
+          let rh = hash_rrset(entry.name().as_str(), entry.rtype(), entry.rclass());
+          let eh = hash_exact(rh, entry.rdata_slice());
+          self.index.remove(rh, eh, key);
         }
       }
     }
-    if clearing_all && removed > 0 {
-      self.index.clear();
+    if clearing_all && self.entries.is_empty() {
+      if removed > 0 {
+        self.index.clear();
+      }
+    } else if (bulk_retain || clearing_all) && removed > 0 {
+      let entries = &self.entries;
+      self.index.retain(|k| entries.get(k).is_some());
+    }
+    if self.scratch_keys.capacity() > MAX_RETAINED_SCRATCH_KEYS {
+      self.scratch_keys.shrink_to(MAX_RETAINED_SCRATCH_KEYS);
     }
     self.min_expiry = next_min;
     self.min_expiry_dirty = false;
@@ -772,10 +1107,12 @@ where
   /// Look up whether the cache contains a record matching
   /// `(name, rtype, rclass)`.  class is part of the cache key.
   pub fn contains(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> bool {
-    let hash = hash_key(name.as_str(), rtype, rclass);
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
+    let rrset_hash = hash_rrset(name.as_str(), rtype, rclass);
     self
       .index
-      .find_key(hash, |key| {
+      .find_rrset(rrset_hash, |key| {
         self.entries.get(key).is_some_and(|e| {
           e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
         })
@@ -790,9 +1127,11 @@ where
   /// check cannot tell you whether the full RRSet landed.  Use this for
   /// RRSet-coherency checks.
   pub fn count_matching(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> usize {
-    let hash = hash_key(name.as_str(), rtype, rclass);
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
+    let rrset_hash = hash_rrset(name.as_str(), rtype, rclass);
     let mut count = 0usize;
-    self.index.for_each_key(hash, |key| {
+    self.index.for_each_rrset(rrset_hash, |key| {
       if self.entries.get(key).is_some_and(|e| {
         e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
       }) {

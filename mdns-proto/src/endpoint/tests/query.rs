@@ -1656,3 +1656,226 @@ fn debug_and_to_query_into_event() {
   ));
 }
 
+#[test]
+fn query_class_and_type_normalization_roundtrips_answers() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+
+  let src: SocketAddr = "192.0.2.40:5353".parse().unwrap();
+  let now = StdInstant::now();
+  let host = Name::try_from_str("norm.local.").unwrap();
+
+  // Both QU=false and QU=true for raw 0x8001 (-> In) and 0x80ff (-> Any).
+  for qu in [false, true] {
+    for (raw_class, expected_class) in [
+      (0x8001u16, ResourceClass::In),
+      (0x80FFu16, ResourceClass::Any),
+    ] {
+      let mut e = build_endpoint();
+      let spec = QuerySpec::new(host.clone(), ResourceType::A)
+        .with_qclass(ResourceClass::from_u16(raw_class))
+        .with_unicast_response(qu);
+      assert_eq!(spec.qclass(), expected_class);
+
+      let h = e.try_start_query(spec, now).unwrap();
+      let mut tx_buf = [0u8; 512];
+      let tx = e
+        .poll_query_transmit(h, || now, &mut tx_buf)
+        .unwrap()
+        .expect("initial question must be emitted");
+      let reader = MessageReader::try_parse(&tx_buf[..tx.size()]).unwrap();
+      let q = reader.questions().next().unwrap();
+      assert_eq!(q.mdns_class().class(), expected_class);
+      assert_eq!(q.mdns_class().high_bit(), qu);
+      e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+      // Feed both a normal IN answer and a cache-flushed IN answer.
+      for (ip, flush) in [
+        (Ipv4Addr::new(192, 0, 2, 1), false),
+        (Ipv4Addr::new(192, 0, 2, 2), true),
+      ] {
+        let mut rx_buf = [0u8; 512];
+        let mut hdr = Header::new();
+        hdr.flags_mut().set_response(true);
+        let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+          MessageBuilder::try_new(&mut rx_buf, hdr).unwrap();
+        b.push_a_answer(&host, 120, ip, flush).unwrap();
+        let n = b.finish().unwrap();
+        let evs: std::vec::Vec<_> = e
+          .handle(now, Received::new(src, &rx_buf[..n], Provenance::NotFromUs))
+          .unwrap()
+          .collect::<Result<_, _>>()
+          .unwrap();
+        assert!(
+          evs
+            .iter()
+            .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+          "normalized query must emit ToQuery for matching IN answer (flush={flush})"
+        );
+      }
+      assert_eq!(
+        e.collected_answers(h).count(),
+        2,
+        "raw class {raw_class:#06x} with qu={qu} must collect both normal and cache-flushed IN answers"
+      );
+    }
+  }
+
+  // Raw Unknown(2) normalizes to ResourceType::Ns and matches NS wire answers.
+  let mut e = build_endpoint();
+  let spec = QuerySpec::new(host.clone(), ResourceType::Unknown(2));
+  assert_eq!(spec.qtype(), ResourceType::Ns);
+  let h = e.try_start_query(spec, now).unwrap();
+  let mut tx_buf = [0u8; 512];
+  let tx = e
+    .poll_query_transmit(h, || now, &mut tx_buf)
+    .unwrap()
+    .unwrap();
+  let q = MessageReader::try_parse(&tx_buf[..tx.size()])
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap();
+  assert_eq!(q.qtype(), ResourceType::Ns);
+  e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+  // Build QR=1 response carrying one NS answer for `norm.local.`.
+  let mut pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+  pkt.extend_from_slice(b"\x04norm\x05local\x00");
+  pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  pkt.extend_from_slice(&120u32.to_be_bytes());
+  let rdata = b"\x03ns1\x05local\x00";
+  pkt.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+  pkt.extend_from_slice(rdata);
+  let evs: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h))
+  );
+  assert_eq!(e.collected_answers(h).count(), 1);
+  assert!(e.cache.contains(
+    &host,
+    ResourceType::Unknown(2),
+    ResourceClass::from_u16(0x8001)
+  ));
+  assert_eq!(
+    e.cache.count_matching(
+      &host,
+      ResourceType::Unknown(2),
+      ResourceClass::from_u16(0x8001)
+    ),
+    1
+  );
+}
+
+#[test]
+fn root_name_query_matches_literal_and_compressed_root_answers() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.43:5353".parse().unwrap();
+  let now = StdInstant::now();
+
+  let root_dot = Name::try_from_str(".").unwrap();
+  let root_empty = Name::try_from_str("").unwrap();
+  assert_eq!(root_dot, root_empty);
+  assert_eq!(root_dot.as_str(), "");
+
+  let h = e
+    .try_start_query(QuerySpec::new(root_dot, ResourceType::Ns), now)
+    .unwrap();
+  let mut tx_buf = [0u8; 512];
+  let tx = e
+    .poll_query_transmit(h, || now, &mut tx_buf)
+    .unwrap()
+    .unwrap();
+  let tx_q = MessageReader::try_parse(&tx_buf[..tx.size()])
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap();
+  assert!(tx_q.qname().is_root());
+  assert!(tx_q.qname().labels().next().is_none());
+  e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+  // (1) Literal root owner (0x00) NS answer.
+  let mut literal_pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+  literal_pkt.push(0x00);
+  literal_pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  literal_pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  literal_pkt.extend_from_slice(&120u32.to_be_bytes());
+  let ns1 = b"\x03ns1\x07example\x00";
+  literal_pkt.extend_from_slice(&u16::try_from(ns1.len()).unwrap().to_be_bytes());
+  literal_pkt.extend_from_slice(ns1);
+
+  let evs1: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &literal_pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs1
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+    "literal root answer must route to root query"
+  );
+
+  // (2) Compressed root owner (pointer 0xC0 0x0C to root QNAME at offset 12) NS answer.
+  let mut comp_pkt = std::vec![0, 0, 0x84, 0x00, 0, 1, 0, 1, 0, 0, 0, 0];
+  comp_pkt.extend_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x01]); // Q: . NS IN at offset 12
+  comp_pkt.extend_from_slice(&[0xC0, 0x0C]); // compressed pointer to root 0x00 at offset 12
+  comp_pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  comp_pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  comp_pkt.extend_from_slice(&120u32.to_be_bytes());
+  let ns2 = b"\x03ns2\x07example\x00";
+  comp_pkt.extend_from_slice(&u16::try_from(ns2.len()).unwrap().to_be_bytes());
+  comp_pkt.extend_from_slice(ns2);
+
+  let evs2: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &comp_pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs2
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+    "compressed root answer must route to root query"
+  );
+  assert_eq!(
+    e.collected_answers(h).count(),
+    2,
+    "root query must collect both literal and compressed root NS answers"
+  );
+
+  // Non-root names and malformed pointer cycles must NOT match root.
+  let non_root_pkt = [
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header QDCOUNT=1
+    1, b'a', 0, 0, 1, 0, 1, // Q: a. A IN
+  ];
+  let non_root = MessageReader::try_parse(&non_root_pkt)
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap()
+    .qname();
+  assert!(!names_match_str("", &non_root));
+  assert!(!names_match_str(".", &non_root));
+
+  let cyclic_pkt = [
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header QDCOUNT=1
+    0xC0, 0x0C, 0, 1, 0, 1, // QNAME is self-referential pointer to offset 12
+  ];
+  let cyclic = MessageReader::try_parse(&cyclic_pkt)
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap()
+    .qname();
+  assert!(!names_match_str("", &cyclic));
+  assert!(!names_match_str(".", &cyclic));
+}
+

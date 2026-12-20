@@ -33,6 +33,10 @@ where
     spec: QuerySpec,
     now: I,
   ) -> Result<QueryHandle, StartQueryError> {
+    self
+      .queries
+      .vacant_key()
+      .map_err(|_| StartQueryError::StorageFull(StorageFullError))?;
     let new_h = self.next_query_handle;
     self.next_query_handle = self.next_query_handle.saturating_add(1);
     let handle = QueryHandle::from_raw(new_h);

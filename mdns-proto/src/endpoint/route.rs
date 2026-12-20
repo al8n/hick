@@ -65,10 +65,11 @@ where
   /// Cursor for the one-proposal-per-service fan-out of `AuthorityProposals`.
   pub(crate) proposal_service_cursor: Option<usize>,
   pub(crate) question_idx: u16,
-  /// Per-question service cursor: the slab key from which to resume iterating
-  /// services for the current question. Allows ALL matching services to receive
-  /// a `ServiceEvent::Question` for a single question before advancing to the
-  /// next question.
+  /// Per-question service cursor: the 0-based iteration position in
+  /// `self.endpoint.services.iter()` from which to resume for the current
+  /// question. Allows ALL matching services to receive a `ServiceEvent::Question`
+  /// for a single question before advancing to the next question, regardless of
+  /// pool iteration order or slot reuse.
   pub(crate) service_cursor: usize,
   pub(crate) answer_idx: u16,
   pub(crate) authority_idx: u16,
@@ -80,10 +81,10 @@ where
   /// the current `answer_idx` across multiple `next()` calls without
   /// buffering events.  `None` means "have not started query fan-out for
   /// this record" — `next()` does the service-side pass plus finds the
-  /// FIRST matching query.  `Some(k)` means "mid fan-out — resume scanning
-  /// `self.queries` from slab key `k`."  Resets to `None` whenever
-  /// `answer_idx` advances, so the cursor is always paired with the
-  /// current answer record.
+  /// FIRST matching query.  `Some(pos)` means "mid fan-out — resume scanning
+  /// `self.queries.iter()` at 0-based iteration position `pos`."  Resets to
+  /// `None` whenever `answer_idx` advances, so the cursor is always paired
+  /// with the current answer record.
   ///
   /// A cursor rather than a buffer because the inbound packet path may not
   /// allocate: `Vec::push` is infallible, so under allocator pressure it aborts
@@ -97,8 +98,8 @@ where
   /// `service_type` for a PTR known-answer hint, or multiple services
   /// sharing a host name).  Same shape as `answer_query_cursor`:
   /// `None` = haven't started service-side fan-out for this record;
-  /// `Some(k)` = resume scan from slab key `k`.  Reset to `None` when
-  /// `answer_idx` advances.
+  /// `Some(pos)` = resume scan at 0-based iteration position `pos`.  Reset to
+  /// `None` when `answer_idx` advances.
   ///
   /// The scan may not stop at the first matching service: the one that owns a
   /// PTR known-answer — and so holds the rdata that would suppress — need not be
@@ -115,8 +116,8 @@ where
   /// cursor for fanning out authority-section conflict events
   /// (ProbeConflict / HostConflict) across multiple services that
   /// share a host name.  `None` = haven't started fan-out for the
-  /// current authority record; `Some(k)` = resume scan from slab key
-  /// `k`.  Same shape as the other answer/question cursors.
+  /// current authority record; `Some(pos)` = resume scan at 0-based iteration
+  /// position `pos`.  Same shape as the other answer/question cursors.
   ///
   /// Breaking on the first match and advancing `authority_idx` would deliver a
   /// peer probe for a shared host name to only one of the services sharing that
@@ -478,7 +479,7 @@ where
     start: usize,
     origin: ConflictOrigin,
     slot: RecordSlot,
-  ) -> Option<(usize, ServiceEvent<'a>)> {
+  ) -> Option<(usize, usize, ServiceEvent<'a>)> {
     if r.mdns_class().class() != ResourceClass::In {
       return None;
     }
@@ -490,8 +491,8 @@ where
     if self.relinquished_screens(r, slot).is_relinquished() {
       return None;
     }
-    for (key, route) in self.endpoint.services.iter() {
-      if key < start {
+    for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
+      if pos < start {
         continue;
       }
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -503,6 +504,7 @@ where
         && route_publishes_host_rtype(route, r.rtype())
       {
         return Some((
+          pos,
           key,
           ServiceEvent::HostConflict(HostConflict::new(*r, origin, self.datagram)),
         ));
@@ -512,8 +514,8 @@ where
   }
 
   /// The ONE conflict-routing decision for a record `r`, shared by the Answers,
-  /// Authority and Additional sections. Scans registered services from slab key
-  /// `start` and returns the next `(key, event)`:
+  /// Authority and Additional sections. Scans registered services from 0-based
+  /// iteration position `start` and returns the next `(pos, key, event)`:
   ///   * instance-name match, ANY rrtype → ProbeConflict. §8.1's input is every
   ///     type at a name being probed, so the router routes every type and the
   ///     narrower §9 rule is applied by `Service` on the established side.
@@ -537,7 +539,7 @@ where
     start: usize,
     origin: ConflictOrigin,
     slot: RecordSlot,
-  ) -> Option<(usize, ServiceEvent<'a>)> {
+  ) -> Option<(usize, usize, ServiceEvent<'a>)> {
     if r.mdns_class().class() != ResourceClass::In {
       return None;
     }
@@ -621,8 +623,8 @@ where
     // cursor yields, so an uncached record matching S services would scan the
     // whole history S + 1 times. See `RouteEvents::relinquished_screen`.
     let history = self.relinquished_screens(r, slot);
-    for (key, route) in self.endpoint.services.iter() {
-      if key < start {
+    for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
+      if pos < start {
         continue;
       }
       // A withdrawing route's service is being torn down (only its goodbye is still
@@ -672,6 +674,7 @@ where
       {
         if !history.is_relinquished() {
           return Some((
+            pos,
             key,
             ServiceEvent::HostConflict(HostConflict::new(*r, origin, self.datagram)),
           ));
@@ -748,6 +751,7 @@ where
       // input, which is every type.
       if names_match_record(route.name(), r) {
         return Some((
+          pos,
           key,
           ServiceEvent::ProbeConflict(ProbeConflict::new(
             self.src,
@@ -787,6 +791,12 @@ where
     loop {
       match self.section {
         Section::Questions => {
+          // RFC 6762 §6: questions in received responses MUST be silently
+          // ignored regardless of answering mode.
+          if self.is_response {
+            self.section = Section::Answers;
+            continue;
+          }
           // gate question→service routing on
           // `EndpointConfig::answer_questions`.  When disabled, no
           // `ServiceEvent::Question` events fire at all, so registered
@@ -833,8 +843,7 @@ where
               continue;
             }
           };
-          let could_be_a_probe = !self.is_response
-            && reader.header().authority_count() > 0
+          let could_be_a_probe = reader.header().authority_count() > 0
             && self.src.port() == crate::constants::MDNS_PORT;
           if defence_only && !could_be_a_probe {
             self.section = Section::Answers;
@@ -853,14 +862,14 @@ where
           // match. This allows ALL services sharing the same PTR name to each
           // receive a ServiceEvent::Question for this question before we move on.
           let cursor = self.service_cursor;
-          let mut found: Option<(usize, ServiceEvent<'a>)> = None;
+          let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
           // The §8.1 defence gate's answer for THIS question, taken at most once.
           // Every route reached below matched on a name equal to this question's
           // own QNAME, so the Authority Section proposes for one of them exactly
           // when it proposes for all of them.
           let mut is_a_probe: Option<bool> = None;
-          for (key, route) in self.endpoint.services.iter() {
-            if key < cursor {
+          for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
+            if pos < cursor {
               continue;
             }
             // A withdrawing route's service is gone (only its goodbye is still
@@ -916,9 +925,11 @@ where
               // of one type emitting the identical meta-PTR is benign (receivers
               // dedup the identical RR); true per-type dedup would require
               // state-aware, cross-service handling at the driver layer.
-              || is_meta_query_name(&qname)))
+              || (is_meta_query_name(&qname)
+                && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any))))
             {
               found = Some((
+                pos,
                 key,
                 ServiceEvent::Question(
                   ServiceQuestion::new(q, self.src, reader.header().id())
@@ -931,10 +942,10 @@ where
               break;
             }
           }
-          if let Some((key, ev)) = found {
-            // Advance the service cursor past this key so the next call picks up
-            // where we left off within the same question.
-            self.service_cursor = key.saturating_add(1);
+          if let Some((pos, key, ev)) = found {
+            // Advance the service cursor past this iteration position so the next
+            // call picks up where we left off within the same question.
+            self.service_cursor = pos.saturating_add(1);
             self.dispatch(key, ev);
             continue;
           }
@@ -971,7 +982,8 @@ where
           // from records being withdrawn.  Skip the whole fan-out for
           // TTL=0 — whatever the cache did with it is the only correct
           // side effect.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.answer_idx = self.answer_idx.saturating_add(1);
             self.answer_service_cursor = None;
             self.answer_service_done = false;
@@ -1034,9 +1046,9 @@ where
               // none of our RRset names, so fan it out to EVERY service (mirrors
               // how the meta QUESTION routes to all of them); each
               // service decides whether the PTR target matches its own type.
-              let mut found: Option<(usize, ServiceEvent<'a>)> = None;
-              for (key, route) in self.endpoint.services.iter() {
-                if key < start {
+              let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
+              for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
+                if pos < start {
                   continue;
                 }
                 // A withdrawing route's service is being torn down — never route a
@@ -1049,16 +1061,20 @@ where
                 if names_match_record(route.name(), &r)
                   || names_match_record(route.host(), &r)
                   || names_match_record(route.service_type(), &r)
-                  || is_meta_query_name(&r.name())
+                  || (is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr)
                 {
-                  found = Some((key, ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r))));
+                  found = Some((
+                    pos,
+                    key,
+                    ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r)),
+                  ));
                   break;
                 }
               }
               found
             };
-            if let Some((key, ev)) = next_event {
-              self.answer_service_cursor = Some(key.saturating_add(1));
+            if let Some((pos, key, ev)) = next_event {
+              self.answer_service_cursor = Some(pos.saturating_add(1));
               self.dispatch(key, ev);
               continue;
             }
@@ -1086,8 +1102,8 @@ where
             let now = self.now;
             let start = self.answer_query_cursor.unwrap_or(0);
             let mut found: Option<(usize, RouteEvent<'a>)> = None;
-            for (key, q) in self.endpoint.queries.iter() {
-              if key < start {
+            for (pos, (_, q)) in self.endpoint.queries.iter().enumerate() {
+              if pos < start {
                 continue;
               }
               if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
@@ -1095,14 +1111,14 @@ where
               }
               if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
                 found = Some((
-                  key,
+                  pos,
                   RouteEvent::ToQuery(ToQuery::new(q.handle(), QueryEvent::Answer(r))),
                 ));
                 break;
               }
             }
-            if let Some((key, ev)) = found {
-              self.answer_query_cursor = Some(key.saturating_add(1));
+            if let Some((pos, ev)) = found {
+              self.answer_query_cursor = Some(pos.saturating_add(1));
               return Some(Ok(ev));
             }
             // Query-side fan-out exhausted for this record.
@@ -1142,9 +1158,9 @@ where
             continue;
           }
           let start = self.proposal_service_cursor.unwrap_or(0);
-          let mut found: Option<(usize, ServiceEvent<'a>)> = None;
-          for (key, route) in self.endpoint.services.iter() {
-            if key < start {
+          let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
+          for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
+            if pos < start {
               continue;
             }
             #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -1153,14 +1169,15 @@ where
             }
             if self.authority_proposes_for(reader, route.name()) {
               found = Some((
+                pos,
                 key,
                 ServiceEvent::ProbeProposal(ProbeProposal::new(self.src, reader, self.datagram)),
               ));
               break;
             }
           }
-          if let Some((key, ev)) = found {
-            self.proposal_service_cursor = Some(key.saturating_add(1));
+          if let Some((pos, key, ev)) = found {
+            self.proposal_service_cursor = Some(pos.saturating_add(1));
             self.dispatch(key, ev);
             continue;
           }
@@ -1215,7 +1232,7 @@ where
           // not a peer claiming the name — emitting ProbeConflict or
           // HostConflict for it would let a withdrawing peer trigger
           // our auto-rename or HostConflict surfacing.
-          if r.ttl() == 0 {
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.authority_idx = self.authority_idx.saturating_add(1);
             self.authority_service_cursor = None;
             continue;
@@ -1243,8 +1260,8 @@ where
           } else {
             self.next_host_conflict(&r, start, ConflictOrigin::TentativeProbe, slot)
           };
-          if let Some((key, ev)) = next {
-            self.authority_service_cursor = Some(key.saturating_add(1));
+          if let Some((pos, key, ev)) = next {
+            self.authority_service_cursor = Some(pos.saturating_add(1));
             self.dispatch(key, ev);
             continue;
           }
@@ -1276,7 +1293,8 @@ where
           // TTL=0 additionals are withdrawals — already offered to the cache
           // eagerly, on the conditional terms noted in the Answer arm; do not
           // surface a ghost conflict/answer.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.additional_idx = self.additional_idx.saturating_add(1);
             self.additional_service_cursor = None;
             self.additional_service_done = false;
@@ -1304,8 +1322,8 @@ where
             } else {
               None
             };
-            if let Some((key, ev)) = next_event {
-              self.additional_service_cursor = Some(key.saturating_add(1));
+            if let Some((pos, key, ev)) = next_event {
+              self.additional_service_cursor = Some(pos.saturating_add(1));
               self.dispatch(key, ev);
               continue;
             }
@@ -1322,8 +1340,8 @@ where
             let now = self.now;
             let start = self.additional_query_cursor.unwrap_or(0);
             let mut found: Option<(usize, RouteEvent<'a>)> = None;
-            for (key, q) in self.endpoint.queries.iter() {
-              if key < start {
+            for (pos, (_, q)) in self.endpoint.queries.iter().enumerate() {
+              if pos < start {
                 continue;
               }
               if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
@@ -1331,14 +1349,14 @@ where
               }
               if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
                 found = Some((
-                  key,
+                  pos,
                   RouteEvent::ToQuery(ToQuery::new(q.handle(), QueryEvent::Answer(r))),
                 ));
                 break;
               }
             }
-            if let Some((key, ev)) = found {
-              self.additional_query_cursor = Some(key.saturating_add(1));
+            if let Some((pos, ev)) = found {
+              self.additional_query_cursor = Some(pos.saturating_add(1));
               return Some(Ok(ev));
             }
           }

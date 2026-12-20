@@ -356,7 +356,7 @@ where
             // complete: become Established and notify the caller exactly once.
             self.state = ServiceState::Established;
             self.announce_count = 2;
-            let _ = self.pending_updates.insert(ServiceUpdate::Established);
+            self.push_non_terminal_update(ServiceUpdate::Established);
             self.lifecycle_deadline = re_announce_deadline(now, self.records.ttl_secs());
             debug!(
               target: "mdns_proto::service",
@@ -525,13 +525,13 @@ where
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached
             // §10.1 goodbye instead.
-            let instance = respond::EmittedRecords::new(
+            let instance = respond::EmittedRecords::with_emitted_subtypes(
               emitted.ptr(),
               emitted.srv(),
               emitted.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              emitted.subtypes(),
+              emitted.emitted_subtypes().clone(),
               // The §6.1 NSEC is owned by the OLD instance name too, so it
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),

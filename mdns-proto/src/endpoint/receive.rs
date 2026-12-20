@@ -2,6 +2,200 @@
 
 use super::*;
 
+/// Sentinel bucket index for [`FlushTracker`].
+const FLUSH_NONE: u32 = u32::MAX;
+
+/// Minimum power-of-two bucket count for [`FlushTracker`].
+const MIN_FLUSH_BUCKETS: usize = 16;
+
+/// Upper bound on retained per-packet cache-flush marker entries on [`Endpoint`].
+/// Covers normal mDNS datagrams without reallocating while releasing oversized
+/// burst scratch after a packet finishes.
+const MAX_RETAINED_FLUSH_MARKERS: usize = 64;
+
+/// Upper bound on retained bucket slots in [`FlushTracker`].
+const MAX_RETAINED_FLUSH_BUCKETS: usize = 128;
+
+/// Upper bound on retained canonical owner-name bytes backing [`FlushTracker`].
+const MAX_RETAINED_FLUSH_NAME_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct FlushMarker {
+  hash: u64,
+  start: usize,
+  end: usize,
+  rtype: ResourceType,
+  rclass: ResourceClass,
+  next: u32,
+}
+
+/// Hash-bucketed per-packet `(name, rtype, rclass)` cache-flush deduplication
+/// tracker with `O(1)` lookup/insert, steady-state capacity reuse, and bounded
+/// post-packet retention caps.
+pub(super) struct FlushTracker {
+  buckets: std::vec::Vec<u32>,
+  markers: std::vec::Vec<FlushMarker>,
+  names: std::vec::Vec<u8>,
+}
+
+impl FlushTracker {
+  pub(super) const fn new() -> Self {
+    Self {
+      buckets: std::vec::Vec::new(),
+      markers: std::vec::Vec::new(),
+      names: std::vec::Vec::new(),
+    }
+  }
+
+  #[inline]
+  fn bucket_of(hash: u64, mask: usize) -> usize {
+    #[allow(clippy::cast_possible_truncation)]
+    let raw = hash as usize;
+    raw & mask
+  }
+
+  fn contains(&self, hash: u64, name: &str, rtype: ResourceType, rclass: ResourceClass) -> bool {
+    let cap = self.buckets.len();
+    if cap == 0 || self.markers.is_empty() {
+      return false;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut cur = self
+      .buckets
+      .get(Self::bucket_of(hash, mask))
+      .copied()
+      .unwrap_or(FLUSH_NONE);
+    let name_bytes = name.as_bytes();
+    for _ in 0..self.markers.len() {
+      if cur == FLUSH_NONE {
+        return false;
+      }
+      let Ok(idx) = usize::try_from(cur) else {
+        return false;
+      };
+      let Some(marker) = self.markers.get(idx) else {
+        return false;
+      };
+      if marker.hash == hash
+        && marker.rtype == rtype
+        && marker.rclass == rclass
+        && self.names.get(marker.start..marker.end) == Some(name_bytes)
+      {
+        return true;
+      }
+      cur = marker.next;
+    }
+    false
+  }
+
+  fn insert(&mut self, hash: u64, name: &str, rtype: ResourceType, rclass: ResourceClass) {
+    let Ok(marker_idx) = u32::try_from(self.markers.len()) else {
+      return;
+    };
+    if marker_idx == FLUSH_NONE {
+      return;
+    }
+    let cap = self.buckets.len();
+    let next_len = self.markers.len().saturating_add(1);
+    if cap == 0 || next_len.saturating_mul(4) > cap.saturating_mul(3) {
+      let target = if cap == 0 {
+        MIN_FLUSH_BUCKETS
+      } else {
+        cap.saturating_mul(2)
+      };
+      if let Some(new_cap) = target.max(MIN_FLUSH_BUCKETS).checked_next_power_of_two() {
+        self.buckets.resize(new_cap, FLUSH_NONE);
+        self.buckets.fill(FLUSH_NONE);
+        let mask = new_cap.wrapping_sub(1);
+        for (idx, marker) in self.markers.iter_mut().enumerate() {
+          let Ok(i) = u32::try_from(idx) else {
+            break;
+          };
+          let b = Self::bucket_of(marker.hash, mask);
+          let old_head = self.buckets.get(b).copied().unwrap_or(FLUSH_NONE);
+          marker.next = old_head;
+          if let Some(head) = self.buckets.get_mut(b) {
+            *head = i;
+          }
+        }
+      }
+    }
+    let cap = self.buckets.len();
+    if cap == 0 {
+      return;
+    }
+    let mask = cap.wrapping_sub(1);
+    let b = Self::bucket_of(hash, mask);
+    let old_head = self.buckets.get(b).copied().unwrap_or(FLUSH_NONE);
+    let start = self.names.len();
+    self.names.extend_from_slice(name.as_bytes());
+    let end = self.names.len();
+    self.markers.push(FlushMarker {
+      hash,
+      start,
+      end,
+      rtype,
+      rclass,
+      next: old_head,
+    });
+    if let Some(head) = self.buckets.get_mut(b) {
+      *head = marker_idx;
+    }
+  }
+
+  fn reset_and_cap(&mut self) {
+    if self.markers.is_empty() {
+      return;
+    }
+    if self.buckets.len() > MAX_RETAINED_FLUSH_BUCKETS
+      || self.buckets.capacity() > MAX_RETAINED_FLUSH_BUCKETS
+    {
+      self.buckets.clear();
+      self.buckets.shrink_to(MAX_RETAINED_FLUSH_BUCKETS);
+    } else if !self.buckets.is_empty() {
+      let cap = self.buckets.len();
+      if self.markers.len().saturating_mul(4) <= cap {
+        let mask = cap.wrapping_sub(1);
+        for marker in &self.markers {
+          if let Some(slot) = self.buckets.get_mut(Self::bucket_of(marker.hash, mask)) {
+            *slot = FLUSH_NONE;
+          }
+        }
+      } else {
+        self.buckets.fill(FLUSH_NONE);
+      }
+    }
+    self.markers.clear();
+    self.names.clear();
+    if self.markers.capacity() > MAX_RETAINED_FLUSH_MARKERS {
+      self.markers.shrink_to(MAX_RETAINED_FLUSH_MARKERS);
+    }
+    if self.names.capacity() > MAX_RETAINED_FLUSH_NAME_BYTES {
+      self.names.shrink_to(MAX_RETAINED_FLUSH_NAME_BYTES);
+    }
+  }
+
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(super) fn is_empty(&self) -> bool {
+    self.markers.is_empty() && self.names.is_empty()
+  }
+
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(super) fn markers_capacity(&self) -> usize {
+    self.markers.capacity()
+  }
+
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(super) fn buckets_capacity(&self) -> usize {
+    self.buckets.capacity()
+  }
+
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(super) fn names_capacity(&self) -> usize {
+    self.names.capacity()
+  }
+}
+
 impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
@@ -143,13 +337,7 @@ where
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidOpcode(header.flags().opcode()));
     }
-    if header.flags().response_code() != ResponseCode::NoError {
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      self.stats.packets_dropped(1);
-      return Err(HandleError::InvalidResponseCode(
-        header.flags().response_code(),
-      ));
-    }
+    let header_rcode = header.flags().response_code();
     let is_response = header.flags().is_response();
     // Self-loopback detection. The AUTHORITATIVE per-Endpoint self signal is the
     // caller's [`Provenance`]. The driver computes it by content-matching the
@@ -225,6 +413,9 @@ where
       // received datagram; skip section parsing entirely for inert packets.
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
+      if header_rcode != ResponseCode::NoError {
+        return Err(HandleError::InvalidResponseCode(header_rcode));
+      }
       self.datagram_seq = self.datagram_seq.wrapping_add(1);
       return Ok(RouteEvents {
         src,
@@ -266,6 +457,57 @@ where
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
+    // RFC 6891 §6.1.1-§6.1.3: validate EDNS0 OPT placement, EDNS version,
+    // option TLV framing, and the full 12-bit extended RCODE before applying
+    // any observation or routing effects. Placement and option-TLV violations
+    // are parse errors; unsupported EDNS versions and nonzero extended codes
+    // (e.g. BADVERS, BADKEY) are whole-datagram drops, keeping `parse_errors`
+    // and `packets_dropped` mutually exclusive per datagram.
+    let extended_rcode = match reader.edns() {
+      Ok(Some(opt)) => {
+        let rcode = ResponseCode::from_parts(header_rcode.header_low4(), opt.extended_rcode_upper());
+        if opt.version() != 0 {
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+          self.stats.packets_dropped(1);
+          return Err(HandleError::InvalidResponseCode(
+            if rcode != ResponseCode::NoError {
+              rcode
+            } else {
+              ResponseCode::BadVers
+            },
+          ));
+        }
+        for option in opt.options() {
+          if let Err(e) = option {
+            warn!(
+              target: "mdns_proto::endpoint",
+              src = %src,
+              "handle: failed to parse incoming EDNS OPT option"
+            );
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+            self.stats.parse_errors(1);
+            return Err(HandleError::Parse(e));
+          }
+        }
+        rcode
+      }
+      Ok(None) => header_rcode,
+      Err(e) => {
+        warn!(
+          target: "mdns_proto::endpoint",
+          src = %src,
+          "handle: failed to validate incoming EDNS OPT record"
+        );
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        self.stats.parse_errors(1);
+        return Err(HandleError::Parse(e));
+      }
+    };
+    if extended_rcode != ResponseCode::NoError {
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      self.stats.packets_dropped(1);
+      return Err(HandleError::InvalidResponseCode(extended_rcode));
+    }
     // + cache population: walk the answer section ONCE, eagerly
     // applying side effects so that dropping the returned `RouteEvents`
     // iterator early cannot lose state:
@@ -283,7 +525,7 @@ where
     // it reads the same permission — the two must not disagree, or the caller is
     // told about a collection that did not occur.
     if admits.observation() {
-      let populate_cache = self.config.populate_cache();
+      let populate_cache = self.config.populate_cache() && !self.cache.is_zero_capacity();
       // per-packet tracking of `(name, rtype)` pairs that have
       // already had their cache-flush eviction applied.  RFC 6762 §10.2
       // says that on cache-flush the receiver should consider all OTHER
@@ -306,8 +548,7 @@ where
       // leaving stale IN siblings alive past the §10.2 grace window.
       // Reuse per-packet cache-flush tracking scratch across datagrams so
       // steady-state receives perform zero heap allocation.
-      self.flushed_scratch.clear();
-      self.flushed_names.clear();
+      self.flushed.reset_and_cap();
       // process the ANSWER section AND the ADDITIONAL section
       // together. Standard DNS-SD responders carry the SRV/TXT/A/AAAA that
       // accompany a PTR answer in the Additional section (RFC 6763 §12); a
@@ -316,6 +557,13 @@ where
       // additionals are skipped below by the same is_response gates as QR=0
       // answers — additionals are never known-answer hints.)
       for r in reader.answers().chain(reader.additional()) {
+        // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR whose CLASS
+        // encodes UDP payload size and whose TTL encodes extended
+        // RCODE/version/flags. Consume OPT exclusively through `MessageReader`'s
+        // EDNS accessors, never as an answer or cached RR.
+        if r.rtype() == ResourceType::Opt {
+          continue;
+        }
 
         // eager query state update.  Apply this answer to every
         // matching owned Query in a single mutable pass.  iter_mut is
@@ -394,31 +642,36 @@ where
           &r,
           crate::wire::CanonicalRdataForm::MDNS_FOLDED,
           |rdata| {
-            // dedup cache-flush within this packet.  Only the FIRST
+            // dedup cache-flush within this packet in O(1).  Only the FIRST
             // positive-TTL record per `(name, rtype, rclass)` with the
             // cache-flush bit triggers eviction of pre-existing entries;
             // subsequent records of the same RRSet insert with
             // cache_flush=false so they land alongside the first. TTL=0
             // records must NOT consume the per-packet flush marker.
-            let do_flush = mc.high_bit()
-              && r.ttl() != 0
-              && !self.flushed_scratch.iter().any(|&(start, end, t, c)| {
-                t == rtype
-                  && c == rclass
-                  && self.flushed_names.get(start..end) == Some(name_str.as_bytes())
-              });
-            let _ = self
-              .cache
-              .try_insert_ref(name_str, rtype, rclass, rdata, ttl, now, do_flush);
-            if do_flush {
-              let start = self.flushed_names.len();
-              self.flushed_names.extend_from_slice(name_str.as_bytes());
-              let end = self.flushed_names.len();
-              self.flushed_scratch.push((start, end, rtype, rclass));
+            let flush_hash = if mc.high_bit() && r.ttl() != 0 {
+              let h = crate::cache::hash_rrset(name_str, rtype, rclass);
+              (!self.flushed.contains(h, name_str, rtype, rclass)).then_some(h)
+            } else {
+              None
+            };
+            let _ = self.cache.try_insert_ref(
+              name_str,
+              rtype,
+              rclass,
+              rdata,
+              ttl,
+              now,
+              flush_hash.is_some(),
+            );
+            if let Some(h) = flush_hash {
+              self.flushed.insert(h, name_str, rtype, rclass);
             }
           },
         );
       }
+      // Clear and cap retained scratch so a single burst datagram with many
+      // compressed names does not pin large heap buffers permanently.
+      self.flushed.reset_and_cap();
     }
 
     // RFC 6762 §7.3 duplicate-question suppression (querier side). When another
@@ -564,7 +817,29 @@ where
       self
         .withdrawals
         .iter()
-        .map(|(_, w)| w.next_at.min(w.ceiling_at))
+        .map(|(_, w)| {
+          let [o4, o6] = w.owed;
+          let [n4, n6] = w.next_at;
+          let [f4, f6] = w.final_attempt;
+          if o4 == 0 && o6 == 0 {
+            // Already complete (never-announced, sibling-retained-only, or
+            // fully paid): expose an immediate deadline so a deadline-driven
+            // caller drains and releases the route without waiting for the
+            // anti-pin ceiling.
+            return n4.min(n6).min(w.ceiling_at);
+          }
+          let mut earliest: Option<I> = None;
+          for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
+            if owed > 0 && !done_final {
+              let cand = next.min(w.ceiling_at);
+              earliest = Some(match earliest {
+                Some(prev) if prev <= cand => prev,
+                _ => cand,
+              });
+            }
+          }
+          earliest.unwrap_or(w.ceiling_at)
+        })
         .min()
     }
 

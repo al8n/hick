@@ -3544,7 +3544,12 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
   let mut ep = build_endpoint();
   let now = StdInstant::now();
   let (h, token) = withdrawing_route(&mut ep, now);
+  let mut buf = [0u8; 1500];
 
+  let r1 = ep
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("first round due immediately");
+  assert_eq!(r1.token(), token);
   ep.note_withdrawal_result(
     token,
     now,
@@ -3560,9 +3565,16 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
 
   // The contrast that makes the rule sharp: the SAME round with no socket at all
   // on v6 writes only v6 off, because there are no peers on it to retract from.
+  let t2 = now
+    .checked_add_duration(super::super::WITHDRAWAL_RETRY_BACKOFF)
+    .unwrap();
+  let r2 = ep
+    .poll_withdrawal_transmit(t2, &mut buf)
+    .expect("retry round due after backoff");
+  assert_eq!(r2.token(), token);
   ep.note_withdrawal_result(
     token,
-    now,
+    t2,
     crate::transmit::FamilyAttempt::Refused { permanent: true },
     crate::transmit::FamilyAttempt::NoSocket,
   );
@@ -3581,6 +3593,7 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
 #[test]
 fn only_an_absent_socket_writes_a_goodbye_debt_off() {
   use crate::transmit::FamilyAttempt;
+  let mut buf = [0u8; 1500];
   for keep in [
     FamilyAttempt::Refused { permanent: false },
     FamilyAttempt::Refused { permanent: true },
@@ -3591,6 +3604,10 @@ fn only_an_absent_socket_writes_a_goodbye_debt_off() {
     let mut ep = build_endpoint();
     let now = StdInstant::now();
     let (h, token) = withdrawing_route(&mut ep, now);
+    let r = ep
+      .poll_withdrawal_transmit(now, &mut buf)
+      .expect("withdrawal round must be offered before confirmation");
+    assert_eq!(r.token(), token);
     ep.note_withdrawal_result(token, now, keep, keep);
     assert_eq!(
       ep.route_withdrawal_owed(h),
@@ -3613,45 +3630,56 @@ fn only_an_absent_socket_writes_a_goodbye_debt_off() {
 fn a_zero_debt_family_report_is_masked() {
   use crate::transmit::FamilyAttempt;
   let now = StdInstant::now();
+  let mut buf = [0u8; 1500];
 
   // Drain v4's debt with the rounds it owes, leaving v6 untouched.
   let mut ep = build_endpoint();
   let (h, token) = withdrawing_route(&mut ep, now);
+  let mut t = now;
   for _ in 0..super::super::WITHDRAWAL_SENDS {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("dual-stack withdrawal round due");
+    assert_eq!(r.token(), token);
     ep.note_withdrawal_result(
       token,
-      now,
-      FamilyAttempt::Accepted { at: now },
+      t,
+      FamilyAttempt::Accepted { at: t },
       FamilyAttempt::Refused { permanent: false },
     );
+    t = t
+      .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap();
   }
   assert_eq!(
     ep.route_withdrawal_owed(h),
     Some([0, super::super::WITHDRAWAL_SENDS]),
     "v4 paid every round it owed; v6 kept its debt"
   );
-  // The short backoff is the no-progress re-arm, and it is what every masked round
-  // below must produce: a still-failing v6 has to be retried soon rather than a
-  // full interval away, or it can miss its last chance before the anti-pin ceiling.
-  let no_progress_at = now
-    .checked_add_duration(super::super::WITHDRAWAL_RETRY_BACKOFF)
-    .unwrap();
 
   // Every shape a driver could invent for the withheld v4 leaves the item exactly
   // as it stands — including the write-off that would otherwise be the dangerous
   // one, and the acceptance that would otherwise re-arm at the FULL interval and
   // starve the still-failing v6 of its short-backoff retry.
   for invented in [
-    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::Accepted { at: t },
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::GateShut,
     FamilyAttempt::NoSocket,
     FamilyAttempt::NotAddressed,
     FamilyAttempt::WouldBlock,
   ] {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("v6-only withdrawal round due");
+    assert_eq!(r.token(), token);
+    assert!(!r.debt().v4_owed() && r.debt().v6_owed());
+    let no_progress_at = t
+      .checked_add_duration(super::super::WITHDRAWAL_RETRY_BACKOFF)
+      .unwrap();
     ep.note_withdrawal_result(
       token,
-      now,
+      t,
       invented,
       FamilyAttempt::Refused { permanent: false },
     );
@@ -3668,6 +3696,7 @@ fn a_zero_debt_family_report_is_masked() {
        would starve the family that still owes",
       invented.as_str()
     );
+    t = no_progress_at;
   }
 }
 
@@ -3883,5 +3912,955 @@ fn a_latched_rename_cannot_move_the_name_a_goodbye_is_retracting() {
       "and the caller is told of no rename, because none happened"
     );
   }
+}
+
+#[test]
+fn dual_stack_differing_subtype_goodbyes_emit_tailored_per_family_payloads() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+  let sub_b = recs.subtype_names()[1].clone();
+
+  // IPv4 advertised ALL subtypes; IPv6 advertised ONLY `_a` (e.g. truncated
+  // legacy reply before IPv6 full announce succeeded).
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned.clone(), v6_owned.clone()];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs.clone(),
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll #1 at t0: tailored IPv4-only goodbye containing BOTH `_a` and `_b`.
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 tailored goodbye must be emitted first");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  let o1: std::vec::Vec<_> = r1
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o1.len(), 2);
+  assert!(o1.iter().any(|n| n.same_owner(&sub_a)));
+  assert!(o1.iter().any(|n| n.same_owner(&sub_b)));
+
+  // Confirm IPv4 Sent (even if caller passes Sent for v6 too, v6 was NOT
+  // offered tx1 so v6 debt MUST remain untouched at 3!).
+  e.note_withdrawal_sends(
+    tx1.token(),
+    t0,
+    super::super::WithdrawalSend::Sent,
+    super::super::WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 3]));
+
+  // Poll #2 at the SAME t0: tailored IPv6-only goodbye containing ONLY `_a`
+  // (never over-withdrawing `_b` on IPv6!).
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 tailored goodbye must immediately follow at t0");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let o2: std::vec::Vec<_> = r2
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o2.len(), 1);
+  assert!(o2[0].same_owner(&sub_a));
+
+  // Confirm IPv6 Sent -> v6 debt decrements 3 -> 2 while v4 stays at 2.
+  e.note_withdrawal_sends(
+    tx2.token(),
+    t0,
+    super::super::WithdrawalSend::Sent,
+    super::super::WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 2]));
+  assert!(e.poll_withdrawal_transmit(t0, &mut buf).is_none());
+
+  // Reclaim-cancel: a replacement announcing `inst` with subtype `_a` retires
+  // IPv6's debt completely (`_a` superseded -> owed[v6] = 0) while IPv4 still
+  // owes `_b` alone.
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl_h = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  e.note_service_announced_for_test(repl_h, true, &[], &[]);
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 0]));
+
+  let t1 = t0 + core::time::Duration::from_secs(1);
+  let tx3 = e
+    .poll_withdrawal_transmit(t1, &mut buf)
+    .expect("v4 must still retract remaining `_b`");
+  assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
+  let r3 = MessageReader::try_parse(&buf[..tx3.len()]).unwrap();
+  let o3: std::vec::Vec<_> = r3
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o3.len(), 1);
+  assert!(o3[0].same_owner(&sub_b));
+}
+
+#[test]
+fn reclaim_between_poll_and_confirm_does_not_transfer_writeoff_to_unoffered_family() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+  let sub_b = recs.subtype_names()[1].clone();
+
+  // IPv4 advertised only `_a`; IPv6 advertised both `_a` and `_b`.
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll #1 offers an IPv4-only tailored datagram (`_a`).
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 tailored goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+
+  // Before tx1 is confirmed, a replacement announcing `_a` reclaims IPv4's
+  // entire remaining exposure, clearing IPv4's debt and offered bit while IPv6
+  // still owes `_b`.
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl_h = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  e.note_service_announced_for_test(repl_h, true, &[], &[]);
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS])
+  );
+
+  // Confirming the invalidated IPv4 offer with a NoSocket placeholder on the
+  // unoffered IPv6 family must be a no-op and preserve IPv6's debt.
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS]),
+    "an invalidated offer must never transfer an unoffered NoSocket write-off to IPv6"
+  );
+
+  // Poll #2 immediately emits IPv6's tailored goodbye for `_b`.
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 goodbye for _b must remain scheduled");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let o2: std::vec::Vec<_> = r2
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o2.len(), 1);
+  assert!(o2[0].same_owner(&sub_b));
+
+  // Confirm IPv6 once, then verify a duplicate confirmation is a no-op.
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t0 },
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS - 1])
+  );
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS - 1]),
+    "duplicate confirmation must not modify remaining debt"
+  );
+}
+
+#[test]
+fn non_advancing_retry_does_not_starve_other_family() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+  use rand::SeedableRng;
+
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+  struct BoundedMs(u64);
+
+  impl crate::Instant for BoundedMs {
+    fn checked_add_duration(self, dur: core::time::Duration) -> Option<Self> {
+      let ms = u64::try_from(dur.as_millis()).ok()?;
+      let next = self.0.checked_add(ms)?;
+      (next <= 2_500).then_some(Self(next))
+    }
+
+    fn checked_duration_since(self, earlier: Self) -> Option<core::time::Duration> {
+      self
+        .0
+        .checked_sub(earlier.0)
+        .map(core::time::Duration::from_millis)
+    }
+  }
+
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+  struct CoarseSecs(u64);
+
+  impl crate::Instant for CoarseSecs {
+    fn checked_add_duration(self, dur: core::time::Duration) -> Option<Self> {
+      self.0.checked_add(dur.as_secs()).map(Self)
+    }
+
+    fn checked_duration_since(self, earlier: Self) -> Option<core::time::Duration> {
+      self
+        .0
+        .checked_sub(earlier.0)
+        .map(core::time::Duration::from_secs)
+    }
+  }
+
+  fn make_handoff() -> (Name, RenameGoodbyeHandoff) {
+    let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+    let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+    let host = Name::try_from_str("h.local.").unwrap();
+    let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+    recs.add_subtype("_a").unwrap();
+    recs.add_subtype("_b").unwrap();
+    let sub_a = recs.subtype_names()[0].clone();
+    let v4_owned = EmittedRecords::with_emitted_subtypes(
+      false,
+      false,
+      false,
+      std::vec::Vec::new(),
+      std::vec::Vec::new(),
+      EmittedSubtypes::All,
+      false,
+    );
+    let v6_owned = EmittedRecords::with_emitted_subtypes(
+      false,
+      false,
+      false,
+      std::vec::Vec::new(),
+      std::vec::Vec::new(),
+      EmittedSubtypes::Subset(std::vec![sub_a]),
+      false,
+    );
+    let owned = [v4_owned, v6_owned];
+    (
+      inst,
+      RenameGoodbyeHandoff {
+        records: recs,
+        owned: owned.clone(),
+        multicast: owned,
+      },
+    )
+  }
+
+  // Case 1: bounded millisecond clock with 10 ms before its maximum (2500 ms).
+  // The 20 ms retry backoff overflows, while the 2500 ms ceiling is representable.
+  let mut ep_bounded: CustomEndp<BoundedMs> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([99u8; 32]),
+  );
+  let (inst, handoff) = make_handoff();
+  ep_bounded.enqueue_rename_withdrawal(handoff, BoundedMs(500), false);
+  let mut buf = [0u8; 1500];
+  let now = BoundedMs(2_490);
+  let tx1 = ep_bounded
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("v4 due at 2490 ms");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  ep_bounded.note_withdrawal_result(
+    tx1.token(),
+    now,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::NoSocket,
+  );
+
+  // Immediately polling again at the same instant must select IPv6 rather than
+  // repeating the blocked IPv4 datagram.
+  let tx2 = ep_bounded
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("v6 must be selected at 2490 ms once v4 backs off to ceiling");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  ep_bounded.note_withdrawal_result(
+    tx2.token(),
+    now,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: now },
+  );
+  assert_eq!(
+    ep_bounded.detached_withdrawal_owed_for(&inst),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS - 1
+    ])
+  );
+  assert!(ep_bounded.poll_withdrawal_transmit(now, &mut buf).is_none());
+
+  // At the ceiling (2500 ms), IPv4 still gets its final ceiling attempt.
+  let tx3 = ep_bounded
+    .poll_withdrawal_transmit(BoundedMs(2_500), &mut buf)
+    .expect("v4 must still get its final attempt at ceiling");
+  assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
+
+  // Case 2: coarse 1-second clock where adding 20 ms returns the same instant.
+  let mut ep_coarse: CustomEndp<CoarseSecs> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([99u8; 32]),
+  );
+  let (_, handoff2) = make_handoff();
+  let t0 = CoarseSecs(0);
+  ep_coarse.enqueue_rename_withdrawal(handoff2, t0, false);
+  let c1 = ep_coarse
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 due at t0");
+  assert!(c1.debt().v4_owed() && !c1.debt().v6_owed());
+  ep_coarse.note_withdrawal_result(
+    c1.token(),
+    t0,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::NoSocket,
+  );
+  let c2 = ep_coarse
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 must be selected at t0 on a coarse clock");
+  assert!(!c2.debt().v4_owed() && c2.debt().v6_owed());
+}
+
+#[test]
+fn zero_debt_withdrawal_exposes_immediate_deadline() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut ep = build_endpoint();
+  let t0 = StdInstant::now();
+  let recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    Name::try_from_str("Unadvertised._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  let h = ep.try_register_service(ServiceSpec::new(recs), t0).unwrap();
+  ep.unregister_service(h, t0);
+  assert_eq!(
+    ep.next_withdrawal_deadline(),
+    Some(t0),
+    "an unadvertised zero-debt withdrawal must wake immediately for drain"
+  );
+  assert_eq!(ep.poll_timeout(), Some(t0));
+
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  ep.drain_completed_withdrawals(t0, &mut done);
+  assert_eq!(done, std::vec![h]);
+  assert_eq!(ep.next_withdrawal_deadline(), None);
+
+  // Also verify a fully-paid withdrawal exposes an immediate deadline before
+  // drain_completed_withdrawals is invoked.
+  let (h2, token) = withdrawing_route(&mut ep, t0);
+  let mut buf = [0u8; 1500];
+  let mut t = t0;
+  for i in 0..super::super::WITHDRAWAL_SENDS {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("withdrawal round due");
+    assert_eq!(r.token(), token);
+    ep.note_withdrawal_result(
+      token,
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::Accepted { at: t },
+    );
+    if i + 1 < super::super::WITHDRAWAL_SENDS {
+      t = t
+        .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+        .unwrap();
+    }
+  }
+  assert_eq!(ep.route_withdrawal_owed(h2), Some([0, 0]));
+  assert_eq!(
+    ep.next_withdrawal_deadline(),
+    Some(t),
+    "a newly settled zero-debt withdrawal must wake immediately rather than after another interval"
+  );
+}
+
+#[test]
+fn late_confirmation_crossing_ceiling_still_allows_one_final_attempt() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut ep = build_endpoint();
+  let t0 = StdInstant::now();
+  let (h, token) = withdrawing_route(&mut ep, t0);
+  let mut buf = [0u8; 1500];
+
+  // Poll 10 ms before the 2 s ceiling (non-final poll).
+  let t_pre = t0
+    .checked_add_duration(
+      super::super::WITHDRAWAL_CEILING - core::time::Duration::from_millis(10),
+    )
+    .unwrap();
+  let pre = ep
+    .poll_withdrawal_transmit(t_pre, &mut buf)
+    .expect("pre-ceiling poll must be emitted");
+  assert_eq!(pre.token(), token);
+
+  // Confirm 1 ms AFTER the ceiling with WouldBlock (late confirmation).
+  let t_late = t0
+    .checked_add_duration(
+      super::super::WITHDRAWAL_CEILING + core::time::Duration::from_millis(1),
+    )
+    .unwrap();
+  ep.note_withdrawal_result(
+    token,
+    t_late,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+
+  // The pre-ceiling poll was NOT the ceiling attempt: drain must hold the
+  // route until one actual ceiling attempt is emitted.
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert!(
+    done.is_empty(),
+    "a late confirmation of a pre-ceiling poll must not consume the final ceiling attempt"
+  );
+
+  // Exactly one final ceiling attempt is emitted at t_late.
+  let final_tx = ep
+    .poll_withdrawal_transmit(t_late, &mut buf)
+    .expect("owed families must still get one final ceiling attempt");
+  assert_eq!(final_tx.token(), token);
+  assert!(final_tx.debt().v4_owed() && final_tx.debt().v6_owed());
+  assert!(
+    ep.poll_withdrawal_transmit(t_late, &mut buf).is_none(),
+    "final ceiling attempt must fire at most once"
+  );
+
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert_eq!(done, std::vec![h]);
+}
+
+#[test]
+fn ipv4_only_sibling_does_not_cancel_ipv6_host_address_goodbye() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared.local.").unwrap();
+  let shared_ip = Ipv4Addr::new(10, 0, 0, 9);
+
+  let mut recs1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S1._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs1.add_a(shared_ip);
+  let s1 = e
+    .try_register_service(ServiceSpec::new(recs1.clone()), t0)
+    .unwrap();
+
+  let mut recs2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs2.add_a(shared_ip);
+  let s2 = e
+    .try_register_service(ServiceSpec::new(recs2), t0)
+    .unwrap();
+
+  // Drive sibling S2 to announce ONLY over IPv4 (no IPv6 socket).
+  let mut t = t0;
+  let mut buf = [0u8; 1500];
+  for _ in 0..32 {
+    e.handle_service_timeout(s2, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(s2, t, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        s2,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+    }
+    if !e.sibling_retained_addrs_by_family(s1)[0].is_empty() {
+      break;
+    }
+    t = e.poll_service_timeout(s2).expect("s2 scheduled").max(t);
+  }
+  assert_eq!(
+    e.sibling_retained_addrs_by_family(s1),
+    [
+      std::vec![core::net::IpAddr::V4(shared_ip)],
+      std::vec::Vec::new(),
+    ],
+    "IPv4-only sibling must retain the shared host address on IPv4 only"
+  );
+
+  // S1 advertised instance + host A over IPv4, and ONLY host A over IPv6
+  // (e.g. after renaming and announcing the new instance only over IPv4).
+  let v4_owned = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let v6_owned = EmittedRecords::new(
+    false,
+    false,
+    false,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let snap = WithdrawalSnapshot::announced(recs1, [v4_owned, v6_owned]);
+  e.begin_withdrawal(s1, snap, t);
+
+  // Poll #1: tailored IPv4-only goodbye carrying instance records while
+  // RETAINING `shared_ip` (owned on IPv4 by live sibling S2).
+  let tx1 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v4 goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(
+    !r1.answers().any(|r| r.rtype() == ResourceType::A),
+    "v4 goodbye must retain the host A record still advertised by S2 on IPv4"
+  );
+  e.note_withdrawal_result(
+    tx1.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.route_withdrawal_owed(s1),
+    Some([
+      super::super::WITHDRAWAL_SENDS - 1,
+      super::super::WITHDRAWAL_SENDS
+    ]),
+    "IPv6 debt must stay intact because S2 never advertised shared_ip on IPv6"
+  );
+
+  // Poll #2 at the SAME instant: tailored IPv6-only goodbye withdrawing
+  // `shared_ip` with TTL=0 on IPv6.
+  let tx2 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v6 goodbye must immediately retract shared_ip on IPv6");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let withdrawn_a: std::vec::Vec<_> = r2
+    .answers()
+    .filter_map(|r| match r.rdata_view() {
+      Ok(crate::wire::Rdata::A(a)) => {
+        assert_eq!(r.ttl(), 0);
+        assert!(names_match(&host, &r.name()));
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    withdrawn_a,
+    std::vec![shared_ip],
+    "IPv6 goodbye must still emit TTL=0 A record when sibling advertised it only on IPv4"
+  );
+}
+
+#[test]
+fn partial_sibling_retention_clears_cache_flush_on_withdrawn_host_address() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared.local.").unwrap();
+  let x = Ipv4Addr::new(10, 0, 0, 1);
+  let y = Ipv4Addr::new(10, 0, 0, 2);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("A._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(x);
+  recs_a.add_a(y);
+  let ha = e
+    .try_register_service(ServiceSpec::new(recs_a.clone()), t0)
+    .unwrap();
+
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("B._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs_b.add_a(x);
+  recs_b.add_a(y);
+  let hb = e
+    .try_register_service(ServiceSpec::new(recs_b.clone()), t0)
+    .unwrap();
+
+  // Sibling B confirmed-advertised X on both families and Y on IPv4 only.
+  {
+    let (_, route_b) = e
+      .services
+      .iter_mut()
+      .find(|(_, r)| r.handle() == hb)
+      .unwrap();
+    route_b.advertised_a = [std::vec![x, y], std::vec![x]];
+  }
+
+  // Service A advertised both X and Y on both families, then withdraws.
+  let a_both = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x, y],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    ha,
+    WithdrawalSnapshot::announced(recs_a, [a_both.clone(), a_both]),
+    t0,
+  );
+
+  // Poll #1: IPv4 goodbye omits both X and Y (B retains both on IPv4).
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(!r1.answers().any(|r| r.rtype() == ResourceType::A));
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Poll #2: IPv6 goodbye withdraws ONLY Y with cache-flush CLEARED so a
+  // receiver applying RFC 6762 §10.2 does not evict B's retained X.
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 goodbye due");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let mut saw_y = false;
+  for rr in r2.answers() {
+    if rr.rtype() == ResourceType::A {
+      assert_eq!(rr.ttl(), 0);
+      assert!(
+        !rr.mdns_class().high_bit(),
+        "partial host A goodbye must clear cache-flush so sibling's retained X survives §10.2"
+      );
+      let Ok(crate::wire::Rdata::A(a)) = rr.rdata_view() else {
+        panic!("expected A rdata");
+      };
+      assert_eq!(a.addr(), y);
+      saw_y = true;
+    }
+  }
+  assert!(saw_y, "IPv6 goodbye must withdraw Y");
+
+  // Once B also begins withdrawing (no live sibling remains on IPv6), B's IPv6
+  // goodbye for X sets cache-flush again as the complete remaining RRset.
+  let b_v4 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x, y],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let b_v6 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(hb, WithdrawalSnapshot::announced(recs_b, [b_v4, b_v6]), t0);
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t0 },
+  );
+  // Drain B's v4 then v6 goodbye at t0.
+  let b_tx1 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    b_tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+  let b_tx2 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(!b_tx2.debt().v4_owed() && b_tx2.debt().v6_owed());
+  let br2 = MessageReader::try_parse(&buf[..b_tx2.len()]).unwrap();
+  let mut saw_b_x_flushed = false;
+  for rr in br2.answers() {
+    if rr.rtype() == ResourceType::A {
+      assert_eq!(rr.ttl(), 0);
+      assert!(rr.mdns_class().high_bit());
+      if let Ok(crate::wire::Rdata::A(a)) = rr.rdata_view()
+        && a.addr() == x
+      {
+        saw_b_x_flushed = true;
+      }
+    }
+  }
+  assert!(saw_b_x_flushed, "final sibling withdrawal must retract X");
+}
+
+#[test]
+fn persistent_ipv4_wouldblock_with_25ms_polls_does_not_starve_ipv6_goodbye() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a]),
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll ONCE every 25 ms with IPv4 persistently returning WouldBlock (20 ms
+  // backoff) while IPv6 accepts. IPv6 must complete its entire 3-round budget
+  // well before the 2 s ceiling.
+  let mut buf = [0u8; 1500];
+  let ceiling = t0
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING)
+    .unwrap();
+  let mut t = t0;
+  let mut v6_completed_at: Option<StdInstant> = None;
+  for _ in 0..80 {
+    if t >= ceiling {
+      break;
+    }
+    if let Some(tx) = e.poll_withdrawal_transmit(t, &mut buf) {
+      let v4_res = if tx.debt().v4_owed() {
+        FamilyAttempt::WouldBlock
+      } else {
+        FamilyAttempt::NoSocket
+      };
+      let v6_res = if tx.debt().v6_owed() {
+        FamilyAttempt::Accepted { at: t }
+      } else {
+        FamilyAttempt::NoSocket
+      };
+      e.note_withdrawal_result(tx.token(), t, v4_res, v6_res);
+    }
+    if e.detached_withdrawal_owed_for(&inst) == Some([super::super::WITHDRAWAL_SENDS, 0]) {
+      v6_completed_at = Some(t);
+      break;
+    }
+    t = t
+      .checked_add_duration(core::time::Duration::from_millis(25))
+      .unwrap();
+  }
+  assert!(
+    v6_completed_at.is_some_and(|done| done < ceiling),
+    "IPv6 must finish its full goodbye budget before the ceiling despite 25 ms IPv4 WouldBlock retries"
+  );
+}
+
+#[test]
+fn mixed_all_and_subset_duplicate_subtypes_fit_in_512b_goodbye() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("dup._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  for _ in 0..40 {
+    recs.add_subtype("_a").unwrap();
+  }
+  let sub_a = recs.subtype_names()[0].clone();
+
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // With 40 duplicate configured subtypes, deduplication inside write_goodbye
+  // must keep the shared dual-stack goodbye well inside a 512-byte buffer.
+  let mut buf = [0u8; 512];
+  let tx = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("deduplicated All/Subset goodbye must fit in 512 bytes");
+  assert!(tx.debt().v4_owed() && tx.debt().v6_owed());
+  let r = MessageReader::try_parse(&buf[..tx.len()]).unwrap();
+  let owners: std::vec::Vec<_> = r
+    .answers()
+    .map(|rr| {
+      assert_eq!(rr.ttl(), 0);
+      Name::from_wire_labels(rr.name().labels()).unwrap()
+    })
+    .collect();
+  assert_eq!(owners.len(), 1);
+  assert!(owners[0].same_owner(&sub_a));
 }
 

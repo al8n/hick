@@ -858,3 +858,185 @@ fn ttl_zero_does_not_consume_flush_marker() {
   );
 }
 
+#[test]
+fn handle_caps_retained_flush_scratch_after_burst_packet() {
+  use core::time::Duration;
+
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let t1 = t0 + Duration::from_secs(10);
+  let suffix = std::format!(
+    "{}.{}.{}.local.",
+    "a".repeat(60),
+    "b".repeat(60),
+    "c".repeat(60)
+  );
+  let first_owner = Name::try_from_str(&std::format!("h000.{suffix}")).unwrap();
+
+  // Seed an older A record for h000 so the first cache-flush record in the
+  // burst packet at t1 clamps it to t1 + 1s while the second A record for h000
+  // in the same packet lands alongside the first.
+  e.cache
+    .try_insert(
+      first_owner.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![192, 0, 99, 99],
+      Duration::from_secs(120),
+      t0,
+      false,
+    )
+    .unwrap();
+
+  // 70 distinct 195-byte owners exceed every FlushTracker retention cap
+  // (> 64 markers, > 128 hash buckets, > 4096 name bytes) while staying well
+  // within Miri's per-test interpreter budget.
+  const BURST_RECORDS: u16 = 70;
+  let mut pkt = std::vec![0u8; 4096];
+  let header = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, header).unwrap();
+  for i in 0..BURST_RECORDS {
+    let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
+    let [hi, lo] = i.to_be_bytes();
+    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, hi, lo), true)
+      .unwrap();
+  }
+  b.push_a_answer(&first_owner, 120, Ipv4Addr::new(192, 0, 99, 1), true)
+    .unwrap();
+  let len = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.5:5353".parse().unwrap();
+  let _ = route_events(
+    &mut e,
+    t1,
+    Received::new(src, &pkt[..len], Provenance::Unknown),
+  );
+
+  // Stale record is still in the 1s deferred-eviction window until t1 + 1s.
+  assert_eq!(e.cache.len(), usize::from(BURST_RECORDS) + 2);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    3
+  );
+  assert_eq!(e.cache.sweep_expired(t1 + Duration::from_secs(2)), 1);
+  assert_eq!(e.cache.len(), usize::from(BURST_RECORDS) + 1);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    2
+  );
+  assert!(e.flushed.is_empty());
+  assert!(
+    e.flushed.markers_capacity() <= 64,
+    "flushed markers retained oversized capacity {}",
+    e.flushed.markers_capacity()
+  );
+  assert!(
+    e.flushed.buckets_capacity() <= 128,
+    "flushed buckets retained oversized capacity {}",
+    e.flushed.buckets_capacity()
+  );
+  assert!(
+    e.flushed.names_capacity() <= 4096,
+    "flushed names retained oversized capacity {}",
+    e.flushed.names_capacity()
+  );
+
+  // A subsequent packet after reset still applies cache-flush for `first_owner`.
+  let t2 = t1 + Duration::from_secs(10);
+  let mut pkt2 = [0u8; 512];
+  let mut b2: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt2, header).unwrap();
+  b2.push_a_answer(&first_owner, 120, Ipv4Addr::new(192, 0, 99, 2), true)
+    .unwrap();
+  let len2 = b2.finish().unwrap();
+  let _ = route_events(
+    &mut e,
+    t2,
+    Received::new(src, &pkt2[..len2], Provenance::Unknown),
+  );
+  assert_eq!(e.cache.sweep_expired(t2 + Duration::from_secs(2)), 2);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    1
+  );
+  assert!(e.flushed.is_empty());
+}
+
+#[test]
+fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  type ZeroPools = crate::StaticPools<0, 1, 1, 4, 0, 4, 4, 4>;
+  type ZeroEndp = Endpoint<StdInstant, rand::rngs::StdRng, ZeroPools>;
+
+  let mut ep = ZeroEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([41u8; 32]));
+  let now = StdInstant::now();
+  let suffix = std::format!(
+    "{}.{}.{}.local.",
+    "a".repeat(60),
+    "b".repeat(60),
+    "c".repeat(60)
+  );
+  let target = Name::try_from_str(&std::format!("h000.{suffix}")).unwrap();
+  let qh = ep
+    .try_start_query(QuerySpec::new(target, ResourceType::A), now)
+    .unwrap();
+
+  let mut pkt = std::vec![0u8; 4096];
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, hdr).unwrap();
+  for i in 0u8..60 {
+    let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
+    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, 2, i), true)
+      .unwrap();
+  }
+  let len = b.finish().unwrap();
+  let src: SocketAddr = "192.0.2.5:5353".parse().unwrap();
+  for ev in ep
+    .handle(now, Received::new(src, &pkt[..len], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+
+  assert!(ep.cache.is_empty());
+  assert!(ep.flushed.is_empty());
+  assert_eq!(ep.flushed.markers_capacity(), 0);
+  assert_eq!(ep.flushed.buckets_capacity(), 0);
+  assert_eq!(ep.flushed.names_capacity(), 0);
+  assert_eq!(ep.collected_answers(qh).count(), 0);
+
+  // Zero-capacity SERVICES=0 and QUERIES=0 reject cleanly before consuming handles.
+  type EmptyPools = crate::StaticPools<0, 0, 0, 0, 0, 0, 0, 0>;
+  type EmptyEndp = Endpoint<StdInstant, rand::rngs::StdRng, EmptyPools>;
+  let mut empty = EmptyEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([43u8; 32]));
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("None._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("none-host.local.").unwrap();
+  let recs = ServiceRecords::new(stype, inst, host.clone(), 631, 120);
+  assert!(matches!(
+    empty.try_register_service(ServiceSpec::new(recs), now),
+    Err(RegisterServiceError::StorageFull(_))
+  ));
+  assert!(matches!(
+    empty.try_start_query(QuerySpec::new(host, ResourceType::A), now),
+    Err(StartQueryError::StorageFull(_))
+  ));
+}
+

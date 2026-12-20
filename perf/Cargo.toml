@@ -2,7 +2,7 @@
 name = "perf"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 publish = false
 # Every target is declared below. Files under `benches/` are modules of the two

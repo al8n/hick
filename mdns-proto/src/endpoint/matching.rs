@@ -24,6 +24,9 @@ pub(crate) fn names_match_str(stored_str: &str, incoming: &NameRef<'_>) -> bool 
     Some(s) => s,
     None => stored_str,
   };
+  if stored_trim.is_empty() {
+    return incoming.labels().next().is_none();
+  }
   let mut sit = stored_trim.split('.');
   let mut iit = incoming.labels();
   loop {
@@ -460,6 +463,9 @@ where
   AN: Pool<CollectedAnswer>,
   EvQ: Pool<QueryUpdate>,
 {
+  if r.rtype() == ResourceType::Opt {
+    return false;
+  }
   let qt = q.qtype();
   let qc = q.qclass();
   let rt_ok = qt == ResourceType::Any || qt == r.rtype();
