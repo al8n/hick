@@ -380,7 +380,7 @@ fn failed_push_rolls_back_state_for_subsequent_retry() {
   let reader = MessageReader::try_parse(&buf[..n]).unwrap();
   assert_eq!(reader.header().question_count(), 1);
   let q = reader.questions().next().unwrap().unwrap();
-  assert_labels(q.qname(), &[b"a"]);
+  assert_labels(*q.qname(), &[b"a"]);
 
   // Invalid PTR/SRV targets after writing a valid owner name must also roll
   // back cursor, header, and compression entries recorded for the owner.
@@ -416,7 +416,7 @@ fn failed_push_rolls_back_state_for_subsequent_retry() {
   assert_eq!(rreader.header().answer_count(), 1);
   let rec = rreader.answers().next().unwrap().unwrap();
   assert!(rec.rtype().is_ptr());
-  assert_labels(rec.name(), &[b"_svc", b"_tcp", b"local"]);
+  assert_labels(*rec.name(), &[b"_svc", b"_tcp", b"local"]);
 }
 
 #[test]
