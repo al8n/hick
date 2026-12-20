@@ -704,6 +704,10 @@ jobs:
       # encoding must compile with no allocator and no native atomic CAS on
       # embedded and wasm targets, and execute its unit suite on the host.
       - run: cargo check -p mdns-proto --no-default-features --target thumbv6m-none-eabi
+      - run: cargo check -p mdns-proto --no-default-features --features stats --target thumbv6m-none-eabi
+      - run: cargo check -p mdns-proto --no-default-features --features tracing --target thumbv6m-none-eabi
+      - run: cargo check -p mdns-proto --no-default-features --features stats,tracing --target thumbv6m-none-eabi
+      - run: cargo check -p mdns-proto --no-default-features --features no-atomic,stats --target thumbv6m-none-eabi
       - run: cargo check -p mdns-proto --no-default-features --target thumbv7em-none-eabihf
       - run: cargo check -p mdns-proto --no-default-features --target wasm32-unknown-unknown
       - run: cargo test -p mdns-proto --no-default-features
