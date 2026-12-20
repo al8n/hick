@@ -24,7 +24,7 @@ mod unix;
 
 /// Safe fuzz entry point exercising `unix::decode_unix_cmsgs` over an 8-byte
 /// aligned stack buffer.
-#[cfg(unix)]
+#[cfg(all(unix, fuzzing))]
 pub(crate) fn fuzz_decode_unix_cmsgs(ctrl: &[u8], truncated: bool) {
   #[repr(C, align(8))]
   struct AlignedCtrl([u8; 512]);

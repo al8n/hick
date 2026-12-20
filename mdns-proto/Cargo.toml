@@ -16,12 +16,13 @@ std = [
   "dep:smol_str",
   "dep:rand",
   "dep:bytes",
+  "dep:hick-trace",
   "smol_str?/std",
   "rand?/std",
   "bytes?/std",
   "thiserror/std",
 ]
-alloc = ["dep:smol_str", "dep:rand", "dep:bytes"]
+alloc = ["dep:smol_str", "dep:rand", "dep:bytes", "dep:hick-trace"]
 slab = ["dep:slab"]
 # `no-atomic`: the alloc tier for cores WITHOUT native atomic CAS (Cortex-M0+ /
 # thumbv6m / RP2040). Same Endpoint state machine as `alloc`, but the
@@ -33,12 +34,13 @@ slab = ["dep:slab"]
 no-atomic = [
   "dep:portable-atomic",
   "dep:portable-atomic-util",
-  "portable-atomic/critical-section",
+  "portable-atomic?/critical-section",
   "dep:rand",
+  "dep:hick-trace",
 ]
-tracing = ["hick-trace/tracing"]
-stats = ["hick-trace/stats"]
-metrics = ["std", "stats", "hick-trace/metrics"]
+tracing = ["hick-trace?/tracing"]
+stats = ["hick-trace?/stats"]
+metrics = ["std", "stats", "hick-trace?/metrics"]
 
 test-no-panic = ["std"]
 test-no-panic-lie = ["test-no-panic"]
@@ -56,7 +58,7 @@ portable-atomic = { version = "1", default-features = false, optional = true }
 portable-atomic-util = { version = "0.2", default-features = false, features = [
   "alloc",
 ], optional = true }
-hick-trace.workspace = true
+hick-trace = { workspace = true, optional = true }
 
 [dev-dependencies]
 rand_core.workspace = true

@@ -240,13 +240,25 @@ fn same_owner_ignores_the_optional_root_dot() {
   assert!(upper.same_owner(&dotted));
   assert!(wire.same_owner(&dotted));
 
-  // The root is spelled "" and ONLY "": `validate_name` rejects "." for the
-  // empty label the trailing dot leaves behind.
+  // Both "" and "." denote the canonical empty DNS root "", matching
+  // `from_wire_labels([])` and bare `MessageBuilder` writers; repeated dots and
+  // interior/leading empty labels remain rejected as `EmptyLabel`.
+  let root = Name::try_from_str("").unwrap();
+  let dotted_root = Name::try_from_str(".").unwrap();
+  assert_eq!(dotted_root, root);
+  assert_eq!(dotted_root.as_str(), "");
   assert!(matches!(
-    Name::try_from_str("."),
+    Name::try_from_str(".."),
     Err(NameError::EmptyLabel)
   ));
-  let root = Name::try_from_str("").unwrap();
+  assert!(matches!(
+    Name::try_from_str("a.local.."),
+    Err(NameError::EmptyLabel)
+  ));
+  assert!(matches!(
+    Name::try_from_str(".local"),
+    Err(NameError::EmptyLabel)
+  ));
   assert!(root.same_owner(&root));
   assert!(!root.same_owner(&dotted));
 

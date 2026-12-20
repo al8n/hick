@@ -215,15 +215,10 @@ fn push_service_nsec<const COMP_N: usize>(
   records: &ServiceRecords,
 ) -> bool {
   let types = emitted_nsec_types(records);
-  let checkpoint = b.checkpoint();
-  if b
-    .push_nsec_additional(records.instance(), records.ttl_secs(), &types, true)
-    .is_err()
-  {
-    b.restore(checkpoint);
-    return false;
-  }
-  true
+  b.try_with_checkpoint(|scope| {
+    scope.push_nsec_additional(records.instance(), records.ttl_secs(), &types, true)
+  })
+  .is_ok()
 }
 
 /// The types a service instance name owns IN ITS OWN RIGHT: `{SRV, TXT}`

@@ -34,7 +34,7 @@ pub use mdns_proto::{
 /// Internal cmsg-decoder forwarder for fuzz targets.
 ///
 /// Hidden from the documented surface and exempt from semver.
-#[cfg(unix)]
+#[cfg(all(unix, fuzzing))]
 #[doc(hidden)]
 pub mod __fuzz_internals {
   /// Decodes arbitrary ancillary bytes through the Unix cmsg decoder.
