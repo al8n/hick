@@ -16432,7 +16432,11 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
     )
     .unwrap();
 
-  let mut pkt = std::vec![0u8; 16_384];
+  // 70 distinct 195-byte owners exceed every FlushTracker retention cap
+  // (> 64 markers, > 128 hash buckets, > 4096 name bytes) while staying well
+  // within Miri's per-test interpreter budget.
+  const BURST_RECORDS: u16 = 70;
+  let mut pkt = std::vec![0u8; 4096];
   let header = Header::new().with_flags(
     Flags::new()
       .with_response(true)
@@ -16440,7 +16444,7 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut pkt, header).unwrap();
-  for i in 0u16..400 {
+  for i in 0..BURST_RECORDS {
     let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
     let [hi, lo] = i.to_be_bytes();
     b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, hi, lo), true)
@@ -16458,14 +16462,14 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
   );
 
   // Stale record is still in the 1s deferred-eviction window until t1 + 1s.
-  assert_eq!(e.cache.len(), 402);
+  assert_eq!(e.cache.len(), usize::from(BURST_RECORDS) + 2);
   assert_eq!(
     e.cache
       .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
     3
   );
   assert_eq!(e.cache.sweep_expired(t1 + Duration::from_secs(2)), 1);
-  assert_eq!(e.cache.len(), 401);
+  assert_eq!(e.cache.len(), usize::from(BURST_RECORDS) + 1);
   assert_eq!(
     e.cache
       .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
