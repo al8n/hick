@@ -994,7 +994,8 @@ where
           // from records being withdrawn.  Skip the whole fan-out for
           // TTL=0 — whatever the cache did with it is the only correct
           // side effect.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.answer_idx = self.answer_idx.saturating_add(1);
             self.answer_service_cursor = None;
             self.answer_service_done = false;
@@ -1238,7 +1239,7 @@ where
           // not a peer claiming the name — emitting ProbeConflict or
           // HostConflict for it would let a withdrawing peer trigger
           // our auto-rename or HostConflict surfacing.
-          if r.ttl() == 0 {
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.authority_idx = self.authority_idx.saturating_add(1);
             self.authority_service_cursor = None;
             continue;
@@ -1299,7 +1300,8 @@ where
           // TTL=0 additionals are withdrawals — already offered to the cache
           // eagerly, on the conditional terms noted in the Answer arm; do not
           // surface a ghost conflict/answer.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.additional_idx = self.additional_idx.saturating_add(1);
             self.additional_service_cursor = None;
             self.additional_service_done = false;

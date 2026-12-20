@@ -6,7 +6,7 @@ use crate::{
   Instant, Name, Pool,
   backend::RdataBuf,
   trace::*,
-  wire::{ResourceClass, ResourceType},
+  wire::{MdnsClass, ResourceClass, ResourceType},
 };
 
 /// One cached resource record.
@@ -212,6 +212,8 @@ where
       // here (the cache is empty by construction), so just bail.
       return Ok(None);
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let rdata: RdataBuf = rdata.into();
     // TTL=0 → goodbye (RFC 6762 §10.1). Do NOT delete immediately: shorten the
     // matching entry to expire in ONE SECOND. This gives any responder still
@@ -451,6 +453,8 @@ where
   /// Look up whether the cache contains a record matching
   /// `(name, rtype, rclass)`.  class is part of the cache key.
   pub fn contains(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> bool {
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     self.entries.iter().any(|(_, e)| {
       e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
     })
@@ -463,6 +467,8 @@ where
   /// check cannot tell you whether the full RRSet landed.  Use this for
   /// RRSet-coherency checks.
   pub fn count_matching(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> usize {
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     self
       .entries
       .iter()

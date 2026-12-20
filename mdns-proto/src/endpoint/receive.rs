@@ -273,6 +273,26 @@ where
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
+    // RFC 6891 §6.1.1 & §6.1.3: validate EDNS0 OPT placement and recover the
+    // full 12-bit extended RCODE before applying any observation or routing
+    // effects. Placement violations are parse errors; nonzero extended codes
+    // (e.g. BADVERS) are whole-datagram drops, keeping `parse_errors` and
+    // `packets_dropped` mutually exclusive per datagram.
+    let extended_rcode = reader.extended_rcode().map_err(|e| {
+      warn!(
+        target: "mdns_proto::endpoint",
+        src = %src,
+        "handle: failed to validate incoming EDNS OPT record"
+      );
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      self.stats.parse_errors(1);
+      HandleError::Parse(e)
+    })?;
+    if extended_rcode != ResponseCode::NoError {
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      self.stats.packets_dropped(1);
+      return Err(HandleError::InvalidResponseCode(extended_rcode));
+    }
     // + cache population: walk the answer section ONCE, eagerly
     // applying side effects so that dropping the returned `RouteEvents`
     // iterator early cannot lose state:
@@ -321,6 +341,13 @@ where
       // additionals are skipped below by the same is_response gates as QR=0
       // answers — additionals are never known-answer hints.)
       for r in reader.answers().chain(reader.additional()) {
+        // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR whose CLASS
+        // encodes UDP payload size and whose TTL encodes extended
+        // RCODE/version/flags. Consume OPT exclusively through `MessageReader`'s
+        // EDNS accessors, never as an answer or cached RR.
+        if r.rtype() == ResourceType::Opt {
+          continue;
+        }
 
         // eager query state update.  Apply this answer to every
         // matching owned Query in a single mutable pass.  iter_mut is
