@@ -93,12 +93,12 @@ impl<I: Instant> CacheEntry<I> {
 /// Default maximum number of cache entries before eviction kicks in.
 const DEFAULT_MAX_ENTRIES: usize = 1024;
 
-/// Minimum power-of-two slot table capacity for [`CacheIndex`].
+/// Minimum power-of-two bucket table capacity for [`CacheIndex`].
 const MIN_INDEX_CAP: usize = 16;
 
 /// Minimum expired-entry count in a partial sweep before [`Cache::sweep_expired`]
-/// compacts [`CacheIndex`] in one `O(cap)` bulk pass instead of per-key backward
-/// shifts, avoiding `O(k * L)` work on large shared-hash RRset clusters.
+/// compacts [`CacheIndex`] in one `O(cap + len)` bulk retain pass instead of
+/// per-key chain removals.
 const BULK_RETAIN_THRESHOLD: usize = 8;
 
 /// Upper bound on retained capacity for [`Cache::scratch_keys`] after a sweep or
@@ -106,10 +106,15 @@ const BULK_RETAIN_THRESHOLD: usize = 8;
 /// reallocate while custom huge-cap bursts release temporary scratch.
 const MAX_RETAINED_SCRATCH_KEYS: usize = DEFAULT_MAX_ENTRIES;
 
+/// Sentinel node index indicating an empty bucket or chain boundary.
+const NONE: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum IndexSlot {
-  Empty,
-  Occupied { hash: u64, key: usize },
+struct IndexNode {
+  hash: u64,
+  key: usize,
+  prev: u32,
+  next: u32,
 }
 
 /// Deterministic FNV-1a + SplitMix64 hash of the canonical `(name, rtype, rclass)`
@@ -135,28 +140,35 @@ fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
   h ^ (h >> 31)
 }
 
-/// Open-addressed secondary index mapping `(name, rtype, rclass)` hashes to
-/// backing pool keys, with backward-shift deletion and capacity retention across
+/// Flat-arena chained secondary index mapping `(name, rtype, rclass)` hashes to
+/// backing pool keys, with `O(1)` insertion, `O(cap + len)` rehash and bulk
+/// retain, `O(1)` swap-remove node compaction, and capacity retention across
 /// sweeps.
 ///
 /// Multiple pool entries may share the same `(name, rtype, rclass)` (multi-record
-/// RRsets) or collide in hash; each live entry occupies one distinct slot in the
-/// contiguous probe run starting at its home bucket `(hash as usize) & mask`.
+/// RRsets) or collide in bucket; each live entry occupies one node in `nodes`,
+/// linked into its home bucket `(hash as usize) & mask` without probing across
+/// neighboring buckets.
 struct CacheIndex {
-  slots: std::vec::Vec<IndexSlot>,
-  len: usize,
+  buckets: std::vec::Vec<u32>,
+  nodes: std::vec::Vec<IndexNode>,
 }
 
 impl CacheIndex {
   const fn new() -> Self {
     Self {
-      slots: std::vec::Vec::new(),
-      len: 0,
+      buckets: std::vec::Vec::new(),
+      nodes: std::vec::Vec::new(),
     }
   }
 
+  #[cfg(test)]
+  fn len(&self) -> usize {
+    self.nodes.len()
+  }
+
   #[inline]
-  fn home_slot(hash: u64, mask: usize) -> usize {
+  fn bucket_of(hash: u64, mask: usize) -> usize {
     // Low bits of the 64-bit hash modulo the power-of-two table mask; truncation
     // on 32-bit targets is intentional.
     #[allow(clippy::cast_possible_truncation)]
@@ -165,10 +177,16 @@ impl CacheIndex {
   }
 
   fn insert(&mut self, hash: u64, key: usize) {
-    let cap = self.slots.len();
-    let next_len = self.len.saturating_add(1);
-    // Keep load factor <= 75% so at least 25% of slots stay empty and probe runs
-    // remain O(1) expected length.
+    let Ok(node_idx) = u32::try_from(self.nodes.len()) else {
+      return;
+    };
+    if node_idx == NONE {
+      return;
+    }
+    let cap = self.buckets.len();
+    let next_len = self.nodes.len().saturating_add(1);
+    // Keep load factor <= 75% so distinct `(name, rtype, rclass)` keys maintain
+    // O(1) expected bucket chain length.
     if cap == 0 || next_len.saturating_mul(4) > cap.saturating_mul(3) {
       let new_cap = if cap == 0 {
         MIN_INDEX_CAP
@@ -177,225 +195,227 @@ impl CacheIndex {
       };
       self.rehash(new_cap);
     }
-    if self.insert_into_table(hash, key) {
-      self.len = self.len.saturating_add(1);
+    let cap = self.buckets.len();
+    if cap == 0 {
+      return;
+    }
+    let mask = cap.wrapping_sub(1);
+    let b = Self::bucket_of(hash, mask);
+    let old_head = self.buckets.get(b).copied().unwrap_or(NONE);
+    self.nodes.push(IndexNode {
+      hash,
+      key,
+      prev: NONE,
+      next: old_head,
+    });
+    if let Some(head) = self.buckets.get_mut(b) {
+      *head = node_idx;
+    }
+    if old_head != NONE
+      && let Ok(old_idx) = usize::try_from(old_head)
+      && let Some(old_node) = self.nodes.get_mut(old_idx)
+    {
+      old_node.prev = node_idx;
     }
   }
 
-  fn insert_into_table(&mut self, hash: u64, key: usize) -> bool {
-    let cap = self.slots.len();
+  /// Re-links every live node in `self.nodes` into `self.buckets` in a single
+  /// `O(cap + len)` pass with zero probing and zero heap allocation.
+  fn rebuild_buckets(&mut self) {
+    let cap = self.buckets.len();
     if cap == 0 {
-      return false;
+      return;
     }
+    self.buckets.fill(NONE);
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      if let Some(slot) = self.slots.get_mut(idx)
-        && matches!(*slot, IndexSlot::Empty)
-      {
-        *slot = IndexSlot::Occupied { hash, key };
-        return true;
+    for idx in 0..self.nodes.len() {
+      let Ok(node_idx) = u32::try_from(idx) else {
+        break;
+      };
+      let Some(hash) = self.nodes.get(idx).map(|n| n.hash) else {
+        break;
+      };
+      let b = Self::bucket_of(hash, mask);
+      let old_head = self.buckets.get(b).copied().unwrap_or(NONE);
+      if let Some(node) = self.nodes.get_mut(idx) {
+        node.prev = NONE;
+        node.next = old_head;
       }
-      idx = idx.wrapping_add(1) & mask;
+      if let Some(head) = self.buckets.get_mut(b) {
+        *head = node_idx;
+      }
+      if old_head != NONE
+        && let Ok(old_idx) = usize::try_from(old_head)
+        && let Some(old_node) = self.nodes.get_mut(old_idx)
+      {
+        old_node.prev = node_idx;
+      }
     }
-    false
   }
 
   fn rehash(&mut self, new_cap: usize) {
-    let new_cap = new_cap.max(MIN_INDEX_CAP).next_power_of_two();
-    let old = core::mem::replace(&mut self.slots, std::vec![IndexSlot::Empty; new_cap]);
-    self.len = 0;
-    for slot in old {
-      if let IndexSlot::Occupied { hash, key } = slot
-        && self.insert_into_table(hash, key)
-      {
-        self.len = self.len.saturating_add(1);
-      }
-    }
+    let Some(new_cap) = new_cap.max(MIN_INDEX_CAP).checked_next_power_of_two() else {
+      return;
+    };
+    self.buckets.resize(new_cap, NONE);
+    self.rebuild_buckets();
   }
 
   fn remove(&mut self, hash: u64, key: usize) -> bool {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+    let cap = self.buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return false;
     }
     let mask = cap.wrapping_sub(1);
-    let mut hole = Self::home_slot(hash, mask);
-    let mut found = false;
-    for _ in 0..cap {
-      match self.slots.get(hole).copied() {
-        Some(IndexSlot::Empty) | None => return false,
-        Some(IndexSlot::Occupied { hash: sh, key: sk }) if sh == hash && sk == key => {
-          found = true;
-          break;
-        }
-        Some(IndexSlot::Occupied { .. }) => {
-          hole = hole.wrapping_add(1) & mask;
-        }
+    let b = Self::bucket_of(hash, mask);
+    let mut cur = self.buckets.get(b).copied().unwrap_or(NONE);
+    let mut found: Option<usize> = None;
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        break;
       }
-    }
-    if !found {
-      return false;
-    }
-    if let Some(slot) = self.slots.get_mut(hole) {
-      *slot = IndexSlot::Empty;
-    }
-    self.len = self.len.saturating_sub(1);
-
-    // Backward-shift displaced entries in the remainder of this probe cluster so
-    // every surviving entry (including hash collisions and duplicate RRset keys)
-    // stays in a contiguous non-empty run from its home bucket without tombstones.
-    let mut cursor = hole.wrapping_add(1) & mask;
-    for _ in 0..cap {
-      let (ch, ck) = match self.slots.get(cursor).copied() {
-        Some(IndexSlot::Occupied { hash: ch, key: ck }) => (ch, ck),
-        _ => break,
+      let Ok(idx) = usize::try_from(cur) else {
+        break;
       };
-      let ideal = Self::home_slot(ch, mask);
-      let dist_hole = hole.wrapping_sub(ideal) & mask;
-      let dist_cursor = cursor.wrapping_sub(ideal) & mask;
-      if dist_hole < dist_cursor {
-        if let Some(dst) = self.slots.get_mut(hole) {
-          *dst = IndexSlot::Occupied { hash: ch, key: ck };
-        }
-        if let Some(src) = self.slots.get_mut(cursor) {
-          *src = IndexSlot::Empty;
-        }
-        hole = cursor;
+      let Some(node) = self.nodes.get(idx) else {
+        break;
+      };
+      if node.hash == hash && node.key == key {
+        found = Some(idx);
+        break;
       }
-      cursor = cursor.wrapping_add(1) & mask;
+      cur = node.next;
+    }
+    let Some(target_idx) = found else {
+      return false;
+    };
+    let Some(target) = self.nodes.get(target_idx).copied() else {
+      return false;
+    };
+
+    // Unlink `target` from its bucket chain BEFORE popping the arena tail, so
+    // if the tail node was adjacent to `target` its `prev`/`next` links are
+    // already updated and never dangle at `target_idx`.
+    if target.prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(target.prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.next = target.next;
+      }
+    } else if let Some(head) = self.buckets.get_mut(b) {
+      *head = target.next;
+    }
+    if target.next != NONE
+      && let Ok(next_idx) = usize::try_from(target.next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.prev = target.prev;
+    }
+
+    // Compact `nodes` in O(1) by moving the tail node into `target_idx` and
+    // rewriting its immediate neighbors' links.
+    let Some(moved) = self.nodes.pop() else {
+      return true;
+    };
+    if target_idx == self.nodes.len() {
+      return true;
+    }
+    let Ok(new_idx) = u32::try_from(target_idx) else {
+      return true;
+    };
+    if let Some(slot) = self.nodes.get_mut(target_idx) {
+      *slot = moved;
+    }
+    if moved.prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(moved.prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.next = new_idx;
+      }
+    } else {
+      let moved_b = Self::bucket_of(moved.hash, mask);
+      if let Some(head) = self.buckets.get_mut(moved_b) {
+        *head = new_idx;
+      }
+    }
+    if moved.next != NONE
+      && let Ok(next_idx) = usize::try_from(moved.next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.prev = new_idx;
     }
     true
   }
 
   fn clear(&mut self) {
-    self.slots.fill(IndexSlot::Empty);
-    self.len = 0;
+    self.buckets.fill(NONE);
+    self.nodes.clear();
   }
 
-  /// Removes every slot for which `keep(key)` is `false` and compacts surviving
-  /// probe clusters in place in `O(cap)` time without allocating.
+  /// Removes every node for which `keep(key)` is `false` and re-links surviving
+  /// nodes in `O(cap + len)` time without allocating.
   fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+    if self.nodes.is_empty() {
       return;
     }
-    // Load factor stays <= 75%, so at least one slot is already `Empty` before
-    // deletions. Because no original cluster crosses `orig_empty`, linearizing
-    // slot ranks starting at `(orig_empty + 1) & mask` removes wrap-around and
-    // ensures `home_rank <= pos_rank` for every surviving entry.
-    let Some(orig_empty) = self
-      .slots
-      .iter()
-      .position(|s| matches!(*s, IndexSlot::Empty))
-    else {
-      return;
-    };
-
-    for slot in &mut self.slots {
-      if let IndexSlot::Occupied { key, .. } = *slot
-        && !keep(key)
-      {
-        *slot = IndexSlot::Empty;
-        self.len = self.len.saturating_sub(1);
-      }
-    }
-    if self.len == 0 {
-      return;
-    }
-
-    let mask = cap.wrapping_sub(1);
-    let base = orig_empty.wrapping_add(1) & mask;
-    let mut run_start = 0usize;
-    let mut run_end = 0usize;
-
-    for pos_rank in 0..cap.saturating_sub(1) {
-      let pos_idx = base.wrapping_add(pos_rank) & mask;
-      let Some(IndexSlot::Occupied { hash, key }) = self.slots.get(pos_idx).copied() else {
-        continue;
-      };
-      let home_idx = Self::home_slot(hash, mask);
-      let home_rank = home_idx.wrapping_sub(base) & mask;
-      if home_rank > pos_rank {
-        continue;
-      }
-      // Every slot in `[run_start, run_end)` is guaranteed `Occupied` and
-      // `run_end <= pos_rank`, so a probe starting inside that run jumps
-      // directly to `run_end` in O(1).
-      let mut dst_rank = if (run_start..run_end).contains(&home_rank) {
-        run_end
-      } else {
-        home_rank
-      };
-      while dst_rank < pos_rank {
-        let dst_idx = base.wrapping_add(dst_rank) & mask;
-        if matches!(self.slots.get(dst_idx), Some(IndexSlot::Empty)) {
-          break;
-        }
-        dst_rank = dst_rank.saturating_add(1);
-      }
-      if dst_rank < pos_rank {
-        let dst_idx = base.wrapping_add(dst_rank) & mask;
-        if let Some(dst) = self.slots.get_mut(dst_idx) {
-          *dst = IndexSlot::Occupied { hash, key };
-        }
-        if let Some(src) = self.slots.get_mut(pos_idx) {
-          *src = IndexSlot::Empty;
-        }
-      }
-      let new_start = home_rank;
-      let new_end = dst_rank.saturating_add(1);
-      if run_start == run_end {
-        run_start = new_start;
-        run_end = new_end;
-      } else if new_start <= run_end && new_end >= run_start {
-        run_start = run_start.min(new_start);
-        run_end = run_end.max(new_end);
-      } else if new_end.saturating_sub(new_start) > run_end.saturating_sub(run_start) {
-        run_start = new_start;
-        run_end = new_end;
-      }
-    }
+    self.nodes.retain(|node| keep(node.key));
+    self.rebuild_buckets();
   }
 
   fn find_key(&self, hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+    let cap = self.buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return None;
     }
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      match self.slots.get(idx).copied() {
-        Some(IndexSlot::Empty) | None => return None,
-        Some(IndexSlot::Occupied { hash: sh, key }) => {
-          if sh == hash && pred(key) {
-            return Some(key);
-          }
-        }
+    let mut cur = self
+      .buckets
+      .get(Self::bucket_of(hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return None;
       }
-      idx = idx.wrapping_add(1) & mask;
+      let Ok(idx) = usize::try_from(cur) else {
+        return None;
+      };
+      let Some(node) = self.nodes.get(idx) else {
+        return None;
+      };
+      if node.hash == hash && pred(node.key) {
+        return Some(node.key);
+      }
+      cur = node.next;
     }
     None
   }
 
   fn for_each_key(&self, hash: u64, mut f: impl FnMut(usize)) {
-    let cap = self.slots.len();
-    if cap == 0 || self.len == 0 {
+    let cap = self.buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
       return;
     }
     let mask = cap.wrapping_sub(1);
-    let mut idx = Self::home_slot(hash, mask);
-    for _ in 0..cap {
-      match self.slots.get(idx).copied() {
-        Some(IndexSlot::Empty) | None => return,
-        Some(IndexSlot::Occupied { hash: sh, key }) => {
-          if sh == hash {
-            f(key);
-          }
-        }
+    let mut cur = self
+      .buckets
+      .get(Self::bucket_of(hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return;
       }
-      idx = idx.wrapping_add(1) & mask;
+      let Ok(idx) = usize::try_from(cur) else {
+        return;
+      };
+      let Some(node) = self.nodes.get(idx) else {
+        return;
+      };
+      if node.hash == hash {
+        f(node.key);
+      }
+      cur = node.next;
     }
   }
 }

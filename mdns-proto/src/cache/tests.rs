@@ -665,7 +665,43 @@ fn fallible_pool_capacity_error_triggers_reactive_eviction() {
   );
 }
 
-// ── CacheIndex: forced collisions, duplicates, backward-shift, wrap-around ──
+fn assert_index_invariants(idx: &CacheIndex) {
+  let cap = idx.buckets.len();
+  if idx.nodes.is_empty() {
+    assert!(idx.buckets.iter().all(|&head| head == NONE));
+    return;
+  }
+  assert!(cap.is_power_of_two());
+  let mask = cap.wrapping_sub(1);
+  let mut visited = std::vec![false; idx.nodes.len()];
+  let mut total = 0usize;
+  for (bucket_idx, &head) in idx.buckets.iter().enumerate() {
+    let mut cur = head;
+    let mut prev = NONE;
+    while cur != NONE {
+      let pos = usize::try_from(cur).unwrap();
+      let node = idx.nodes.get(pos).copied().expect("valid node index");
+      let slot = visited.get_mut(pos).expect("in-bounds visited flag");
+      assert!(!*slot, "cycle or duplicate bucket link at node {pos}");
+      *slot = true;
+      total += 1;
+      assert_eq!(
+        node.prev, prev,
+        "broken prev link at node {pos} in bucket {bucket_idx}"
+      );
+      assert_eq!(
+        CacheIndex::bucket_of(node.hash, mask),
+        bucket_idx,
+        "node {pos} linked into wrong bucket"
+      );
+      prev = cur;
+      cur = node.next;
+    }
+  }
+  assert_eq!(total, idx.nodes.len(), "unreachable orphan node in arena");
+}
+
+// ── CacheIndex: forced collisions, duplicates, swap-remove, rehash ──────────
 
 #[test]
 fn cache_index_forced_collisions_duplicates_and_wraparound() {
@@ -675,18 +711,15 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
   assert_eq!(idx.find_key(42, |_| true), None);
 
   // Use a reference list of `(hash, key)` pairs so we can verify exact parity
-  // after every mutation. Pick hashes that force:
-  // - exact hash duplicates (multi-record RRsets sharing one hash);
-  // - distinct hashes landing on the SAME home bucket (`h & 15 == 15`), forcing
-  //   wrap-around past slot 15 -> 0 -> 1 -> 2;
-  // - adjacent buckets (`14`, `15`, `0`, `1`) colliding into one contiguous cluster.
+  // and doubly-linked arena invariants after every mutation.
   let mut model: std::vec::Vec<(u64, usize)> = std::vec::Vec::new();
   let check_parity = |idx: &CacheIndex, model: &[(u64, usize)]| {
-    assert_eq!(idx.len, model.len());
+    assert_eq!(idx.len(), model.len());
+    assert_index_invariants(idx);
     let mut distinct_hashes: std::vec::Vec<u64> = model.iter().map(|&(h, _)| h).collect();
     distinct_hashes.sort_unstable();
     distinct_hashes.dedup();
-    // Also probe an absent hash landing in the middle of the cluster.
+    // Also probe an absent hash landing in a populated bucket.
     distinct_hashes.push(0xdead_beef_0000_000f);
     for h in distinct_hashes {
       let mut got = std::vec::Vec::new();
@@ -710,32 +743,32 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
   };
 
   let pairs: [(u64, usize); 11] = [
-    (15, 100),      // home 15
+    (15, 100),      // bucket 15
     (15, 101),      // duplicate hash 15 (multi-record RRset)
-    (15, 102),      // third record at hash 15 (wraps to 1)
-    (15 + 16, 200), // distinct hash, same home bucket 15!
-    (15 + 32, 201), // distinct hash, same home bucket 15!
-    (0, 300),       // home 0 (displaced by wrap-around cluster!)
+    (15, 102),      // third record at hash 15
+    (15 + 16, 200), // distinct hash, same bucket 15
+    (15 + 32, 201), // distinct hash, same bucket 15
+    (0, 300),       // bucket 0
     (0, 301),       // duplicate hash 0
-    (14, 400),      // home 14 (precedes 15)
-    (14 + 16, 401), // home 14 collision
-    (1, 500),       // home 1 (displaced by cluster!)
-    (2, 600),       // home 2
+    (14, 400),      // bucket 14
+    (14 + 16, 401), // bucket 14 collision
+    (1, 500),       // bucket 1
+    (2, 600),       // bucket 2
   ];
   for &(h, k) in &pairs {
     idx.insert(h, k);
     model.push((h, k));
     check_parity(&idx, &model);
   }
-  assert_eq!(idx.slots.len(), MIN_INDEX_CAP);
+  assert_eq!(idx.buckets.len(), MIN_INDEX_CAP);
 
-  // Removing a missing key from an occupied cluster must return false and leave
+  // Removing a missing key from an occupied bucket must return false and leave
   // every live entry intact.
   assert!(!idx.remove(15, 9999));
   check_parity(&idx, &model);
 
-  // Delete entries from the front, middle, and wrap boundary of the cluster in
-  // adversarial order, verifying zero lost entries after each backward-shift.
+  // Delete entries from the front, middle, tail, and adjacent swap-remove
+  // positions in adversarial order.
   let delete_order = [
     (15, 100),
     (14, 400),
@@ -752,7 +785,7 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
 
   // Trigger a rehash (grow past 75% load of 16 -> 32 -> 64) with mixed
   // colliding and duplicate hashes, then clear and reinsert while verifying
-  // backing slot capacity is retained across clear.
+  // both bucket and node capacities are retained across clear.
   for i in 0usize..30 {
     let h = ((i % 7) as u64) | (((i / 7) as u64) << 8);
     let k = 1000 + i;
@@ -760,16 +793,22 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
     model.push((h, k));
   }
   check_parity(&idx, &model);
-  let cap_after_grow = idx.slots.len();
+  let cap_after_grow = idx.buckets.len();
+  let nodes_cap_after_grow = idx.nodes.capacity();
   assert!(cap_after_grow >= 64);
 
   idx.clear();
   model.clear();
-  assert_eq!(idx.len, 0);
+  assert_eq!(idx.len(), 0);
   assert_eq!(
-    idx.slots.len(),
+    idx.buckets.len(),
     cap_after_grow,
-    "clear must retain slot table capacity across sweeps"
+    "clear must retain bucket table capacity across sweeps"
+  );
+  assert_eq!(
+    idx.nodes.capacity(),
+    nodes_cap_after_grow,
+    "clear must retain node arena capacity across sweeps"
   );
   check_parity(&idx, &model);
 
@@ -779,9 +818,14 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
   }
   check_parity(&idx, &model);
   assert_eq!(
-    idx.slots.len(),
+    idx.buckets.len(),
     cap_after_grow,
-    "reinsert within warmed capacity must not reallocate"
+    "reinsert within warmed capacity must not reallocate buckets"
+  );
+  assert_eq!(
+    idx.nodes.capacity(),
+    nodes_cap_after_grow,
+    "reinsert within warmed capacity must not reallocate nodes"
   );
 }
 
@@ -1212,7 +1256,8 @@ fn bounded_insert_retries_reactively_when_insert_fails_despite_vacant_key() {
 #[test]
 fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
   let check_parity = |idx: &CacheIndex, model: &[(u64, usize)]| {
-    assert_eq!(idx.len, model.len());
+    assert_eq!(idx.len(), model.len());
+    assert_index_invariants(idx);
     for h in [0u64, 1, 2, 14, 15, 14 + 16, 15 + 16, 15 + 32] {
       let mut got = std::vec::Vec::new();
       idx.for_each_key(h, |k| got.push(k));
@@ -1256,8 +1301,40 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
     check_parity(&idx, &model);
   }
 
-  // 1024 same-owner IN PTR records sharing one hash bucket: partial sweeps of
-  // 512 and 511 entries exercise the O(cap) bulk compaction path cleanly.
+  // Exercise every adjacent swap-remove ordering in a single shared bucket
+  // (removing tail, head with adjacent tail, middle with adjacent tail, and
+  // emptying down to zero).
+  for remove_order in [
+    [0usize, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ] {
+    let mut idx = CacheIndex::new();
+    let mut model = std::vec::Vec::new();
+    for k in 0usize..3 {
+      idx.insert(77, k);
+      model.push((77, k));
+      assert_index_invariants(&idx);
+    }
+    for k in remove_order {
+      assert!(idx.remove(77, k));
+      model.retain(|&(_, mk)| mk != k);
+      assert_eq!(idx.len(), model.len());
+      assert_index_invariants(&idx);
+      let mut got = std::vec::Vec::new();
+      idx.for_each_key(77, |x| got.push(x));
+      got.sort_unstable();
+      let mut want: std::vec::Vec<usize> = model.iter().map(|&(_, mk)| mk).collect();
+      want.sort_unstable();
+      assert_eq!(got, want);
+    }
+  }
+
+  // 1024 same-owner IN PTR records sharing one hash bucket: growth across 16 ->
+  // 2048 and partial sweeps of 512 and 511 entries all stay O(cap + len).
   let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(1024);
   let base = Instant::now();
   let owner = Name::try_from_str("_http._tcp.local.").unwrap();
@@ -1282,16 +1359,20 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
     .unwrap();
   }
   assert_eq!(c.len(), 1024);
+  assert_eq!(c.index.len(), 1024);
+  assert_index_invariants(&c.index);
   assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1024);
 
   assert_eq!(c.sweep_expired(base + Duration::from_secs(15)), 512);
   assert_eq!(c.len(), 512);
-  assert_eq!(c.index.len, 512);
+  assert_eq!(c.index.len(), 512);
+  assert_index_invariants(&c.index);
   assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 512);
 
   assert_eq!(c.sweep_expired(base + Duration::from_secs(25)), 511);
   assert_eq!(c.len(), 1);
-  assert_eq!(c.index.len, 1);
+  assert_eq!(c.index.len(), 1);
+  assert_index_invariants(&c.index);
   assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1);
 
   // The sole surviving record (1023) still deduplicates in place.
@@ -1307,9 +1388,54 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
   )
   .unwrap();
   assert_eq!(c.len(), 1);
-  assert_eq!(c.index.len, 1);
+  assert_eq!(c.index.len(), 1);
+  assert_index_invariants(&c.index);
 
   assert_eq!(c.sweep_expired(base + Duration::from_secs(100)), 1);
   assert!(c.is_empty());
-  assert_eq!(c.index.len, 0);
+  assert_eq!(c.index.len(), 0);
+  assert_index_invariants(&c.index);
+
+  // Two disjoint 512-record shared-hash PTR RRsets: expiring the last 8 records
+  // of the second RRset compacts cleanly with all surviving entries intact.
+  let smb = Name::try_from_str("_smb._tcp.local.").unwrap();
+  let ipp = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  for i in 0u16..512 {
+    let rdata = i.to_be_bytes();
+    c.try_insert_ref(
+      smb.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      Duration::from_secs(120),
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  for i in 0u16..512 {
+    let ttl = if i >= 504 {
+      Duration::from_secs(5)
+    } else {
+      Duration::from_secs(120)
+    };
+    let rdata = i.to_be_bytes();
+    c.try_insert_ref(
+      ipp.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      ttl,
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  assert_eq!(c.len(), 1024);
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(10)), 8);
+  assert_eq!(c.len(), 1016);
+  assert_eq!(c.index.len(), 1016);
+  assert_index_invariants(&c.index);
+  assert_eq!(c.count_matching(&smb, ResourceType::Ptr, ResourceClass::In), 512);
+  assert_eq!(c.count_matching(&ipp, ResourceType::Ptr, ResourceClass::In), 504);
 }
