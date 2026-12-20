@@ -16402,6 +16402,8 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
 
 #[test]
 fn handle_caps_retained_flush_scratch_after_burst_packet() {
+  use core::time::Duration;
+
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
 
   let mut e = build_endpoint();
