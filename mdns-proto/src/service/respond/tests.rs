@@ -1350,3 +1350,100 @@ fn legacy_unicast_response_emits_uncompressed_srv_target() {
     "multicast mDNS SRV target should remain compressed under RFC 6762 §18.14"
   );
 }
+
+#[test]
+fn legacy_unicast_response_caps_at_512_rolls_back_rrsets_and_sets_tc() {
+  use crate::wire::{MessageReader, ResourceClass, ResourceType};
+  use core::net::{Ipv4Addr, Ipv6Addr};
+
+  let mut recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("x._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 2));
+  recs.add_aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+  recs.add_txt_segment(std::vec![b'a'; 255]);
+  recs.add_txt_segment(std::vec![b'b'; 151]);
+
+  let mut buf = [0u8; 1500];
+  for (qname_str, qtype) in [
+    ("_ipp._tcp.local.", ResourceType::Ptr),
+    ("x._ipp._tcp.local.", ResourceType::Srv),
+    ("x._ipp._tcp.local.", ResourceType::Txt),
+    ("h.local.", ResourceType::A),
+    ("h.local.", ResourceType::Aaaa),
+  ] {
+    let qname = crate::Name::try_from_str(qname_str).unwrap();
+    let (n, emitted) = super::write_legacy_response(
+      &recs,
+      0x7777,
+      &qname,
+      qtype,
+      ResourceClass::In,
+      &mut buf,
+    )
+    .unwrap();
+    assert!(
+      n <= super::LEGACY_UNICAST_MAX_UDP_BYTES,
+      "legacy reply for {qtype} exceeded 512 bytes: {n}"
+    );
+    let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+    assert!(
+      reader.header().flags().is_truncated(),
+      "oversized legacy reply for {qtype} must set TC=1"
+    );
+    let mut ptr_count = 0usize;
+    let mut srv_count = 0usize;
+    let mut txt_count = 0usize;
+    let mut a_count = 0usize;
+    let mut aaaa_count = 0usize;
+    for rr in reader.answers() {
+      match rr.rtype() {
+        ResourceType::Ptr => ptr_count += 1,
+        ResourceType::Srv => srv_count += 1,
+        ResourceType::Txt => txt_count += 1,
+        ResourceType::A => a_count += 1,
+        ResourceType::Aaaa => aaaa_count += 1,
+        other => panic!("unexpected record type in legacy reply: {other:?}"),
+      }
+    }
+    assert_eq!(emitted.ptr(), ptr_count == 1);
+    assert_eq!(emitted.srv(), srv_count == 1);
+    assert_eq!(emitted.txt(), txt_count == 1);
+    assert_eq!(emitted.a_slice().len(), a_count);
+    assert!(
+      a_count == 0 || a_count == 2,
+      "A RRset must be emitted atomically (0 or 2), got {a_count}"
+    );
+    assert_eq!(emitted.aaaa_slice().len(), aaaa_count);
+    // The directly queried RRset must be prioritized first and survive inside 512B.
+    match qtype {
+      ResourceType::Ptr => assert_eq!(ptr_count, 1),
+      ResourceType::Srv => assert_eq!(srv_count, 1),
+      ResourceType::Txt => assert_eq!(txt_count, 1),
+      ResourceType::A => assert_eq!(a_count, 2),
+      ResourceType::Aaaa => assert_eq!(aaaa_count, 1),
+      _ => {}
+    }
+  }
+
+  // `write_legacy_meta_response` sets TC=1 when only header + question fit.
+  let meta = crate::Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut tight = [0u8; 50];
+  let n_meta = super::write_legacy_meta_response(
+    &recs,
+    0x8888,
+    &meta,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut tight,
+  )
+  .unwrap();
+  let meta_reader = MessageReader::try_parse(&tight[..n_meta]).unwrap();
+  assert!(meta_reader.header().flags().is_truncated());
+  assert_eq!(meta_reader.header().answer_count(), 0);
+}

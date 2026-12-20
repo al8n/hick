@@ -15096,6 +15096,61 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
     assert_eq!(after.parse_errors, before_dup.parse_errors + 1);
     assert_eq!(after.packets_dropped, before_dup.packets_dropped);
   }
+
+  // Malformed EDNS option TLV (truncated 1-byte RDATA [0]) alongside a valid A
+  // answer must fail with ParseError::MalformedEdnsOption and leave cache clean.
+  let mut bad_edns_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_opt.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_opt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 19]);
+  bad_edns_opt.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_opt = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(
+        crate::error::ParseError::MalformedEdnsOption(_)
+      ))
+    ),
+    "truncated EDNS option TLV must fail with MalformedEdnsOption"
+  );
+  assert_eq!(e.cache.len(), 0);
+  assert_eq!(e.collected_answers(h).count(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_bad_opt.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_bad_opt.packets_dropped);
+  }
+
+  // Unsupported EDNS version (version = 1, TTL = 0x0001_0000) must be rejected
+  // with InvalidResponseCode(BadVers) and bump packets_dropped (not parse_errors).
+  let mut bad_edns_ver = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_ver.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_ver.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 20]);
+  bad_edns_ver.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_ver = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_ver, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadVers))
+    ),
+    "unsupported EDNS version must be rejected with BadVers"
+  );
+  assert_eq!(e.cache.len(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_bad_ver.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_bad_ver.parse_errors);
+  }
 }
 
 #[test]
@@ -15280,4 +15335,47 @@ fn root_name_query_matches_literal_and_compressed_root_answers() {
     .qname();
   assert!(!names_match_str("", &cyclic));
   assert!(!names_match_str(".", &cyclic));
+}
+
+#[test]
+fn qr1_response_questions_are_ignored_in_all_answering_mode() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let other = Name::try_from_str("other.local.").unwrap();
+  let mut buf = [0u8; 512];
+  let mut hdr = Header::new();
+  hdr.flags_mut().set_response(true);
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, hdr).unwrap();
+  b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  b.push_a_answer(&other, 120, Ipv4Addr::new(192, 0, 2, 51), false)
+    .unwrap();
+  let n = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.52:5353".parse().unwrap();
+  let events: std::vec::Vec<_> =
+    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::NotFromUs))
+      .into_iter()
+      .map(Result::unwrap)
+      .collect();
+  assert!(
+    !events
+      .iter()
+      .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question())),
+    "RFC 6762 §6: questions in QR=1 responses must be ignored"
+  );
+  assert!(
+    e.cache.contains(&other, ResourceType::A, ResourceClass::In),
+    "answers in the same QR=1 response must still be observed"
+  );
 }

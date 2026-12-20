@@ -270,21 +270,52 @@ where
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
-    // RFC 6891 §6.1.1 & §6.1.3: validate EDNS0 OPT placement and recover the
-    // full 12-bit extended RCODE before applying any observation or routing
-    // effects. Placement violations are parse errors; nonzero extended codes
-    // (e.g. BADVERS) are whole-datagram drops, keeping `parse_errors` and
-    // `packets_dropped` mutually exclusive per datagram.
-    let extended_rcode = reader.extended_rcode().map_err(|e| {
-      warn!(
-        target: "mdns_proto::endpoint",
-        src = %src,
-        "handle: failed to validate incoming EDNS OPT record"
-      );
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      self.stats.parse_errors(1);
-      HandleError::Parse(e)
-    })?;
+    // RFC 6891 §6.1.1-§6.1.3: validate EDNS0 OPT placement, EDNS version,
+    // option TLV framing, and the full 12-bit extended RCODE before applying
+    // any observation or routing effects. Placement and option-TLV violations
+    // are parse errors; unsupported EDNS versions and nonzero extended codes
+    // (e.g. BADVERS, BADKEY) are whole-datagram drops, keeping `parse_errors`
+    // and `packets_dropped` mutually exclusive per datagram.
+    let extended_rcode = match reader.edns() {
+      Ok(Some(opt)) => {
+        let rcode = ResponseCode::from_parts(header_rcode.header_low4(), opt.extended_rcode_upper());
+        if opt.version() != 0 {
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+          self.stats.packets_dropped(1);
+          return Err(HandleError::InvalidResponseCode(
+            if rcode != ResponseCode::NoError {
+              rcode
+            } else {
+              ResponseCode::BadVers
+            },
+          ));
+        }
+        for option in opt.options() {
+          if let Err(e) = option {
+            warn!(
+              target: "mdns_proto::endpoint",
+              src = %src,
+              "handle: failed to parse incoming EDNS OPT option"
+            );
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+            self.stats.parse_errors(1);
+            return Err(HandleError::Parse(e));
+          }
+        }
+        rcode
+      }
+      Ok(None) => header_rcode,
+      Err(e) => {
+        warn!(
+          target: "mdns_proto::endpoint",
+          src = %src,
+          "handle: failed to validate incoming EDNS OPT record"
+        );
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        self.stats.parse_errors(1);
+        return Err(HandleError::Parse(e));
+      }
+    };
     if extended_rcode != ResponseCode::NoError {
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);

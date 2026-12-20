@@ -810,6 +810,12 @@ where
     loop {
       match self.section {
         Section::Questions => {
+          // RFC 6762 §6: questions in received responses MUST be silently
+          // ignored regardless of answering mode.
+          if self.is_response {
+            self.section = Section::Answers;
+            continue;
+          }
           // gate question→service routing on
           // `EndpointConfig::answer_questions`.  When disabled, no
           // `ServiceEvent::Question` events fire at all, so registered
@@ -856,8 +862,7 @@ where
               continue;
             }
           };
-          let could_be_a_probe = !self.is_response
-            && reader.header().authority_count() > 0
+          let could_be_a_probe = reader.header().authority_count() > 0
             && self.src.port() == crate::constants::MDNS_PORT;
           if defence_only && !could_be_a_probe {
             self.section = Section::Answers;

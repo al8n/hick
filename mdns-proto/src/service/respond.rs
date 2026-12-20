@@ -648,11 +648,19 @@ pub(crate) fn write_meta_response(
   b.finish()
 }
 
+/// RFC 1035 §4.2.1: maximum UDP DNS payload size for conventional non-EDNS
+/// legacy unicast replies (RFC 6762 §6.7).
+pub(crate) const LEGACY_UNICAST_MAX_UDP_BYTES: usize = 512;
+
 /// Write a legacy unicast RFC 6763 §9 meta reply: echoes the query ID +
 /// meta question, then the single shared meta-PTR `<meta> -> service_type` at
 /// the §6.7-capped TTL with the cache-flush bit cleared. A non-mDNS resolver is
 /// not on the multicast group, so its service-type enumeration must be answered
 /// by a unicast echo — this is the §9 analogue of [`write_legacy_response`].
+///
+/// Caps output at [`LEGACY_UNICAST_MAX_UDP_BYTES`] (512 bytes, RFC 1035 §4.2.1);
+/// if the meta-PTR does not fit after the echoed question, rolls it back and
+/// sets `TC=1`.
 pub(crate) fn write_legacy_meta_response(
   records: &ServiceRecords,
   query_id: u16,
@@ -661,6 +669,8 @@ pub(crate) fn write_legacy_meta_response(
   qclass: ResourceClass,
   out: &mut [u8],
 ) -> Result<usize, EncodeError> {
+  let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
+  let out = out.get_mut(..cap).unwrap_or(out);
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
       .with_response(true)
@@ -670,7 +680,14 @@ pub(crate) fn write_legacy_meta_response(
     MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
   b.push_question(meta_name, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
-  b.push_ptr_answer(meta_name, ttl, records.service_type())?;
+  match b.try_with_checkpoint(|scope| scope.push_ptr_answer(meta_name, ttl, records.service_type()))
+  {
+    Ok(()) => {}
+    Err(EncodeError::BufferTooSmall(_)) => {
+      b.header_mut().flags_mut().set_truncated(true);
+    }
+    Err(e) => return Err(e),
+  }
   b.finish()
 }
 
@@ -684,10 +701,13 @@ pub(crate) const LEGACY_UNICAST_MAX_TTL_SECS: u32 = 10;
 ///
 /// Unlike a multicast response it: (a) echoes the original query ID, (b) repeats
 /// the question (so a conventional DNS resolver can match the reply), (c) caps
-/// record TTLs at [`LEGACY_UNICAST_MAX_TTL_SECS`], and (d) clears the cache-flush
-/// bit (the resolver doesn't implement §10.2 semantics). The full record set is
-/// included; the resolver selects the records matching its question and ignores
-/// the rest.
+/// record TTLs at [`LEGACY_UNICAST_MAX_TTL_SECS`], (d) clears the cache-flush
+/// bit (the resolver doesn't implement §10.2 semantics), (e) uses standard
+/// unicast DNS compression (`CompressionMode::Unicast`, leaving `SRV` targets
+/// uncompressed per RFC 3597 §4 and RFC 6762 §18.14), and (f) caps the UDP
+/// payload at [`LEGACY_UNICAST_MAX_UDP_BYTES`] (512 bytes, RFC 1035 §4.2.1),
+/// rolling back any complete RRset that does not fit, setting `TC=1`, and
+/// reporting only the records actually emitted.
 pub(crate) fn write_legacy_response(
   records: &ServiceRecords,
   query_id: u16,
@@ -696,6 +716,18 @@ pub(crate) fn write_legacy_response(
   qclass: ResourceClass,
   out: &mut [u8],
 ) -> Result<(usize, EmittedRecords), EncodeError> {
+  #[derive(Copy, Clone)]
+  enum LegacyGroup {
+    Ptr,
+    Subtypes,
+    Srv,
+    Txt,
+    A,
+    Aaaa,
+  }
+
+  let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
+  let out = out.get_mut(..cap).unwrap_or(out);
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
       .with_response(true)
@@ -703,47 +735,153 @@ pub(crate) fn write_legacy_response(
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
-  // Echo the question (no QU bit in a response).
+  // Echo the question (no QU bit in a response). If the buffer cannot even hold
+  // the header plus echoed question, fail upfront rather than sending a torn packet.
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
-  b.push_ptr_answer(records.service_type(), ttl, records.instance())?;
-  // RFC 6763 §7.1 subtype PTRs (shared) — part of the full echoed record set.
-  for sub in records.subtype_names() {
-    b.push_ptr_answer(sub, ttl, records.instance())?;
-  }
-  b.push_srv_answer(
-    records.instance(),
-    ttl,
-    records.priority(),
-    records.weight(),
-    records.port(),
-    records.host(),
-    false,
-  )?;
-  b.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)?;
-  for a in records.a_addrs_slice() {
-    b.push_a_answer(records.host(), ttl, *a, false)?;
-  }
-  for a in records.aaaa_addrs_slice() {
-    b.push_aaaa_answer(records.host(), ttl, *a, false)?;
-  }
-  // A §6.7 legacy reply is NOT KAS-filtered — it echoes the full positive-TTL
-  // record set, so it advertises every instance record and every host address.
-  // Report exactly that so the caller latches goodbye ownership matching what
-  // went on the wire. Deriving it from the echoed QUESTION name instead splits
-  // the set into instance-XOR-host and under- or over-withdraws on a later
-  // goodbye.
-  let emitted = EmittedRecords {
-    ptr: true,
-    srv: true,
-    txt: true,
-    a: records.a_addrs_slice().to_vec(),
-    aaaa: records.aaaa_addrs_slice().to_vec(),
-    subtypes: !records.subtype_names().is_empty(),
-    // A legacy reply carries no §6.1 NSEC: it is answered to one off-group
-    // resolver that asked a specific question, not multicast to the group.
-    nsec: false,
+
+  // Place the queried RRset first so truncation under the 512-byte UDP limit
+  // prefers keeping the direct answer ahead of supplementary records.
+  let order: [LegacyGroup; 6] = match qtype {
+    ResourceType::Srv => [
+      LegacyGroup::Srv,
+      LegacyGroup::Txt,
+      LegacyGroup::A,
+      LegacyGroup::Aaaa,
+      LegacyGroup::Ptr,
+      LegacyGroup::Subtypes,
+    ],
+    ResourceType::Txt => [
+      LegacyGroup::Txt,
+      LegacyGroup::Srv,
+      LegacyGroup::A,
+      LegacyGroup::Aaaa,
+      LegacyGroup::Ptr,
+      LegacyGroup::Subtypes,
+    ],
+    ResourceType::A => [
+      LegacyGroup::A,
+      LegacyGroup::Aaaa,
+      LegacyGroup::Srv,
+      LegacyGroup::Txt,
+      LegacyGroup::Ptr,
+      LegacyGroup::Subtypes,
+    ],
+    ResourceType::Aaaa => [
+      LegacyGroup::Aaaa,
+      LegacyGroup::A,
+      LegacyGroup::Srv,
+      LegacyGroup::Txt,
+      LegacyGroup::Ptr,
+      LegacyGroup::Subtypes,
+    ],
+    _ => [
+      LegacyGroup::Ptr,
+      LegacyGroup::Subtypes,
+      LegacyGroup::Srv,
+      LegacyGroup::Txt,
+      LegacyGroup::A,
+      LegacyGroup::Aaaa,
+    ],
   };
+
+  let mut emitted = EmittedRecords::default();
+  let mut truncated = false;
+
+  for group in order {
+    match group {
+      LegacyGroup::Ptr => {
+        match b.try_with_checkpoint(|scope| {
+          scope.push_ptr_answer(records.service_type(), ttl, records.instance())
+        }) {
+          Ok(()) => emitted.ptr = true,
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+      LegacyGroup::Subtypes => {
+        if records.subtype_names().is_empty() {
+          continue;
+        }
+        // RFC 6763 §7.1 subtype PTRs are tracked all-or-nothing in
+        // `EmittedRecords::subtypes`, so emit them under a single checkpoint.
+        match b.try_with_checkpoint(|scope| {
+          for sub in records.subtype_names() {
+            scope.push_ptr_answer(sub, ttl, records.instance())?;
+          }
+          Ok(())
+        }) {
+          Ok(()) => emitted.subtypes = true,
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+      LegacyGroup::Srv => {
+        match b.try_with_checkpoint(|scope| {
+          scope.push_srv_answer(
+            records.instance(),
+            ttl,
+            records.priority(),
+            records.weight(),
+            records.port(),
+            records.host(),
+            false,
+          )
+        }) {
+          Ok(()) => emitted.srv = true,
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+      LegacyGroup::Txt => {
+        match b.try_with_checkpoint(|scope| {
+          scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)
+        }) {
+          Ok(()) => emitted.txt = true,
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+      LegacyGroup::A => {
+        let addrs = records.a_addrs_slice();
+        if addrs.is_empty() {
+          continue;
+        }
+        // Emit the complete A RRset atomically (RFC 2181 §9).
+        match b.try_with_checkpoint(|scope| {
+          for a in addrs {
+            scope.push_a_answer(records.host(), ttl, *a, false)?;
+          }
+          Ok(())
+        }) {
+          Ok(()) => emitted.a.extend_from_slice(addrs),
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+      LegacyGroup::Aaaa => {
+        let addrs = records.aaaa_addrs_slice();
+        if addrs.is_empty() {
+          continue;
+        }
+        // Emit the complete AAAA RRset atomically (RFC 2181 §9).
+        match b.try_with_checkpoint(|scope| {
+          for a in addrs {
+            scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
+          }
+          Ok(())
+        }) {
+          Ok(()) => emitted.aaaa.extend_from_slice(addrs),
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
+    }
+  }
+
+  if truncated {
+    b.header_mut().flags_mut().set_truncated(true);
+  }
   Ok((b.finish()?, emitted))
 }
 
