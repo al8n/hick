@@ -324,26 +324,56 @@ where
       scratch: &mut [u8],
     ) -> Option<WithdrawalTransmit> {
       loop {
-        // Select the first item with at least one family currently due (either
-        // within `[next_at[f], ceiling_at)` or needing its single final attempt
-        // at/past `ceiling_at`).
-        let (idx, token, route, due_v4, due_v6) =
-          self
-            .withdrawals
-            .iter()
-            .enumerate()
-            .find_map(|(i, (tok, w))| {
-              let [o4, o6] = w.owed;
-              let [n4, n6] = w.next_at;
-              let [f4, f6] = w.final_attempt;
-              let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
-              let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
-              if d4.is_some() || d6.is_some() {
-                Some((i, *tok, w.route, d4, d6))
-              } else {
-                None
-              }
-            })?;
+        // Select the due item with the earliest outstanding `next_at` across
+        // its due family(ies) (first index breaks ties deterministically), so
+        // an item or family repeatedly hitting short backoff never starves an
+        // earlier-due sibling or transport family when polling periodically.
+        struct DueCandidate<I> {
+          idx: usize,
+          token: WithdrawalToken,
+          route: Option<ServiceHandle>,
+          due_v4: Option<bool>,
+          due_v6: Option<bool>,
+          next_v4: I,
+          next_v6: I,
+          earliest: I,
+        }
+        let mut best: Option<DueCandidate<I>> = None;
+        for (idx, (tok, w)) in self.withdrawals.iter().enumerate() {
+          let [o4, o6] = w.owed;
+          let [n4, n6] = w.next_at;
+          let [f4, f6] = w.final_attempt;
+          let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
+          let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
+          let earliest = match (d4, d6) {
+            (Some(_), Some(_)) => n4.min(n6),
+            (Some(_), None) => n4,
+            (None, Some(_)) => n6,
+            (None, None) => continue,
+          };
+          if best.as_ref().is_none_or(|b| earliest < b.earliest) {
+            best = Some(DueCandidate {
+              idx,
+              token: *tok,
+              route: w.route,
+              due_v4: d4,
+              due_v6: d6,
+              next_v4: n4,
+              next_v6: n6,
+              earliest,
+            });
+          }
+        }
+        let DueCandidate {
+          idx,
+          token,
+          route,
+          due_v4,
+          due_v6,
+          next_v4,
+          next_v6,
+          ..
+        } = best?;
 
         // Sibling-retained host addresses, recomputed per transport family each
         // round into owned Vecs (releasing the `self.services` borrow before we
@@ -397,11 +427,18 @@ where
         // Choose which families receive this encoded datagram:
         // - Both due with identical effective payloads -> one shared dual-stack
         //   datagram (`offer = [true, true]`).
-        // - Otherwise -> emit a tailored single-family datagram for one due
-        //   family (v4 first, then v6 on the next poll) so neither family ever
-        //   receives TTL=0 records it never advertised.
+        // - Both due with distinct payloads -> select the family with the
+        //   earliest `next_at` (IPv4 breaks ties deterministically) so periodic
+        //   retries on one family cannot starve the other until the ceiling.
+        // - Only one due -> emit for that family alone.
         let offer = if same_payload {
           [true, true]
+        } else if has_v4 && has_v6 {
+          if next_v4 <= next_v6 {
+            [true, false]
+          } else {
+            [false, true]
+          }
         } else if has_v4 {
           [true, false]
         } else {
@@ -423,6 +460,11 @@ where
           } else {
             (owned_v6, &retained_v6)
           };
+          // Clear cache-flush on host A/AAAA whenever a live sibling retains
+          // any address of that RRtype on this family, so RFC 6762 §10.2 does
+          // not evict the sibling's surviving address.
+          let flush_a = !retained_for_target.iter().any(core::net::IpAddr::is_ipv4);
+          let flush_aaaa = !retained_for_target.iter().any(core::net::IpAddr::is_ipv6);
           let encoded = crate::service::write_goodbye(
             &w.records,
             scratch,
@@ -440,6 +482,8 @@ where
               .iter()
               .copied()
               .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip))),
+            flush_a,
+            flush_aaaa,
           );
           (debt, encoded)
         };
@@ -1123,17 +1167,19 @@ cfg_heap! {
     let v6_emits_a = |ip: &Ipv4Addr| {
       v6.a_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V4(*ip))
     };
-    let a4_match = v4
-      .a_slice()
-      .iter()
-      .filter(|ip| v4_emits_a(ip))
-      .all(v6_emits_a);
-    let a6_match = v6
-      .a_slice()
-      .iter()
-      .filter(|ip| v6_emits_a(ip))
-      .all(v4_emits_a);
-    if !a4_match || !a6_match {
+    let mut v4_has_a = false;
+    for ip in v4.a_slice().iter().filter(|ip| v4_emits_a(ip)) {
+      v4_has_a = true;
+      if !v6_emits_a(ip) {
+        return false;
+      }
+    }
+    if !v6.a_slice().iter().filter(|ip| v6_emits_a(ip)).all(v4_emits_a) {
+      return false;
+    }
+    let flush_a_v4 = !retained_v4.iter().any(core::net::IpAddr::is_ipv4);
+    let flush_a_v6 = !retained_v6.iter().any(core::net::IpAddr::is_ipv4);
+    if v4_has_a && flush_a_v4 != flush_a_v6 {
       return false;
     }
     let v4_emits_aaaa = |ip: &Ipv6Addr| {
@@ -1142,17 +1188,27 @@ cfg_heap! {
     let v6_emits_aaaa = |ip: &Ipv6Addr| {
       v6.aaaa_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V6(*ip))
     };
-    let aaaa4_match = v4
-      .aaaa_slice()
-      .iter()
-      .filter(|ip| v4_emits_aaaa(ip))
-      .all(v6_emits_aaaa);
-    let aaaa6_match = v6
+    let mut v4_has_aaaa = false;
+    for ip in v4.aaaa_slice().iter().filter(|ip| v4_emits_aaaa(ip)) {
+      v4_has_aaaa = true;
+      if !v6_emits_aaaa(ip) {
+        return false;
+      }
+    }
+    if !v6
       .aaaa_slice()
       .iter()
       .filter(|ip| v6_emits_aaaa(ip))
-      .all(v4_emits_aaaa);
-    aaaa4_match && aaaa6_match
+      .all(v4_emits_aaaa)
+    {
+      return false;
+    }
+    let flush_aaaa_v4 = !retained_v4.iter().any(core::net::IpAddr::is_ipv6);
+    let flush_aaaa_v6 = !retained_v6.iter().any(core::net::IpAddr::is_ipv6);
+    if v4_has_aaaa && flush_aaaa_v4 != flush_aaaa_v6 {
+      return false;
+    }
+    true
   }
 
   /// The RFC 6762 §10.1 goodbye budget each family owes for `owned`.

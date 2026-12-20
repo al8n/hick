@@ -796,6 +796,8 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
     &super::EmittedSubtypes::All,
     a.iter().copied(),
     aaaa.iter().copied(),
+    true,
+    true,
   )
   .unwrap();
   assert_truncation_safe_at_every_boundary(n_full, |buf| {
@@ -808,6 +810,8 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
       &super::EmittedSubtypes::All,
       a.iter().copied(),
       aaaa.iter().copied(),
+      true,
+      true,
     )
   });
 }
@@ -1532,6 +1536,8 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     emitted.emitted_subtypes(),
     core::iter::empty(),
     core::iter::empty(),
+    true,
+    true,
   )
   .unwrap();
   let gb_reader = MessageReader::try_parse(&gb_buf[..gb_len]).unwrap();

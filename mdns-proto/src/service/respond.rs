@@ -870,9 +870,11 @@ pub(crate) fn write_legacy_response(
 ///   service still advertises would wrongly evict it from peer caches.
 ///   All A/AAAA use `records.host()` as the owner name.
 ///
-/// The unique records keep the cache-flush bit, so per §10.2 a TTL of zero
-/// schedules deletion one second out rather than instantly — robust against a
-/// stale re-announce that races the goodbye.
+/// TTL=0 triggers RFC 6762 §10.1 one-second deletion for each listed record.
+/// For host A/AAAA, `flush_a` / `flush_aaaa` clear the RFC 6762 §10.2
+/// cache-flush bit whenever a live same-host sibling retains another address of
+/// that RRtype on the target family, so a partial host goodbye never evicts the
+/// sibling's surviving address.
 // Per-record include flags + the host-address withdraw lists are all distinct
 // inputs an unregister/rename goodbye must select independently;
 // grouping them would just shuffle the same data into a one-use struct.
@@ -886,6 +888,8 @@ pub(crate) fn write_goodbye(
   subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
+  flush_a: bool,
+  flush_aaaa: bool,
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
@@ -902,6 +906,8 @@ pub(crate) fn write_goodbye(
     subtypes,
     a_addrs,
     aaaa_addrs,
+    flush_a,
+    flush_aaaa,
   )?;
   b.finish()
 }
@@ -920,6 +926,8 @@ fn push_goodbye_records<const COMP_N: usize>(
   subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
+  flush_a: bool,
+  flush_aaaa: bool,
 ) -> Result<(), EncodeError> {
   // the instance-owned PTR/SRV/TXT are withdrawn INDEPENDENTLY — §7.1
   // known-answer suppression can put only a subset of them on the wire, and a
@@ -959,10 +967,10 @@ fn push_goodbye_records<const COMP_N: usize>(
     }
   }
   for a in a_addrs {
-    b.push_a_answer(records.host(), 0, a, true)?;
+    b.push_a_answer(records.host(), 0, a, flush_a)?;
   }
   for a in aaaa_addrs {
-    b.push_aaaa_answer(records.host(), 0, a, true)?;
+    b.push_aaaa_answer(records.host(), 0, a, flush_aaaa)?;
   }
   Ok(())
 }
