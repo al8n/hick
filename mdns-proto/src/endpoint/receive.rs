@@ -524,7 +524,7 @@ where
     // it reads the same permission — the two must not disagree, or the caller is
     // told about a collection that did not occur.
     if admits.observation() {
-      let populate_cache = self.config.populate_cache();
+      let populate_cache = self.config.populate_cache() && !self.cache.is_zero_capacity();
       // per-packet tracking of `(name, rtype)` pairs that have
       // already had their cache-flush eviction applied.  RFC 6762 §10.2
       // says that on cache-flush the receiver should consider all OTHER

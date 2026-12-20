@@ -1185,6 +1185,9 @@ cfg_heap! {
   rng: Rng,
   _pending_tx: core::marker::PhantomData<TQ>,
   pending_updates: EV,
+  /// Insertion-order FIFO of pool keys stored in `pending_updates` so partial
+  /// drains and slot reuse never reverse notification delivery order.
+  pending_update_order: std::collections::VecDeque<usize>,
   /// Outstanding flags for terminal conflict notifications (across both
   /// `pending_updates` and `terminal_overflow`) so duplicate terminal triggers
   /// coalesce until delivered by [`Self::poll`].
@@ -1546,6 +1549,7 @@ where
       rng,
       _pending_tx: core::marker::PhantomData,
       pending_updates: EV::new(),
+      pending_update_order: std::collections::VecDeque::new(),
       outstanding_conflict: false,
       outstanding_host_conflict: false,
       terminal_overflow: [None, None],
@@ -2870,8 +2874,10 @@ where
   /// waiting in `terminal_overflow`.
   fn push_non_terminal_update(&mut self, update: ServiceUpdate) {
     let [first, _] = self.terminal_overflow;
-    if first.is_none() {
-      let _ = self.pending_updates.insert(update);
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(update)
+    {
+      self.pending_update_order.push_back(key);
     }
   }
 
@@ -2888,7 +2894,10 @@ where
     }
     *outstanding = true;
     let [first, _] = self.terminal_overflow;
-    if first.is_none() && self.pending_updates.insert(kind.into_update()).is_ok() {
+    if first.is_none()
+      && let Ok(key) = self.pending_updates.insert(kind.into_update())
+    {
+      self.pending_update_order.push_back(key);
       return;
     }
     let [first, second] = &mut self.terminal_overflow;
@@ -2901,16 +2910,28 @@ where
 
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
-    let entry = self.pending_updates.iter().next().map(|(k, _)| k);
-    let upd = if let Some(entry) = entry {
-      self.pending_updates.try_remove(entry)
-    } else {
-      let [first, second] = &mut self.terminal_overflow;
-      first.take().map(|kind| {
-        *first = second.take();
-        kind.into_update()
-      })
-    };
+    let mut upd = None;
+    while let Some(key) = self.pending_update_order.pop_front() {
+      if let Some(found) = self.pending_updates.try_remove(key) {
+        upd = Some(found);
+        break;
+      }
+    }
+    if self.pending_update_order.is_empty() && self.pending_update_order.capacity() > 16 {
+      self.pending_update_order.shrink_to(16);
+    }
+    if upd.is_none() {
+      let entry = self.pending_updates.iter().next().map(|(k, _)| k);
+      upd = if let Some(entry) = entry {
+        self.pending_updates.try_remove(entry)
+      } else {
+        let [first, second] = &mut self.terminal_overflow;
+        first.take().map(|kind| {
+          *first = second.take();
+          kind.into_update()
+        })
+      };
+    }
     match upd {
       Some(ServiceUpdate::Conflict) => self.outstanding_conflict = false,
       Some(ServiceUpdate::HostConflict) => self.outstanding_host_conflict = false,

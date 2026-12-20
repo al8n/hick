@@ -627,6 +627,13 @@ where
     self.entries.len() == 0
   }
 
+  /// Whether the cache cannot store any entry (logical cap `0` or an empty
+  /// zero-capacity backing pool).
+  #[inline]
+  pub(crate) fn is_zero_capacity(&self) -> bool {
+    self.max_entries == 0 || (self.entries.is_empty() && self.entries.vacant_key().is_err())
+  }
+
   #[inline]
   fn note_min_expiry_lower_bound(&mut self, candidate: I) {
     if !self.min_expiry_dirty {

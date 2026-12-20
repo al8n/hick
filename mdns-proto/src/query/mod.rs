@@ -488,6 +488,15 @@ where
           return;
         }
 
+        // A zero logical cap or zero-capacity backing pool cannot store any
+        // answer; short-circuit before canonicalizing so no stack or heap RDATA
+        // buffer is materialized.
+        if self.max_answers == 0
+          || (self.answers.is_empty() && self.answers.vacant_key().is_err())
+        {
+          return;
+        }
+
         // Check deduplication against the case-folded identity form on the
         // stack BEFORE allocating `owned` or `rdata_key`, so steady-state
         // duplicate answers allocate zero bytes. A malformed embedded name
@@ -511,10 +520,6 @@ where
                 );
                 return;
               }
-            }
-            // A zero cap collects nothing.
-            if self.max_answers == 0 {
-              return;
             }
             // Store the rdata in canonical (decompressed) wire form preserving
             // original case for display; only keep a separate key buffer when
