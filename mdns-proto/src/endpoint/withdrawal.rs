@@ -425,7 +425,7 @@ where
           owned.ptr(),
           owned.srv(),
           owned.txt(),
-          owned.subtypes(),
+          owned.emitted_subtypes(),
           owned
             .a_slice()
             .iter()
@@ -611,7 +611,7 @@ where
           .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
         let subtypes_left = !item.records.subtype_names().is_empty();
         for (half, debt) in item.owned.iter_mut().zip(item.owed.iter_mut()) {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left);
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
           // A family left with nothing to retract owes no further round, and
           // must not be sent one: it would carry the OTHER family's surviving
           // PTR as a TTL=0 record this family never advertised, which is the
@@ -625,7 +625,7 @@ where
         // construction and this keeps it one; what either stops answering for,
         // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
         for half in item.multicast.iter_mut() {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left);
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.

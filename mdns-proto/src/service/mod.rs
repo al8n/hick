@@ -557,12 +557,15 @@ cfg_heap! {
     srv: [bool; 2],
     /// Which families the instance TXT has been advertised on. Reset on rename.
     txt: [bool; 2],
-    /// Which families the RFC 6763 §7.1 subtype PTRs (`<sub>._sub.<type>` →
-    /// instance) have been advertised on. Instance-associated (target =
-    /// instance), so RESET on rename and withdrawn with the instance records.
-    /// All-or-nothing per send — subtype PTRs are not KAS-filtered, so they are
-    /// always emitted together.
-    subtypes: [bool; 2],
+    /// Which families every configured RFC 6763 §7.1 subtype PTR has been
+    /// advertised on. Instance-associated (target = instance), so reset on
+    /// rename and withdrawn with the instance records.
+    subtypes_all: [bool; 2],
+    /// Individual subtype PTR owners advertised on a subset of families (for
+    /// example, by a 512-byte truncated legacy unicast reply). Reset on rename.
+    subtypes_each: std::vec::Vec<crate::Name>,
+    /// Which families carried `subtypes_each[i]`, index for index.
+    subtypes_each_on: std::vec::Vec<[bool; 2]>,
     /// Host A addresses advertised FROM US, tracked per address — the UNION over
     /// families, which is what [`Service::advertised_a_addrs`] reports for the
     /// endpoint's sibling-address retention (a union question: an address ANY
@@ -604,7 +607,22 @@ cfg_heap! {
       or_on(&mut self.ptr, e.ptr(), on);
       or_on(&mut self.srv, e.srv(), on);
       or_on(&mut self.txt, e.txt(), on);
-      or_on(&mut self.subtypes, e.subtypes(), on);
+      match e.emitted_subtypes() {
+        respond::EmittedSubtypes::None => {}
+        respond::EmittedSubtypes::All => or_on(&mut self.subtypes_all, true, on),
+        respond::EmittedSubtypes::Subset(names) => {
+          if any_family(on) {
+            for name in names {
+              Self::latch_name(
+                &mut self.subtypes_each,
+                &mut self.subtypes_each_on,
+                name,
+                on,
+              );
+            }
+          }
+        }
+      }
       or_on(&mut self.nsec, e.nsec(), on);
       self.record_host_emitted(e, on);
     }
@@ -648,6 +666,23 @@ cfg_heap! {
       addrs.push(ip);
       masks.push(on);
     }
+    /// Push or update one subtype owner name and its family mask, keeping the
+    /// two vectors index for index.
+    fn latch_name(
+      names: &mut std::vec::Vec<crate::Name>,
+      masks: &mut std::vec::Vec<[bool; 2]>,
+      name: &crate::Name,
+      on: [bool; 2],
+    ) {
+      if let Some(i) = names.iter().position(|x| x.same_owner(name)) {
+        if let Some(mask) = masks.get_mut(i) {
+          or_on(mask, true, on);
+        }
+        return;
+      }
+      names.push(name.clone());
+      masks.push(on);
+    }
     /// Drop INSTANCE ownership (PTR/SRV/TXT) on a conflict rename; host A/AAAA
     /// ownership persists (the host name does not change on an instance rename).
     #[inline]
@@ -655,7 +690,9 @@ cfg_heap! {
       self.ptr = [false; 2];
       self.srv = [false; 2];
       self.txt = [false; 2];
-      self.subtypes = [false; 2];
+      self.subtypes_all = [false; 2];
+      self.subtypes_each.clear();
+      self.subtypes_each_on.clear();
       // The §6.1 NSEC is owned by the instance name, so it goes with them: the
       // NEW name has put no NSEC on the wire, and the OLD name's is carried away
       // by the rename handoff.
@@ -665,8 +702,11 @@ cfg_heap! {
     /// advertised, on any family.
     #[inline]
     fn any_instance(&self) -> bool {
-      any_family(self.ptr) || any_family(self.srv) || any_family(self.txt)
-        || any_family(self.subtypes)
+      any_family(self.ptr)
+        || any_family(self.srv)
+        || any_family(self.txt)
+        || any_family(self.subtypes_all)
+        || !self.subtypes_each.is_empty()
     }
     /// Whether ANY host-owned address (A/AAAA) has been advertised, on any family.
     #[inline]
@@ -684,13 +724,28 @@ cfg_heap! {
     /// only ever taken apart through
     /// [`Family::pick_ref`](crate::transmit::Family::pick_ref).
     fn project(&self, family: crate::transmit::Family) -> respond::EmittedRecords {
-      respond::EmittedRecords::new(
+      let subtypes = if family.pick(self.subtypes_all) {
+        respond::EmittedSubtypes::All
+      } else {
+        let mut subset = std::vec::Vec::new();
+        for (name, mask) in self.subtypes_each.iter().zip(self.subtypes_each_on.iter()) {
+          if family.pick(*mask) {
+            subset.push(name.clone());
+          }
+        }
+        if subset.is_empty() {
+          respond::EmittedSubtypes::None
+        } else {
+          respond::EmittedSubtypes::Subset(subset)
+        }
+      };
+      respond::EmittedRecords::with_emitted_subtypes(
         family.pick(self.ptr),
         family.pick(self.srv),
         family.pick(self.txt),
         family_addrs(&self.a, &self.a_on, family),
         family_addrs(&self.aaaa, &self.aaaa_on, family),
-        family.pick(self.subtypes),
+        subtypes,
         family.pick(self.nsec),
       )
     }
@@ -2205,13 +2260,13 @@ where
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached
             // §10.1 goodbye instead.
-            let instance = respond::EmittedRecords::new(
+            let instance = respond::EmittedRecords::with_emitted_subtypes(
               emitted.ptr(),
               emitted.srv(),
               emitted.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              emitted.subtypes(),
+              emitted.emitted_subtypes().clone(),
               // The §6.1 NSEC is owned by the OLD instance name too, so it
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),
@@ -4709,13 +4764,13 @@ where
           // still owes them a §10.1 retraction; only `multicast` decides whether
           // an echo of them can exist.
           let instance_only = |e: &respond::EmittedRecords| {
-            respond::EmittedRecords::new(
+            respond::EmittedRecords::with_emitted_subtypes(
               e.ptr(),
               e.srv(),
               e.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              e.subtypes(),
+              e.emitted_subtypes().clone(),
               e.nsec(),
             )
           };

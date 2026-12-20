@@ -670,7 +670,7 @@ pub(crate) fn write_legacy_meta_response(
   out: &mut [u8],
 ) -> Result<usize, EncodeError> {
   let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
-  let out = out.get_mut(..cap).unwrap_or(out);
+  let out = out.get_mut(..cap).unwrap_or_default();
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
       .with_response(true)
@@ -718,8 +718,9 @@ pub(crate) fn write_legacy_response(
 ) -> Result<(usize, EmittedRecords), EncodeError> {
   #[derive(Copy, Clone)]
   enum LegacyGroup {
+    QueriedSubtype,
     Ptr,
-    Subtypes,
+    OtherSubtypes,
     Srv,
     Txt,
     A,
@@ -727,7 +728,7 @@ pub(crate) fn write_legacy_response(
   }
 
   let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
-  let out = out.get_mut(..cap).unwrap_or(out);
+  let out = out.get_mut(..cap).unwrap_or_default();
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
       .with_response(true)
@@ -740,56 +741,152 @@ pub(crate) fn write_legacy_response(
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
 
-  // Place the queried RRset first so truncation under the 512-byte UDP limit
-  // prefers keeping the direct answer ahead of supplementary records.
-  let order: [LegacyGroup; 6] = match qtype {
-    ResourceType::Srv => [
+  let queried_subtype = records
+    .subtype_names()
+    .iter()
+    .find(|sub| sub.same_owner(qname));
+  let asks_host = qname.same_owner(records.host());
+  let asks_instance = qname.same_owner(records.instance());
+
+  // Place RRsets matching BOTH the queried owner name and QTYPE first so
+  // 512-byte truncation preserves the direct answer ahead of supplementary
+  // records (including subtype PTR, host ANY, and instance ANY queries).
+  let order: [LegacyGroup; 7] = if queried_subtype.is_some() {
+    [
+      LegacyGroup::QueriedSubtype,
       LegacyGroup::Srv,
       LegacyGroup::Txt,
       LegacyGroup::A,
       LegacyGroup::Aaaa,
       LegacyGroup::Ptr,
-      LegacyGroup::Subtypes,
-    ],
-    ResourceType::Txt => [
-      LegacyGroup::Txt,
-      LegacyGroup::Srv,
-      LegacyGroup::A,
-      LegacyGroup::Aaaa,
-      LegacyGroup::Ptr,
-      LegacyGroup::Subtypes,
-    ],
-    ResourceType::A => [
-      LegacyGroup::A,
-      LegacyGroup::Aaaa,
-      LegacyGroup::Srv,
-      LegacyGroup::Txt,
-      LegacyGroup::Ptr,
-      LegacyGroup::Subtypes,
-    ],
-    ResourceType::Aaaa => [
-      LegacyGroup::Aaaa,
-      LegacyGroup::A,
-      LegacyGroup::Srv,
-      LegacyGroup::Txt,
-      LegacyGroup::Ptr,
-      LegacyGroup::Subtypes,
-    ],
-    _ => [
-      LegacyGroup::Ptr,
-      LegacyGroup::Subtypes,
-      LegacyGroup::Srv,
-      LegacyGroup::Txt,
-      LegacyGroup::A,
-      LegacyGroup::Aaaa,
-    ],
+      LegacyGroup::OtherSubtypes,
+    ]
+  } else if asks_host {
+    match qtype {
+      ResourceType::Aaaa => [
+        LegacyGroup::Aaaa,
+        LegacyGroup::A,
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      ResourceType::Srv if asks_instance => [
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      ResourceType::Txt if asks_instance => [
+        LegacyGroup::Txt,
+        LegacyGroup::Srv,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      _ => [
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+    }
+  } else if asks_instance {
+    match qtype {
+      ResourceType::Txt => [
+        LegacyGroup::Txt,
+        LegacyGroup::Srv,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      _ => [
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+    }
+  } else {
+    match qtype {
+      ResourceType::Srv => [
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      ResourceType::Txt => [
+        LegacyGroup::Txt,
+        LegacyGroup::Srv,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      ResourceType::A => [
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      ResourceType::Aaaa => [
+        LegacyGroup::Aaaa,
+        LegacyGroup::A,
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::Ptr,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+      _ => [
+        LegacyGroup::Ptr,
+        LegacyGroup::Srv,
+        LegacyGroup::Txt,
+        LegacyGroup::A,
+        LegacyGroup::Aaaa,
+        LegacyGroup::OtherSubtypes,
+        LegacyGroup::QueriedSubtype,
+      ],
+    }
   };
 
   let mut emitted = EmittedRecords::default();
+  let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
   let mut truncated = false;
 
   for group in order {
     match group {
+      LegacyGroup::QueriedSubtype => {
+        let Some(sub) = queried_subtype else {
+          continue;
+        };
+        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+          Ok(()) => emitted_subtypes.push(sub.clone()),
+          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+          Err(e) => return Err(e),
+        }
+      }
       LegacyGroup::Ptr => {
         match b.try_with_checkpoint(|scope| {
           scope.push_ptr_answer(records.service_type(), ttl, records.instance())
@@ -799,21 +896,18 @@ pub(crate) fn write_legacy_response(
           Err(e) => return Err(e),
         }
       }
-      LegacyGroup::Subtypes => {
-        if records.subtype_names().is_empty() {
-          continue;
-        }
-        // RFC 6763 §7.1 subtype PTRs are tracked all-or-nothing in
-        // `EmittedRecords::subtypes`, so emit them under a single checkpoint.
-        match b.try_with_checkpoint(|scope| {
-          for sub in records.subtype_names() {
-            scope.push_ptr_answer(sub, ttl, records.instance())?;
+      LegacyGroup::OtherSubtypes => {
+        // Each subtype browse name is its own owner RRset, so emit each under
+        // an independent checkpoint and track only the owners actually sent.
+        for sub in records.subtype_names() {
+          if queried_subtype.is_some_and(|q| q.same_owner(sub)) {
+            continue;
           }
-          Ok(())
-        }) {
-          Ok(()) => emitted.subtypes = true,
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
+          match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+            Ok(()) => emitted_subtypes.push(sub.clone()),
+            Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+            Err(e) => return Err(e),
+          }
         }
       }
       LegacyGroup::Srv => {
@@ -879,6 +973,14 @@ pub(crate) fn write_legacy_response(
     }
   }
 
+  emitted.subtypes = if emitted_subtypes.is_empty() {
+    EmittedSubtypes::None
+  } else if emitted_subtypes.len() == records.subtype_names().len() {
+    EmittedSubtypes::All
+  } else {
+    EmittedSubtypes::Subset(emitted_subtypes)
+  };
+
   if truncated {
     b.header_mut().flags_mut().set_truncated(true);
   }
@@ -914,7 +1016,7 @@ pub(crate) fn write_goodbye(
   include_ptr: bool,
   include_srv: bool,
   include_txt: bool,
-  include_subtypes: bool,
+  subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
 ) -> Result<usize, EncodeError> {
@@ -930,7 +1032,7 @@ pub(crate) fn write_goodbye(
     include_ptr,
     include_srv,
     include_txt,
-    include_subtypes,
+    subtypes,
     a_addrs,
     aaaa_addrs,
   )?;
@@ -948,7 +1050,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   include_ptr: bool,
   include_srv: bool,
   include_txt: bool,
-  include_subtypes: bool,
+  subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
 ) -> Result<(), EncodeError> {
@@ -976,9 +1078,17 @@ fn push_goodbye_records<const COMP_N: usize>(
   }
   // RFC 6763 §7.1 subtype PTRs are instance-associated (target = instance), so
   // they are withdrawn with the instance records (TTL 0, shared → no flush bit).
-  if include_subtypes {
-    for sub in records.subtype_names() {
-      b.push_ptr_answer(sub, 0, records.instance())?;
+  match subtypes {
+    EmittedSubtypes::None => {}
+    EmittedSubtypes::All => {
+      for sub in records.subtype_names() {
+        b.push_ptr_answer(sub, 0, records.instance())?;
+      }
+    }
+    EmittedSubtypes::Subset(names) => {
+      for sub in names {
+        b.push_ptr_answer(sub, 0, records.instance())?;
+      }
     }
   }
   for a in a_addrs {
@@ -988,6 +1098,67 @@ fn push_goodbye_records<const COMP_N: usize>(
     b.push_aaaa_answer(records.host(), 0, a, true)?;
   }
   Ok(())
+}
+
+/// Which RFC 6763 §7.1 subtype PTRs were actually emitted.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EmittedSubtypes {
+  /// No subtype PTRs were emitted.
+  #[default]
+  None,
+  /// Every subtype configured on `ServiceRecords` was emitted.
+  All,
+  /// Only these specific subtype owner names were emitted (for example, a
+  /// 512-byte truncated legacy unicast reply).
+  Subset(std::vec::Vec<crate::Name>),
+}
+
+impl EmittedSubtypes {
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    matches!(self, Self::None)
+  }
+
+  #[inline]
+  pub(crate) const fn any(&self) -> bool {
+    !self.is_empty()
+  }
+
+  pub(crate) fn merge(&mut self, other: &Self) {
+    match (&mut *self, other) {
+      (Self::All, _) | (_, Self::None) => {}
+      (_, Self::All) => *self = Self::All,
+      (Self::None, Self::Subset(names)) => {
+        if !names.is_empty() {
+          *self = Self::Subset(names.clone());
+        }
+      }
+      (Self::Subset(existing), Self::Subset(names)) => {
+        for name in names {
+          if !existing.iter().any(|cur| cur.same_owner(name)) {
+            existing.push(name.clone());
+          }
+        }
+      }
+    }
+  }
+
+  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) {
+    match self {
+      Self::None => {}
+      Self::All => {
+        if !all_survives {
+          *self = Self::None;
+        }
+      }
+      Self::Subset(names) => {
+        names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
+        if names.is_empty() {
+          *self = Self::None;
+        }
+      }
+    }
+  }
 }
 
 /// Which CONCRETE records a filtered/legacy response actually put on the wire
@@ -1009,10 +1180,9 @@ pub(crate) struct EmittedRecords {
   a: std::vec::Vec<Ipv4Addr>,
   /// The host AAAA addresses actually emitted.
   aaaa: std::vec::Vec<Ipv6Addr>,
-  /// The RFC 6763 §7.1 subtype PTRs were emitted. These are shared, not
-  /// KAS-filtered, so they are emitted all-or-nothing together with the
-  /// instance — a single bit suffices (no per-subtype tracking).
-  subtypes: bool,
+  /// Which RFC 6763 §7.1 subtype PTRs were emitted (none, all configured, or an
+  /// exact subset of subtype owner names).
+  subtypes: EmittedSubtypes,
   /// The RFC 6762 §6.1 instance NSEC rode in the Additional section.
   ///
   /// Tracked rather than derived, because the three encoders differ: an
@@ -1040,7 +1210,7 @@ impl EmittedRecords {
     !self.ptr
       && !self.srv
       && !self.txt
-      && !self.subtypes
+      && self.subtypes.is_empty()
       && self.a.is_empty()
       && self.aaaa.is_empty()
   }
@@ -1078,6 +1248,35 @@ impl EmittedRecords {
     subtypes: bool,
     nsec: bool,
   ) -> Self {
+    Self::with_emitted_subtypes(
+      ptr,
+      srv,
+      txt,
+      a,
+      aaaa,
+      if subtypes {
+        EmittedSubtypes::All
+      } else {
+        EmittedSubtypes::None
+      },
+      nsec,
+    )
+  }
+
+  /// Construct from an explicit record set carrying exact subtype ownership.
+  pub(crate) fn with_emitted_subtypes(
+    ptr: bool,
+    srv: bool,
+    txt: bool,
+    a: std::vec::Vec<Ipv4Addr>,
+    aaaa: std::vec::Vec<Ipv6Addr>,
+    subtypes: EmittedSubtypes,
+    nsec: bool,
+  ) -> Self {
+    let subtypes = match subtypes {
+      EmittedSubtypes::Subset(v) if v.is_empty() => EmittedSubtypes::None,
+      other => other,
+    };
     Self {
       ptr,
       srv,
@@ -1102,7 +1301,7 @@ impl EmittedRecords {
     self.ptr |= other.ptr;
     self.srv |= other.srv;
     self.txt |= other.txt;
-    self.subtypes |= other.subtypes;
+    self.subtypes.merge(&other.subtypes);
     self.nsec |= other.nsec;
   }
 
@@ -1142,10 +1341,17 @@ impl EmittedRecords {
   ///
   /// The §6.1 NSEC goes with the superseded records: a goodbye never emits one,
   /// so keeping it could only ever hold an item open with nothing to send.
-  pub(crate) fn keep_only_shared_ptrs(&mut self, type_ptr: bool, subtypes: bool) {
+  pub(crate) fn keep_only_shared_ptrs(
+    &mut self,
+    type_ptr: bool,
+    subtypes_left: bool,
+    superseded_subtypes: &[crate::Name],
+  ) {
+    let mut kept_subtypes = core::mem::take(&mut self.subtypes);
+    kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
     *self = Self {
       ptr: self.ptr && type_ptr,
-      subtypes: self.subtypes && subtypes,
+      subtypes: kept_subtypes,
       ..Self::default()
     };
   }
@@ -1168,10 +1374,16 @@ impl EmittedRecords {
     self.txt
   }
 
-  /// Whether the RFC 6763 §7.1 subtype PTRs were emitted.
+  /// Whether any RFC 6763 §7.1 subtype PTRs were emitted.
   #[inline(always)]
   pub(crate) const fn subtypes(&self) -> bool {
-    self.subtypes
+    self.subtypes.any()
+  }
+
+  /// Exact set of emitted RFC 6763 §7.1 subtype PTR owners.
+  #[inline(always)]
+  pub(crate) const fn emitted_subtypes(&self) -> &EmittedSubtypes {
+    &self.subtypes
   }
 
   /// Whether the RFC 6762 §6.1 instance NSEC was emitted. See the field.
@@ -1236,11 +1448,10 @@ where
   }
 
   // RFC 6763 §7.1 subtype PTRs: <sub>._sub.<type> → instance. Shared records,
-  // NOT KAS-filtered (a small fixed set; the simplicity of all-or-nothing
-  // ownership outweighs suppressing the occasional already-held subtype PTR).
+  // NOT KAS-filtered.
   for sub in records.subtype_names() {
     b.push_ptr_answer(sub, records.ttl_secs(), records.instance())?;
-    emitted.subtypes = true;
+    emitted.subtypes = EmittedSubtypes::All;
   }
 
   // SRV — canonical: priority (2 BE) + weight (2 BE) + port (2 BE) +

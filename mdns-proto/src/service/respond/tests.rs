@@ -793,7 +793,7 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
     true,
     true,
     true,
-    true,
+    &super::EmittedSubtypes::All,
     a.iter().copied(),
     aaaa.iter().copied(),
   )
@@ -805,7 +805,7 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
       true,
       true,
       true,
-      true,
+      &super::EmittedSubtypes::All,
       a.iter().copied(),
       aaaa.iter().copied(),
     )
@@ -1446,4 +1446,157 @@ fn legacy_unicast_response_caps_at_512_rolls_back_rrsets_and_sets_tc() {
   let meta_reader = MessageReader::try_parse(&tight[..n_meta]).unwrap();
   assert!(meta_reader.header().flags().is_truncated());
   assert_eq!(meta_reader.header().answer_count(), 0);
+}
+
+#[test]
+fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
+  use crate::wire::{MessageReader, ResourceClass, ResourceType};
+  use core::net::Ipv4Addr;
+
+  // (1) Subtype browse query with 8 distinct 63-byte subtype labels: the
+  // queried subtype PTR must survive 512-byte truncation in its own RRset
+  // checkpoint, and goodbye encoding for `emitted` must retract ONLY the
+  // emitted subtype owners.
+  let mut sub_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  sub_recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  for idx in 0u8..8 {
+    let mut label = std::string::String::with_capacity(63);
+    label.push('_');
+    label.push(char::from(b'a' + idx));
+    for _ in 0..61 {
+      label.push(char::from(b'0' + idx));
+    }
+    sub_recs.add_subtype(&label).unwrap();
+  }
+  let target_sub = sub_recs.subtype_names()[7].clone();
+  let mut buf = [0u8; 1500];
+  let (n, emitted) = super::write_legacy_response(
+    &sub_recs,
+    0x1111,
+    &target_sub,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert!(
+    reader.header().flags().is_truncated(),
+    "8 x 63-byte subtypes must truncate under 512B"
+  );
+  let mut wire_sub_ptrs = std::vec::Vec::new();
+  for rr in reader.answers() {
+    if rr.rtype() == ResourceType::Ptr
+      && !crate::endpoint::names_match_record(sub_recs.service_type(), &rr)
+    {
+      let owner = crate::Name::from_wire_labels(rr.name().labels()).unwrap();
+      wire_sub_ptrs.push(owner);
+    }
+  }
+  assert!(
+    wire_sub_ptrs.iter().any(|s| s.same_owner(&target_sub)),
+    "the queried subtype PTR must survive 512-byte truncation"
+  );
+  assert!(
+    wire_sub_ptrs.len() < 8,
+    "not all 8 63-byte subtypes can fit in 512B; got {}",
+    wire_sub_ptrs.len()
+  );
+  let super::EmittedSubtypes::Subset(tracked) = emitted.emitted_subtypes() else {
+    panic!(
+      "expected EmittedSubtypes::Subset, got {:?}",
+      emitted.emitted_subtypes()
+    );
+  };
+  assert_eq!(tracked.len(), wire_sub_ptrs.len());
+  for s in &wire_sub_ptrs {
+    assert!(tracked.iter().any(|t| t.same_owner(s)));
+  }
+
+  // Goodbye written from `emitted.emitted_subtypes()` retracts ONLY the exact
+  // subtype PTRs that were actually emitted.
+  let mut gb_buf = [0u8; 1500];
+  let gb_len = super::write_goodbye(
+    &sub_recs,
+    &mut gb_buf,
+    false,
+    false,
+    false,
+    emitted.emitted_subtypes(),
+    core::iter::empty(),
+    core::iter::empty(),
+  )
+  .unwrap();
+  let gb_reader = MessageReader::try_parse(&gb_buf[..gb_len]).unwrap();
+  let gb_owners: std::vec::Vec<_> = gb_reader
+    .answers()
+    .map(|r| crate::Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(gb_owners.len(), tracked.len());
+  for s in tracked {
+    assert!(gb_owners.iter().any(|g| g.same_owner(s)));
+  }
+
+  // (2) Host ANY query (`h.local. ANY`) with large TXT (200 + 220 bytes):
+  // the queried host's A record must be prioritized before TXT so the reply
+  // answers the host instead of exhausting 512B on unrelated TXT data.
+  let mut any_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  any_recs.add_a(Ipv4Addr::new(192, 0, 2, 20));
+  any_recs.add_txt_segment(std::vec![b'x'; 200]);
+  any_recs.add_txt_segment(std::vec![b'y'; 220]);
+
+  let host_q = any_recs.host().clone();
+  let (n_host, emitted_host) = super::write_legacy_response(
+    &any_recs,
+    0x2222,
+    &host_q,
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_host <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let host_reader = MessageReader::try_parse(&buf[..n_host]).unwrap();
+  assert!(host_reader.header().flags().is_truncated());
+  assert!(
+    host_reader
+      .answers()
+      .any(|r| r.rtype() == ResourceType::A && crate::endpoint::names_match_record(&host_q, &r)),
+    "host ANY query must include the host A record ahead of oversized TXT"
+  );
+  assert_eq!(emitted_host.a_slice(), &[Ipv4Addr::new(192, 0, 2, 20)]);
+
+  // (3) Instance ANY query (`p._ipp._tcp.local. ANY`) with large TXT: SRV and
+  // TXT at the queried instance are prioritized ahead of supplementary PTRs.
+  let inst_q = any_recs.instance().clone();
+  let (n_inst, emitted_inst) = super::write_legacy_response(
+    &any_recs,
+    0x3333,
+    &inst_q,
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_inst <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let inst_reader = MessageReader::try_parse(&buf[..n_inst]).unwrap();
+  assert!(inst_reader.header().flags().is_truncated());
+  assert!(
+    inst_reader.answers().any(|r| r.rtype() == ResourceType::Srv),
+    "instance ANY query must include SRV"
+  );
+  assert!(emitted_inst.srv());
 }

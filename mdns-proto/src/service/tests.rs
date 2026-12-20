@@ -12313,3 +12313,64 @@ fn phase_advance_predicates_and_proposal_helpers() {
   // SRV + TXT + A + AAAA (all four live at the shared instance/host owner).
   assert_eq!(prop.len(), 4);
 }
+
+#[test]
+fn record_exposure_tracks_individual_emitted_subtypes_per_family() {
+  let sub_a = Name::try_from_str("_a._sub._ipp._tcp.local.").unwrap();
+  let sub_b = Name::try_from_str("_b._sub._ipp._tcp.local.").unwrap();
+  let mut exp = RecordExposure::default();
+  assert!(!exp.any_instance());
+
+  let e1 = respond::EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    respond::EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  exp.record_emitted(&e1, [true, false]);
+  assert!(exp.any_instance());
+
+  // Re-latching the same subtype on IPv6 updates its mask rather than duplicating.
+  exp.record_emitted(&e1, [false, true]);
+  let e2 = respond::EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    respond::EmittedSubtypes::Subset(std::vec![sub_b.clone()]),
+    false,
+  );
+  exp.record_emitted(&e2, [true, false]);
+
+  let v4 = exp.project(crate::transmit::Family::V4);
+  let v6 = exp.project(crate::transmit::Family::V6);
+  assert_eq!(
+    v4.emitted_subtypes(),
+    &respond::EmittedSubtypes::Subset(std::vec![sub_a.clone(), sub_b.clone()])
+  );
+  assert_eq!(
+    v6.emitted_subtypes(),
+    &respond::EmittedSubtypes::Subset(std::vec![sub_a.clone()])
+  );
+
+  let mut merged = v6.clone();
+  merged.merge_instance(&v4);
+  assert_eq!(
+    merged.emitted_subtypes(),
+    &respond::EmittedSubtypes::Subset(std::vec![sub_a.clone(), sub_b.clone()])
+  );
+  merged.keep_only_shared_ptrs(false, true, &[sub_a.clone()]);
+  assert_eq!(
+    merged.emitted_subtypes(),
+    &respond::EmittedSubtypes::Subset(std::vec![sub_b.clone()])
+  );
+  merged.keep_only_shared_ptrs(false, true, &[sub_b]);
+  assert!(merged.is_empty());
+
+  exp.reset_instance();
+  assert!(!exp.any_instance());
+}
