@@ -185,14 +185,19 @@ impl<'a, const COMP_N: usize> MessageBuilder<'a, COMP_N> {
     self.compression.used = cp.compression_used;
   }
 
-  /// Runs `f` atomically against the builder state, restoring cursor, header,
-  /// and compression table if `f` returns `Err`.
+  /// Runs `f` atomically against the builder state, enforcing the 16-bit DNS
+  /// message-length limit (`u16::MAX`) before committing and restoring cursor,
+  /// header, and compression table on any error.
   fn transactional<F>(&mut self, f: F) -> Result<(), EncodeError>
   where
     F: FnOnce(&mut Self) -> Result<(), EncodeError>,
   {
     let cp = self.checkpoint();
-    match f(self) {
+    let res = f(self).and_then(|()| {
+      let _ = u16::try_from(self.cursor)?;
+      Ok(())
+    });
+    match res {
       Ok(()) => Ok(()),
       Err(err) => {
         self.restore(cp);

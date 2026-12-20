@@ -470,6 +470,50 @@ fn header_count_overflow_fails_and_rolls_back() {
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
+fn message_exceeding_u16_max_fails_and_preserves_prior_records() {
+  // Header (12) + owner "a" (3) + RR header (10) + 255*256 (65_280) + 229 = 65_534.
+  let seg255 = [b'p'; 255];
+  let seg228 = [b'q'; 228];
+  let mut segs: [&[u8]; 256] = [&seg255[..]; 256];
+  segs[255] = &seg228[..];
+
+  let mut buf = std::vec![0u8; 70_000];
+  let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  b.push_txt_answer_str("a", 120, segs, false).unwrap();
+  assert_eq!(b.cursor, 65_534);
+
+  // Appending an A answer for "x.y" would advance cursor to 65_553 > u16::MAX
+  // (where NameLabels' u16 cursor cannot decode it). Must fail and roll back.
+  let err = b
+    .push_a_answer_str("x.y", 120, core::net::Ipv4Addr::LOCALHOST, false)
+    .unwrap_err();
+  assert!(matches!(err, EncodeError::IntegerConversion(_)));
+  assert_eq!(b.cursor, 65_534);
+  assert_eq!(b.header.answer_count(), 1);
+
+  let n = b.finish().unwrap();
+  assert_eq!(n, 65_534);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().answer_count(), 1);
+  let rec = reader.answers().next().unwrap().unwrap();
+  assert_labels(*rec.name(), &[b"a"]);
+  assert!(rec.rtype().is_txt());
+
+  // Exact u16::MAX (65_535) boundary still succeeds and decodes cleanly.
+  let seg229 = [b'r'; 229];
+  segs[255] = &seg229[..];
+  let mut b_exact: MessageBuilder<'_, 0> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  b_exact.push_txt_answer_str("a", 120, segs, false).unwrap();
+  assert_eq!(b_exact.cursor, usize::from(u16::MAX));
+  let n_exact = b_exact.finish().unwrap();
+  assert_eq!(n_exact, usize::from(u16::MAX));
+  let reader_exact = MessageReader::try_parse(&buf[..n_exact]).unwrap();
+  assert_eq!(reader_exact.header().answer_count(), 1);
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
 fn builds_minimal_query() {
   let mut buf = [0u8; 512];
   let name = Name::try_from_str("foo.local.").unwrap();
