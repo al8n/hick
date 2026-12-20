@@ -282,7 +282,7 @@ cfg_heap! {
     pub fn new(qname: Name, qtype: ResourceType) -> Self {
       Self {
         qname,
-        qtype,
+        qtype: ResourceType::from_u16(qtype.to_u16()),
         qclass: ResourceClass::In,
         unicast_response: false,
         timeout: None,
@@ -330,9 +330,13 @@ cfg_heap! {
     }
 
     /// Override the query class.
+    ///
+    /// Bit 15 (the RFC 6762 §5.4 unicast-response flag) is stripped and the
+    /// remaining 15-bit class is normalized to its canonical [`ResourceClass`]
+    /// variant; use [`Self::with_unicast_response`] to request unicast replies.
     #[must_use]
     pub const fn with_qclass(mut self, v: ResourceClass) -> Self {
-      self.qclass = v;
+      self.qclass = crate::wire::MdnsClass::new(v, false).class();
       self
     }
 

@@ -665,77 +665,154 @@ fn fallible_pool_capacity_error_triggers_reactive_eviction() {
   );
 }
 
-// ── CacheIndex: forced collisions, duplicates, backward-shift, wrap-around ──
+fn assert_index_invariants(idx: &CacheIndex) {
+  let cap = idx.rrset_buckets.len();
+  assert_eq!(idx.exact_buckets.len(), cap);
+  if idx.nodes.is_empty() {
+    assert!(idx.rrset_buckets.iter().all(|&head| head == NONE));
+    assert!(idx.exact_buckets.iter().all(|&head| head == NONE));
+    return;
+  }
+  assert!(cap.is_power_of_two());
+  let mask = cap.wrapping_sub(1);
+
+  // Verify RRset chain invariants.
+  let mut visited = std::vec![false; idx.nodes.len()];
+  let mut total = 0usize;
+  for (bucket_idx, &head) in idx.rrset_buckets.iter().enumerate() {
+    let mut cur = head;
+    let mut prev = NONE;
+    while cur != NONE {
+      let pos = usize::try_from(cur).unwrap();
+      let node = idx.nodes.get(pos).copied().expect("valid node index");
+      let slot = visited.get_mut(pos).expect("in-bounds visited flag");
+      assert!(!*slot, "cycle or duplicate rrset link at node {pos}");
+      *slot = true;
+      total += 1;
+      assert_eq!(
+        node.rrset_prev, prev,
+        "broken rrset_prev link at node {pos} in bucket {bucket_idx}"
+      );
+      assert_eq!(
+        CacheIndex::bucket_of(node.rrset_hash, mask),
+        bucket_idx,
+        "node {pos} linked into wrong rrset bucket"
+      );
+      prev = cur;
+      cur = node.rrset_next;
+    }
+  }
+  assert_eq!(total, idx.nodes.len(), "unreachable orphan node in rrset chain");
+
+  // Verify exact-record chain invariants.
+  visited.fill(false);
+  total = 0;
+  for (bucket_idx, &head) in idx.exact_buckets.iter().enumerate() {
+    let mut cur = head;
+    let mut prev = NONE;
+    while cur != NONE {
+      let pos = usize::try_from(cur).unwrap();
+      let node = idx.nodes.get(pos).copied().expect("valid node index");
+      let slot = visited.get_mut(pos).expect("in-bounds visited flag");
+      assert!(!*slot, "cycle or duplicate exact link at node {pos}");
+      *slot = true;
+      total += 1;
+      assert_eq!(
+        node.exact_prev, prev,
+        "broken exact_prev link at node {pos} in bucket {bucket_idx}"
+      );
+      assert_eq!(
+        CacheIndex::bucket_of(node.exact_hash, mask),
+        bucket_idx,
+        "node {pos} linked into wrong exact bucket"
+      );
+      prev = cur;
+      cur = node.exact_next;
+    }
+  }
+  assert_eq!(total, idx.nodes.len(), "unreachable orphan node in exact chain");
+}
+
+// ── CacheIndex: forced collisions, duplicates, swap-remove, rehash ──────────
 
 #[test]
 fn cache_index_forced_collisions_duplicates_and_wraparound() {
   let mut idx = CacheIndex::new();
   // Empty fast paths must be harmless no-ops.
-  assert!(!idx.remove(42, 0));
-  assert_eq!(idx.find_key(42, |_| true), None);
+  assert!(!idx.remove(42, 420, 0));
+  assert_eq!(idx.find_rrset(42, |_| true), None);
+  assert_eq!(idx.find_exact(420, |_| true), None);
 
-  // Use a reference list of `(hash, key)` pairs so we can verify exact parity
-  // after every mutation. Pick hashes that force:
-  // - exact hash duplicates (multi-record RRsets sharing one hash);
-  // - distinct hashes landing on the SAME home bucket (`h & 15 == 15`), forcing
-  //   wrap-around past slot 15 -> 0 -> 1 -> 2;
-  // - adjacent buckets (`14`, `15`, `0`, `1`) colliding into one contiguous cluster.
-  let mut model: std::vec::Vec<(u64, usize)> = std::vec::Vec::new();
-  let check_parity = |idx: &CacheIndex, model: &[(u64, usize)]| {
-    assert_eq!(idx.len, model.len());
-    let mut distinct_hashes: std::vec::Vec<u64> = model.iter().map(|&(h, _)| h).collect();
+  let exact_for = |h: u64, k: usize| hash_exact(h, &k.to_be_bytes());
+
+  // Use a reference list of `(rrset_hash, exact_hash, key)` triples so we can
+  // verify exact parity and dual doubly-linked arena invariants after every mutation.
+  let mut model: std::vec::Vec<(u64, u64, usize)> = std::vec::Vec::new();
+  let check_parity = |idx: &CacheIndex, model: &[(u64, u64, usize)]| {
+    assert_eq!(idx.len(), model.len());
+    assert_index_invariants(idx);
+    let mut distinct_hashes: std::vec::Vec<u64> = model.iter().map(|&(h, _, _)| h).collect();
     distinct_hashes.sort_unstable();
     distinct_hashes.dedup();
-    // Also probe an absent hash landing in the middle of the cluster.
+    // Also probe an absent hash landing in a populated bucket.
     distinct_hashes.push(0xdead_beef_0000_000f);
     for h in distinct_hashes {
       let mut got = std::vec::Vec::new();
-      idx.for_each_key(h, |k| got.push(k));
+      idx.for_each_rrset(h, |k| got.push(k));
       got.sort_unstable();
       let mut want: std::vec::Vec<usize> = model
         .iter()
-        .filter(|&&(mh, _)| mh == h)
-        .map(|&(_, mk)| mk)
+        .filter(|&&(mh, _, _)| mh == h)
+        .map(|&(_, _, mk)| mk)
         .collect();
       want.sort_unstable();
       assert_eq!(got, want, "bucket parity mismatch for hash {h:#x}");
       for &k in &want {
         assert_eq!(
-          idx.find_key(h, |cand| cand == k),
+          idx.find_rrset(h, |cand| cand == k),
           Some(k),
-          "lost key {k} for hash {h:#x}"
+          "lost rrset key {k} for hash {h:#x}"
         );
       }
+    }
+    for &(_, eh, k) in model {
+      assert_eq!(
+        idx.find_exact(eh, |cand| cand == k),
+        Some(k),
+        "lost exact key {k} for exact hash {eh:#x}"
+      );
     }
   };
 
   let pairs: [(u64, usize); 11] = [
-    (15, 100),      // home 15
-    (15, 101),      // duplicate hash 15 (multi-record RRset)
-    (15, 102),      // third record at hash 15 (wraps to 1)
-    (15 + 16, 200), // distinct hash, same home bucket 15!
-    (15 + 32, 201), // distinct hash, same home bucket 15!
-    (0, 300),       // home 0 (displaced by wrap-around cluster!)
-    (0, 301),       // duplicate hash 0
-    (14, 400),      // home 14 (precedes 15)
-    (14 + 16, 401), // home 14 collision
-    (1, 500),       // home 1 (displaced by cluster!)
-    (2, 600),       // home 2
+    (15, 100),      // bucket 15
+    (15, 101),      // duplicate rrset hash 15 (multi-record RRset)
+    (15, 102),      // third record at rrset hash 15
+    (15 + 16, 200), // distinct rrset hash, same bucket 15
+    (15 + 32, 201), // distinct rrset hash, same bucket 15
+    (0, 300),       // bucket 0
+    (0, 301),       // duplicate rrset hash 0
+    (14, 400),      // bucket 14
+    (14 + 16, 401), // bucket 14 collision
+    (1, 500),       // bucket 1
+    (2, 600),       // bucket 2
   ];
   for &(h, k) in &pairs {
-    idx.insert(h, k);
-    model.push((h, k));
+    let eh = exact_for(h, k);
+    idx.insert(h, eh, k);
+    model.push((h, eh, k));
     check_parity(&idx, &model);
   }
-  assert_eq!(idx.slots.len(), MIN_INDEX_CAP);
+  assert_eq!(idx.rrset_buckets.len(), MIN_INDEX_CAP);
+  assert_eq!(idx.exact_buckets.len(), MIN_INDEX_CAP);
 
-  // Removing a missing key from an occupied cluster must return false and leave
+  // Removing a missing key from an occupied bucket must return false and leave
   // every live entry intact.
-  assert!(!idx.remove(15, 9999));
+  assert!(!idx.remove(15, exact_for(15, 9999), 9999));
   check_parity(&idx, &model);
 
-  // Delete entries from the front, middle, and wrap boundary of the cluster in
-  // adversarial order, verifying zero lost entries after each backward-shift.
+  // Delete entries from the front, middle, tail, and adjacent swap-remove
+  // positions in adversarial order.
   let delete_order = [
     (15, 100),
     (14, 400),
@@ -745,43 +822,67 @@ fn cache_index_forced_collisions_duplicates_and_wraparound() {
     (1, 500),
   ];
   for (h, k) in delete_order {
-    assert!(idx.remove(h, k));
-    model.retain(|&(mh, mk)| !(mh == h && mk == k));
+    let eh = exact_for(h, k);
+    assert!(idx.remove(h, eh, k));
+    model.retain(|&(mh, meh, mk)| !(mh == h && meh == eh && mk == k));
     check_parity(&idx, &model);
   }
 
   // Trigger a rehash (grow past 75% load of 16 -> 32 -> 64) with mixed
   // colliding and duplicate hashes, then clear and reinsert while verifying
-  // backing slot capacity is retained across clear.
+  // both bucket tables and node arena retain capacity across clear.
   for i in 0usize..30 {
     let h = ((i % 7) as u64) | (((i / 7) as u64) << 8);
     let k = 1000 + i;
-    idx.insert(h, k);
-    model.push((h, k));
+    let eh = exact_for(h, k);
+    idx.insert(h, eh, k);
+    model.push((h, eh, k));
   }
   check_parity(&idx, &model);
-  let cap_after_grow = idx.slots.len();
+  let cap_after_grow = idx.rrset_buckets.len();
+  let nodes_cap_after_grow = idx.nodes.capacity();
   assert!(cap_after_grow >= 64);
 
   idx.clear();
   model.clear();
-  assert_eq!(idx.len, 0);
+  assert_eq!(idx.len(), 0);
   assert_eq!(
-    idx.slots.len(),
+    idx.rrset_buckets.len(),
     cap_after_grow,
-    "clear must retain slot table capacity across sweeps"
+    "clear must retain rrset bucket capacity across sweeps"
+  );
+  assert_eq!(
+    idx.exact_buckets.len(),
+    cap_after_grow,
+    "clear must retain exact bucket capacity across sweeps"
+  );
+  assert_eq!(
+    idx.nodes.capacity(),
+    nodes_cap_after_grow,
+    "clear must retain node arena capacity across sweeps"
   );
   check_parity(&idx, &model);
 
   for &(h, k) in &pairs {
-    idx.insert(h, k);
-    model.push((h, k));
+    let eh = exact_for(h, k);
+    idx.insert(h, eh, k);
+    model.push((h, eh, k));
   }
   check_parity(&idx, &model);
   assert_eq!(
-    idx.slots.len(),
+    idx.rrset_buckets.len(),
     cap_after_grow,
-    "reinsert within warmed capacity must not reallocate"
+    "reinsert within warmed capacity must not reallocate rrset buckets"
+  );
+  assert_eq!(
+    idx.exact_buckets.len(),
+    cap_after_grow,
+    "reinsert within warmed capacity must not reallocate exact buckets"
+  );
+  assert_eq!(
+    idx.nodes.capacity(),
+    nodes_cap_after_grow,
+    "reinsert within warmed capacity must not reallocate nodes"
   );
 }
 
@@ -933,4 +1034,485 @@ fn cache_index_parity_across_rrsets_flush_goodbye_evict_and_sweep() {
   .unwrap();
   assert_eq!(c.len(), 1);
   assert_linear_parity(&c);
+}
+
+#[test]
+fn cache_try_insert_ignores_opt_without_evicting() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(1);
+  let now = Instant::now();
+  let host = Name::try_from_str("keep.local.").unwrap();
+  let root = Name::try_from_str(".").unwrap();
+
+  c.try_insert(
+    host.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 0, 2, 1],
+    Duration::from_secs(120),
+    now,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+
+  for opt_type in [ResourceType::Opt, ResourceType::Unknown(41)] {
+    let res = c
+      .try_insert(
+        root.clone(),
+        opt_type,
+        ResourceClass::from_u16(1232),
+        std::vec![],
+        Duration::from_secs(32_768),
+        now,
+        false,
+      )
+      .unwrap();
+    assert!(res.is_none(), "OPT pseudo-RR must never be cached");
+  }
+  assert_eq!(c.len(), 1, "existing cache entry must not be evicted by OPT");
+  assert!(c.contains(&host, ResourceType::A, ResourceClass::In));
+}
+
+#[test]
+fn sweep_expired_removes_in_forward_pool_order_preserving_eviction_tiebreak() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(2);
+  let t0 = Instant::now();
+
+  let a = Name::try_from_str("a.local.").unwrap();
+  let b = Name::try_from_str("b.local.").unwrap();
+  let x = Name::try_from_str("x.local.").unwrap();
+  let y = Name::try_from_str("y.local.").unwrap();
+  let z = Name::try_from_str("z.local.").unwrap();
+
+  let ka = c
+    .try_insert(
+      a,
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![1],
+      Duration::from_secs(1),
+      t0,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  let kb = c
+    .try_insert(
+      b,
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![2],
+      Duration::from_secs(1),
+      t0,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  assert_eq!((ka, kb), (0, 1));
+
+  // Forward removal removes key 0 then key 1, so slab's LIFO free-list hands
+  // out key 1 then key 0 on the next two inserts (matching pre-index order).
+  let t1 = t0 + Duration::from_secs(2);
+  assert_eq!(c.sweep_expired(t1), 2);
+
+  let kx = c
+    .try_insert(
+      x.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![3],
+      Duration::from_secs(30),
+      t1,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  let ky = c
+    .try_insert(
+      y.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![4],
+      Duration::from_secs(30),
+      t1,
+      false,
+    )
+    .unwrap()
+    .unwrap();
+  assert_eq!((kx, ky), (1, 0));
+
+  // Equal deadlines tie-break by lowest pool iteration key (key 0 = y.local.).
+  c.try_insert(
+    z.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![5],
+    Duration::from_secs(30),
+    t1,
+    false,
+  )
+  .unwrap();
+  assert!(c.contains(&x, ResourceType::A, ResourceClass::In));
+  assert!(!c.contains(&y, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&z, ResourceType::A, ResourceClass::In));
+}
+
+#[test]
+fn bounded_insert_retries_reactively_when_insert_fails_despite_vacant_key() {
+  #[derive(Debug)]
+  struct GrowLimitReached;
+
+  impl core::fmt::Display for GrowLimitReached {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("grow limit reached")
+    }
+  }
+
+  impl core::error::Error for GrowLimitReached {}
+
+  struct GrowFailPool<T> {
+    inner: slab::Slab<T>,
+  }
+
+  impl<T> Pool<T> for GrowFailPool<T> {
+    type Error = GrowLimitReached;
+    type Iter<'a>
+      = slab::Iter<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+    type IterMut<'a>
+      = slab::IterMut<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: slab::Slab::new(),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: slab::Slab::with_capacity(capacity),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      // Simulates a growable fallible pool that predicts a vacant slot yet can
+      // still fail inside `insert` when memory/capacity is exhausted.
+      Ok(self.inner.vacant_key())
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&T> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut T> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: T) -> Result<usize, Self::Error> {
+      if self.inner.len() >= 2 {
+        return Err(GrowLimitReached);
+      }
+      Ok(self.inner.insert(value))
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<T> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+  }
+
+  let mut c: Cache<Instant, GrowFailPool<CacheEntry<Instant>>> = Cache::with_max_entries(10);
+  let now = Instant::now();
+  let early = Name::try_from_str("early.local.").unwrap();
+  let late = Name::try_from_str("late.local.").unwrap();
+  let fresh = Name::try_from_str("fresh.local.").unwrap();
+  let fresh2 = Name::try_from_str("fresh2.local.").unwrap();
+
+  c.try_insert(
+    early.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![1],
+    Duration::from_secs(10),
+    now,
+    false,
+  )
+  .unwrap();
+  c.try_insert(
+    late.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![2],
+    Duration::from_secs(60),
+    now,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 2);
+
+  // `try_insert`: pool fails at len==2 even though `vacant_key()` succeeded;
+  // reactive eviction must drop `early.local.` and retry once.
+  assert!(
+    c.try_insert(
+      fresh.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![3],
+      Duration::from_secs(30),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 2);
+  assert!(!c.contains(&early, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&late, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&fresh, ResourceType::A, ResourceClass::In));
+
+  // `try_insert_ref`: same reactive eviction + retry path must drop `fresh.local.`.
+  assert!(
+    c.try_insert_ref(
+      "fresh2.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[4],
+      Duration::from_secs(45),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 2);
+  assert!(!c.contains(&fresh, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&late, ResourceType::A, ResourceClass::In));
+  assert!(c.contains(&fresh2, ResourceType::A, ResourceClass::In));
+}
+
+#[test]
+fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
+  let check_parity = |idx: &CacheIndex, model: &[(u64, u64, usize)]| {
+    assert_eq!(idx.len(), model.len());
+    assert_index_invariants(idx);
+    for h in [0u64, 1, 2, 14, 15, 14 + 16, 15 + 16, 15 + 32] {
+      let mut got = std::vec::Vec::new();
+      idx.for_each_rrset(h, |k| got.push(k));
+      got.sort_unstable();
+      let mut want: std::vec::Vec<usize> = model
+        .iter()
+        .filter_map(|&(mh, _, mk)| (mh == h).then_some(mk))
+        .collect();
+      want.sort_unstable();
+      assert_eq!(got, want, "retain mismatch for hash {h:#x}");
+    }
+    for &(_, eh, k) in model {
+      assert_eq!(idx.find_exact(eh, |cand| cand == k), Some(k));
+    }
+  };
+
+  let pairs: [(u64, usize); 11] = [
+    (15, 100),
+    (15, 101),
+    (15, 102),
+    (15 + 16, 200),
+    (15 + 32, 201),
+    (0, 300),
+    (0, 301),
+    (14, 400),
+    (14 + 16, 401),
+    (1, 500),
+    (2, 600),
+  ];
+  for mask in [0u16, 0x0001, 0x0555, 0x02AA, 0x0401, 0x07FF] {
+    let mut idx = CacheIndex::new();
+    let mut model = std::vec::Vec::new();
+    for &(h, k) in &pairs {
+      let eh = hash_exact(h, &k.to_be_bytes());
+      idx.insert(h, eh, k);
+      model.push((h, eh, k));
+    }
+    let keep_set: std::vec::Vec<usize> = pairs
+      .iter()
+      .enumerate()
+      .filter_map(|(i, &(_, k))| ((mask >> i) & 1 == 1).then_some(k))
+      .collect();
+    idx.retain(|k| keep_set.contains(&k));
+    model.retain(|&(_, _, k)| keep_set.contains(&k));
+    check_parity(&idx, &model);
+  }
+
+  // Exercise every adjacent swap-remove ordering when nodes share BOTH the same
+  // rrset bucket AND the same exact bucket (forcing tail/target adjacency in
+  // both doubly-linked chains simultaneously).
+  for remove_order in [
+    [0usize, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+  ] {
+    let mut idx = CacheIndex::new();
+    let mut model = std::vec::Vec::new();
+    for k in 0usize..3 {
+      idx.insert(77, 88, k);
+      model.push((77u64, 88u64, k));
+      assert_index_invariants(&idx);
+    }
+    for k in remove_order {
+      assert!(idx.remove(77, 88, k));
+      model.retain(|&(_, _, mk)| mk != k);
+      assert_eq!(idx.len(), model.len());
+      assert_index_invariants(&idx);
+      let mut got = std::vec::Vec::new();
+      idx.for_each_rrset(77, |x| got.push(x));
+      got.sort_unstable();
+      let mut want: std::vec::Vec<usize> = model.iter().map(|&(_, _, mk)| mk).collect();
+      want.sort_unstable();
+      assert_eq!(got, want);
+    }
+  }
+
+  // 1024 same-owner IN PTR records sharing one RRset hash: exact dedup lookups
+  // stay O(1) per insert (bounded total predicate checks, not quadratic), and
+  // partial sweeps of 512 and 511 entries stay O(cap + len).
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::with_max_entries(1024);
+  let base = Instant::now();
+  let owner = Name::try_from_str("_http._tcp.local.").unwrap();
+  let rrset_h = hash_rrset(owner.as_str(), ResourceType::Ptr, ResourceClass::In);
+  let mut exact_checks = 0usize;
+  for i in 0u16..1024 {
+    let ttl = if i < 512 {
+      Duration::from_secs(10)
+    } else if i < 1023 {
+      Duration::from_secs(20)
+    } else {
+      Duration::from_secs(60)
+    };
+    let rdata = i.to_be_bytes();
+    let eh = hash_exact(rrset_h, &rdata);
+    assert_eq!(
+      c.index.find_exact(eh, |_| {
+        exact_checks += 1;
+        false
+      }),
+      None
+    );
+    c.try_insert_ref(
+      owner.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      ttl,
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  // Exact-identity hashing must avoid scanning the 1024-member RRset chain.
+  assert!(
+    exact_checks < 64,
+    "expected near-zero exact hash collisions across 1024 distinct PTRs, saw {exact_checks}"
+  );
+  assert_eq!(c.len(), 1024);
+  assert_eq!(c.index.len(), 1024);
+  assert_index_invariants(&c.index);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1024);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(15)), 512);
+  assert_eq!(c.len(), 512);
+  assert_eq!(c.index.len(), 512);
+  assert_index_invariants(&c.index);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 512);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(25)), 511);
+  assert_eq!(c.len(), 1);
+  assert_eq!(c.index.len(), 1);
+  assert_index_invariants(&c.index);
+  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1);
+
+  // The sole surviving record (1023) still deduplicates in place.
+  let survivor_rdata = 1023u16.to_be_bytes();
+  c.try_insert_ref(
+    owner.as_str(),
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &survivor_rdata,
+    Duration::from_secs(60),
+    base + Duration::from_secs(25),
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+  assert_eq!(c.index.len(), 1);
+  assert_index_invariants(&c.index);
+
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(100)), 1);
+  assert!(c.is_empty());
+  assert_eq!(c.index.len(), 0);
+  assert_index_invariants(&c.index);
+
+  // Two disjoint 512-record shared-hash PTR RRsets: expiring the last 8 records
+  // of the second RRset compacts cleanly with all surviving entries intact.
+  let smb = Name::try_from_str("_smb._tcp.local.").unwrap();
+  let ipp = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  for i in 0u16..512 {
+    let rdata = i.to_be_bytes();
+    c.try_insert_ref(
+      smb.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      Duration::from_secs(120),
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  for i in 0u16..512 {
+    let ttl = if i >= 504 {
+      Duration::from_secs(5)
+    } else {
+      Duration::from_secs(120)
+    };
+    let rdata = i.to_be_bytes();
+    c.try_insert_ref(
+      ipp.as_str(),
+      ResourceType::Ptr,
+      ResourceClass::In,
+      &rdata,
+      ttl,
+      base,
+      false,
+    )
+    .unwrap();
+  }
+  assert_eq!(c.len(), 1024);
+  assert_eq!(c.sweep_expired(base + Duration::from_secs(10)), 8);
+  assert_eq!(c.len(), 1016);
+  assert_eq!(c.index.len(), 1016);
+  assert_index_invariants(&c.index);
+  assert_eq!(c.count_matching(&smb, ResourceType::Ptr, ResourceClass::In), 512);
+  assert_eq!(c.count_matching(&ipp, ResourceType::Ptr, ResourceClass::In), 504);
 }

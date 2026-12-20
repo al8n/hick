@@ -64,8 +64,8 @@ impl CollectedAnswer {
     seq: u64,
   ) -> Self {
     Self {
-      rtype,
-      rclass,
+      rtype: ResourceType::from_u16(rtype.to_u16()),
+      rclass: crate::wire::MdnsClass::from_raw(rclass.to_u16()).class(),
       rdata: rdata.into(),
       rdata_key: None,
       seq,
@@ -233,8 +233,8 @@ where
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
       qname,
-      qtype,
-      qclass,
+      qtype: ResourceType::from_u16(qtype.to_u16()),
+      qclass: crate::wire::MdnsClass::new(qclass, unicast_response).class(),
       txid,
       retry_count: 0,
       // No retry is scheduled yet: the first send is driven by
@@ -469,6 +469,11 @@ where
         // ignore the record.  Callers observe withdrawal indirectly
         // via the cache.
         if record.ttl() == 0 {
+          return;
+        }
+        // RFC 6891 §6.1.1: OPT is an EDNS0 message-level pseudo-RR, never a
+        // query answer.
+        if record.rtype() == ResourceType::Opt {
           return;
         }
         // qtype filter: drop if rtype doesn't match (unless query is Any).

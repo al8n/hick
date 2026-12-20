@@ -125,9 +125,10 @@ where
           owned,
           multicast,
           owed: current_owed,
-          next_at: now,
+          next_at: [now, now],
           ceiling_at,
-          final_attempt: false,
+          final_attempt: [false, false],
+          offered: [false, false],
           route: Some(handle),
           // Route-attached: already holds its name via the route table (the
           // duplicate-name scan in `try_register_service`), so the detached-only
@@ -222,9 +223,10 @@ where
           owned,
           multicast,
           owed,
-          next_at: now,
+          next_at: [now, now],
           ceiling_at,
-          final_attempt: false,
+          final_attempt: [false, false],
+          offered: [false, false],
           route: None,
           // A rename-COLLISION teardown's old name must be retracted before reuse
           // (the dead service has no live re-announcer); a SURVIVING rename's old
@@ -315,125 +317,178 @@ where
       scratch: &mut [u8],
     ) -> Option<WithdrawalTransmit> {
       loop {
-        // An item is selectable when it still owes a round (`owed != [0, 0]`) AND
-        // either:
-        //   * it is DUE within the normal window — `next_at <= now < ceiling_at`; or
-        //   * it is PAST the ceiling but has not yet had its one FINAL ceiling
-        //     attempt (`now >= ceiling_at && !final_attempt`).  This is the
-        //     guarantee: if the last backoff overshot `ceiling_at`, the still-owed
-        //     family would otherwise never be tried in the `[last_attempt, ceiling]`
-        //     window and the route would be force-freed with debt owed.  The
-        //     `!final_attempt` guard makes this branch fire AT MOST ONCE per item,
-        //     so the loop always terminates (drain then force-completes it).  An
-        //     item whose debt is `[0, 0]` no longer matches, so the scan advances
-        //     past it on the next turn.
-        let (idx, token, route, is_final) =
-          self
-            .withdrawals
-            .iter()
-            .enumerate()
-            .find_map(|(i, (tok, w))| {
-              if w.owed == [0, 0] {
-                return None;
-              }
-              if w.next_at <= now && now < w.ceiling_at {
-                Some((i, *tok, w.route, false))
-              } else if now >= w.ceiling_at && !w.final_attempt {
-                Some((i, *tok, w.route, true))
-              } else {
-                None
-              }
-            })?;
+        // Select the due item with the earliest outstanding `next_at` across
+        // its due family(ies) (first index breaks ties deterministically), so
+        // an item or family repeatedly hitting short backoff never starves an
+        // earlier-due sibling or transport family when polling periodically.
+        struct DueCandidate<I> {
+          idx: usize,
+          token: WithdrawalToken,
+          route: Option<ServiceHandle>,
+          due_v4: Option<bool>,
+          due_v6: Option<bool>,
+          next_v4: I,
+          next_v6: I,
+          earliest: I,
+        }
+        let mut best: Option<DueCandidate<I>> = None;
+        for (idx, (tok, w)) in self.withdrawals.iter().enumerate() {
+          let [o4, o6] = w.owed;
+          let [n4, n6] = w.next_at;
+          let [f4, f6] = w.final_attempt;
+          let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
+          let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
+          let earliest = match (d4, d6) {
+            (Some(_), Some(_)) => n4.min(n6),
+            (Some(_), None) => n4,
+            (None, Some(_)) => n6,
+            (None, None) => continue,
+          };
+          if best.as_ref().is_none_or(|b| earliest < b.earliest) {
+            best = Some(DueCandidate {
+              idx,
+              token: *tok,
+              route: w.route,
+              due_v4: d4,
+              due_v6: d6,
+              next_v4: n4,
+              next_v6: n6,
+              earliest,
+            });
+          }
+        }
+        let DueCandidate {
+          idx,
+          token,
+          route,
+          due_v4,
+          due_v6,
+          next_v4,
+          next_v6,
+          ..
+        } = best?;
 
-        // Sibling-retained host addresses, recomputed each round into an owned Vec
-        // (releasing the `self.services` borrow before we read the item + write
-        // `scratch`).  An address some OTHER same-host route still advertises must
-        // NOT be withdrawn.  ONLY a route-attached item withdraws host addresses; a
-        // detached item has empty host lists, so skip the (route-table) scan for it.
-        let retained = match route {
-          Some(handle) => self.sibling_retained_addrs(handle),
-          None => std::vec::Vec::new(),
+        // Sibling-retained host addresses, recomputed per transport family each
+        // round into owned Vecs (releasing the `self.services` borrow before we
+        // read the item + write `scratch`). An address some OTHER live
+        // same-host route confirmed-advertised on family F must NOT be
+        // withdrawn on family F, while remaining retractable on the other
+        // family if no sibling advertised it there. ONLY a route-attached item
+        // withdraws host addresses; a detached item has empty host lists.
+        let [retained_v4, retained_v6] = match route {
+          Some(handle) => self.sibling_retained_addrs_by_family(handle),
+          None => [std::vec::Vec::new(), std::vec::Vec::new()],
         };
 
-        // Read the item under a SCOPED borrow dropped before any mutation.
-        // (`.get(idx)` cannot be `None` — `idx` came from the scan above — but it
-        // sidesteps the `indexing_slicing` lint with no panic path.)
-        let (_, w) = self.withdrawals.get(idx)?;
-        // The families this round is FOR, captured with the same scoped borrow
-        // that reads the records it encodes, so the debt handed out can only ever
-        // be the debt the emitted datagram was chosen for.
-        let debt = FamilyDebt::new(w.owed);
-        // WHAT THE OWING FAMILIES ACTUALLY PUT ON THE WIRE — the union over the
-        // families this round is FOR, not over both halves of the exposure. A
-        // family whose debt is spent or was never owed contributes nothing, so a
-        // generation IPv6 never carried is never named in a goodbye IPv6
-        // receives: `owed[v6]` is `0` from the start (see `owed_per_family`), so
-        // the round is v4's alone and so is its content.
-        //
-        // KNOWN RESIDUAL: while BOTH families still owe and their exposures
-        // DIFFER — reachable when one confirmed send was partial and a later,
-        // §7.1-trimmed one was not — the union names records the lesser family
-        // did not carry. One item emits one datagram and the round's
-        // `FamilyDebt` is what a driver fans it by, so separating the content
-        // would mean handing out one round per family and teaching
-        // `note_withdrawal_result` the difference between "owes" and "owes THIS
-        // round" — a change to `WithdrawalTransmit`'s contract with every
-        // driver. The narrowing above removes the case the exposure was designed
-        // around (a family that carried NOTHING); what is left is a pre-existing,
-        // strictly smaller instance of it.
-        let owned = union_owed(&w.owned, w.owed);
-        let has_something = owned.ptr()
-          || owned.srv()
-          || owned.txt()
-          || owned.subtypes()
-          || owned
-            .a_slice()
-            .iter()
-            .any(|ip| !retained.contains(&core::net::IpAddr::V4(*ip)))
-          || owned
-            .aaaa_slice()
-            .iter()
-            .any(|ip| !retained.contains(&core::net::IpAddr::V6(*ip)));
+        // Check per-family retractable content under a scoped borrow, zeroing
+        // any due family whose entire remaining exposure is retained by a live
+        // same-family sibling so nothing empty is ever emitted.
+        let (has_v4, has_v6, same_payload) = {
+          let (_, w) = self.withdrawals.get(idx)?;
+          let [ref owned_v4, ref owned_v6] = w.owned;
+          let hv4 = due_v4.is_some() && family_has_retractable(owned_v4, &retained_v4);
+          let hv6 = due_v6.is_some() && family_has_retractable(owned_v6, &retained_v6);
+          let same = hv4
+            && hv6
+            && same_goodbye_payload(&w.records, owned_v4, &retained_v4, owned_v6, &retained_v6);
+          (hv4, hv6, same)
+        };
 
-        // Nothing left to withdraw (no owned instance records and every advertised
-        // host address still retained by a sibling) → COMPLETE this item now
-        // (`owed = [0, 0]`) and keep scanning; drain frees it. A final-ceiling
-        // selection with nothing to emit is also handled here — zeroing the debt
-        // lets drain free it without needing `final_attempt`.
-        if !has_something {
+        if (due_v4.is_some() && !has_v4) || (due_v6.is_some() && !has_v6) {
           if let Some((_, w)) = self.withdrawals.get_mut(idx) {
-            w.owed = [0, 0];
+            if due_v4.is_some() && !has_v4 {
+              let [o4, _] = &mut w.owed;
+              *o4 = 0;
+              let [off4, _] = &mut w.offered;
+              *off4 = false;
+            }
+            if due_v6.is_some() && !has_v6 {
+              let [_, o6] = &mut w.owed;
+              *o6 = 0;
+              let [_, off6] = &mut w.offered;
+              *off6 = false;
+            }
+            if w.owed == [0, 0] {
+              w.next_at = [now, now];
+            }
           }
+          // Rescan after clearing a retained-only family's debt so its earlier
+          // `next_at` cannot carry the other family ahead of an earlier-due
+          // sibling item.
           continue;
         }
 
-        // Encode this name's single-name goodbye via the existing single-name
-        // encoder: its emitted instance records + the sibling-filtered host
-        // addresses. A detached item passes EMPTY host iterators (its lists are
-        // empty), so `write_goodbye` produces an instance-only old-name goodbye —
-        // no separate `write_rename_goodbye` path is needed.
-        let encoded = crate::service::write_goodbye(
-          &w.records,
-          scratch,
-          owned.ptr(),
-          owned.srv(),
-          owned.txt(),
-          owned.subtypes(),
-          owned
-            .a_slice()
-            .iter()
-            .copied()
-            .filter(|ip| !retained.contains(&core::net::IpAddr::V4(*ip))),
-          owned
-            .aaaa_slice()
-            .iter()
-            .copied()
-            .filter(|ip| !retained.contains(&core::net::IpAddr::V6(*ip))),
-        );
+        // Choose which families receive this encoded datagram:
+        // - Both due with identical effective payloads -> one shared dual-stack
+        //   datagram (`offer = [true, true]`).
+        // - Both due with distinct payloads -> select the family with the
+        //   earliest `next_at` (IPv4 breaks ties deterministically) so periodic
+        //   retries on one family cannot starve the other until the ceiling.
+        // - Only one due -> emit for that family alone.
+        let offer = if same_payload {
+          [true, true]
+        } else if has_v4 && has_v6 {
+          if next_v4 <= next_v6 {
+            [true, false]
+          } else {
+            [false, true]
+          }
+        } else if has_v4 {
+          [true, false]
+        } else {
+          [false, true]
+        };
+        let is_final = [
+          offer.first().copied().unwrap_or(false) && due_v4 == Some(true),
+          offer.get(1).copied().unwrap_or(false) && due_v6 == Some(true),
+        ];
+
+        let (debt, encoded) = {
+          let (_, w) = self.withdrawals.get(idx)?;
+          let [o4, o6] = w.owed;
+          let [off4, off6] = offer;
+          let [ref owned_v4, ref owned_v6] = w.owned;
+          let debt = FamilyDebt::new([if off4 { o4 } else { 0 }, if off6 { o6 } else { 0 }]);
+          let (target, retained_for_target) = if off4 {
+            (owned_v4, &retained_v4)
+          } else {
+            (owned_v6, &retained_v6)
+          };
+          // Clear cache-flush on host A/AAAA whenever a live sibling retains
+          // any address of that RRtype on this family, so RFC 6762 §10.2 does
+          // not evict the sibling's surviving address.
+          let flush_a = !retained_for_target.iter().any(core::net::IpAddr::is_ipv4);
+          let flush_aaaa = !retained_for_target.iter().any(core::net::IpAddr::is_ipv6);
+          let encoded = crate::service::write_goodbye(
+            &w.records,
+            scratch,
+            target.ptr(),
+            target.srv(),
+            target.txt(),
+            target.emitted_subtypes(),
+            target
+              .a_slice()
+              .iter()
+              .copied()
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V4(*ip))),
+            target
+              .aaaa_slice()
+              .iter()
+              .copied()
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip))),
+            flush_a,
+            flush_aaaa,
+          );
+          (debt, encoded)
+        };
         match encoded {
           Ok(len) => {
-            if is_final && let Some((_, w)) = self.withdrawals.get_mut(idx) {
-              w.final_attempt = true;
+            if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+              w.offered = offer;
+              let [fin4, fin6] = is_final;
+              let [wf4, wf6] = &mut w.final_attempt;
+              *wf4 |= fin4;
+              *wf6 |= fin6;
             }
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
@@ -443,7 +498,7 @@ where
             ));
           }
           Err(_) => {
-            self.advance_after_encode_failure(idx, now, is_final);
+            self.advance_after_encode_failure(idx, now, offer, is_final);
             continue;
           }
         }
@@ -452,38 +507,41 @@ where
 
     /// Encode-failure scan-progress for one withdrawal item.
     ///
-    /// An item whose goodbye does not fit `scratch` must NOT head-of-line block the
-    /// pump at `now`. For a NORMAL (non-final) attempt this pushes `next_at`
-    /// strictly past `now` (`now + WITHDRAWAL_RETRY_BACKOFF`, the item's debt budget
-    /// intact) so the due scan won't re-select it this call; if the `Instant`
-    /// saturated (the backoff cannot advance past `now`) the item's debt is zeroed
-    /// so it can never be re-selected as due and re-fail forever (abandoning a
-    /// goodbye we can neither encode nor reschedule is benign — the ceiling would
-    /// force-complete it anyway). For the one FINAL ceiling attempt that could not
-    /// be encoded, `final_attempt` is set so the past-ceiling scan branch cannot
-    /// re-select this item forever; the next `drain_completed_withdrawals`
-    /// force-completes it.
-    pub(crate) fn advance_after_encode_failure(&mut self, idx: usize, now: I, is_final: bool) {
+    /// Pushes only the families attempted in `offer` past `now` (or marks their
+    /// `final_attempt` flag when past ceiling) so an unencodable goodbye cannot
+    /// head-of-line block other items or the other family's distinct payload.
+    pub(crate) fn advance_after_encode_failure(
+      &mut self,
+      idx: usize,
+      now: I,
+      offer: [bool; 2],
+      is_final: [bool; 2],
+    ) {
       let Some((_, w)) = self.withdrawals.get_mut(idx) else {
         return;
       };
-      if is_final {
-        // This WAS the final-ceiling attempt and it could not be encoded: burn it
-        // so the past-ceiling scan branch cannot re-select this item forever (its
-        // goodbye is unencodable). The next `drain_completed_withdrawals`
-        // force-completes it — benign, as a permanently-unencodable goodbye is
-        // abandoned anyway.
-        w.final_attempt = true;
-        return;
-      }
-      match now.checked_add_duration(WITHDRAWAL_RETRY_BACKOFF) {
-        // Advanced strictly past `now`: the due scan won't re-select it this call,
-        // so the loop makes progress.
-        Some(t) if t > now => w.next_at = t,
-        // The Instant saturated (backoff cannot advance past `now`): zero the
-        // item's debt so it can never be re-selected as due — otherwise this same
-        // item would be re-chosen and re-fail forever.
-        _ => w.owed = [0, 0],
+      w.offered = [false, false];
+      let [off4, off6] = offer;
+      let [fin4, fin6] = is_final;
+      let [n4, n6] = &mut w.next_at;
+      let [f4, f6] = &mut w.final_attempt;
+      let next_due = next_schedule_after(now, WITHDRAWAL_RETRY_BACKOFF, w.ceiling_at);
+      for (offered, final_flag, next_at, final_attempt) in
+        [(off4, fin4, n4, f4), (off6, fin6, n6, f6)]
+      {
+        if !offered {
+          continue;
+        }
+        if final_flag {
+          *final_attempt = true;
+          continue;
+        }
+        if let Some(due) = next_due {
+          *next_at = due;
+        } else {
+          *next_at = w.ceiling_at;
+          *final_attempt = true;
+        }
       }
     }
 
@@ -517,10 +575,14 @@ where
         let Some((_, route)) = self.services.iter_mut().find(|(_, r)| r.handle() == handle) else {
           return;
         };
-        route.advertised_a.clear();
-        route.advertised_a.extend_from_slice(a);
-        route.advertised_aaaa.clear();
-        route.advertised_aaaa.extend_from_slice(aaaa);
+        for slot in &mut route.advertised_a {
+          slot.clear();
+          slot.extend_from_slice(a);
+        }
+        for slot in &mut route.advertised_aaaa {
+          slot.clear();
+          slot.extend_from_slice(aaaa);
+        }
         route.name().clone()
       };
       if fully_announced {
@@ -603,14 +665,20 @@ where
           .records
           .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
         let subtypes_left = !item.records.subtype_names().is_empty();
-        for (half, debt) in item.owned.iter_mut().zip(item.owed.iter_mut()) {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left);
+        for ((half, debt), offered) in item
+          .owned
+          .iter_mut()
+          .zip(item.owed.iter_mut())
+          .zip(item.offered.iter_mut())
+        {
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
           // A family left with nothing to retract owes no further round, and
           // must not be sent one: it would carry the OTHER family's surviving
           // PTR as a TTL=0 record this family never advertised, which is the
           // over-withdrawal `owed_per_family` closes at the item's birth.
           if half.is_empty() {
             *debt = 0;
+            *offered = false;
           }
         }
         // …and the SCREEN's half narrows in lockstep, so it never answers for
@@ -618,7 +686,7 @@ where
         // construction and this keeps it one; what either stops answering for,
         // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
         for half in item.multicast.iter_mut() {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left);
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.
@@ -640,37 +708,44 @@ where
     ///     NOT the configured `a_addrs`/`aaaa_addrs` — a registered-but-never-
     ///     announced sibling has configured addresses but advertised none, so it
     ///     retains nothing.
-    pub(crate) fn sibling_retained_addrs(
+    pub(crate) fn sibling_retained_addrs_by_family(
       &self,
       handle: ServiceHandle,
-    ) -> std::vec::Vec<core::net::IpAddr> {
+    ) -> [std::vec::Vec<core::net::IpAddr>; 2] {
       let Some(host) = self
         .services
         .iter()
         .find_map(|(_, r)| (r.handle() == handle).then(|| r.host().clone()))
       else {
-        return std::vec::Vec::new();
+        return [std::vec::Vec::new(), std::vec::Vec::new()];
       };
-      let mut retained = std::vec::Vec::new();
+      let mut retained_v4 = std::vec::Vec::new();
+      let mut retained_v6 = std::vec::Vec::new();
       for (_, route) in self.services.iter() {
         if route.handle() != handle && !route.withdrawing && route.host().same_owner(&host) {
-          retained.extend(
-            route
-              .advertised_a()
-              .iter()
-              .copied()
-              .map(core::net::IpAddr::V4),
-          );
-          retained.extend(
-            route
-              .advertised_aaaa()
-              .iter()
-              .copied()
-              .map(core::net::IpAddr::V6),
-          );
+          let [a_v4, a_v6] = route.advertised_a();
+          retained_v4.extend(a_v4.iter().copied().map(core::net::IpAddr::V4));
+          retained_v6.extend(a_v6.iter().copied().map(core::net::IpAddr::V4));
+          let [aaaa_v4, aaaa_v6] = route.advertised_aaaa();
+          retained_v4.extend(aaaa_v4.iter().copied().map(core::net::IpAddr::V6));
+          retained_v6.extend(aaaa_v6.iter().copied().map(core::net::IpAddr::V6));
         }
       }
-      retained
+      [retained_v4, retained_v6]
+    }
+
+    #[cfg(all(test, feature = "std", feature = "slab"))]
+    pub(crate) fn sibling_retained_addrs(
+      &self,
+      handle: ServiceHandle,
+    ) -> std::vec::Vec<core::net::IpAddr> {
+      let [mut v4, v6] = self.sibling_retained_addrs_by_family(handle);
+      for ip in v6 {
+        if !v4.contains(&ip) {
+          v4.push(ip);
+        }
+      }
+      v4
     }
 
     /// Confirm the datagram most recently produced by
@@ -732,27 +807,21 @@ where
       let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
         return;
       };
+      let offered = core::mem::take(&mut w.offered);
+      if offered == [false, false] {
+        return;
+      }
       let mut progressed = false;
-      // Zip each family's debt counter (by mutable reference) with its outcome to
-      // avoid dynamic indexing (clippy::indexing_slicing) into `owed`.
-      //
-      // The ZERO-DEBT MASK is the `*debt == 0` guard, and it is the whole of it: a
-      // family that owed nothing when the round was handed out cannot have its
-      // outcome change anything, whatever the driver reported. `Sent` on such a
-      // family is a redundant fan-out rather than progress — were it counted, a
-      // paid family echoing `Sent` every round would keep re-arming at the FULL
-      // interval and starve a still-failing family of its short-backoff retry,
-      // risking a missed last-interval recovery before the ceiling — and a
-      // `WriteOff` cannot zero a debt that is already zero.
+      // Apply outcomes only to families that were actually offered this round
+      // AND still owe debt, preserving independent per-family retry schedules
+      // when tailored single-family payloads were emitted.
       let owed = &mut w.owed;
-      for (debt, attempt) in owed.iter_mut().zip([v4, v6]) {
-        if *debt == 0 {
+      for ((debt, attempt), was_offered) in owed.iter_mut().zip([v4, v6]).zip(offered) {
+        if !was_offered || *debt == 0 {
           continue;
         }
         match WithdrawalSend::project(attempt) {
           WithdrawalSend::Sent => {
-            // `*debt > 0` here, so this is `-= 1`; `saturating_sub` keeps it free of
-            // `clippy::arithmetic_side_effects` (denied workspace-wide).
             *debt = debt.saturating_sub(1);
             progressed = true;
           }
@@ -760,26 +829,26 @@ where
           WithdrawalSend::WriteOff => *debt = 0,
         }
       }
-      // Progress (>= 1 family sent) → full interval; otherwise the short backoff so
-      // a transiently-busy family is retried soon. A pure write-off round (no Sent)
-      // also takes the short backoff, but its `owed` is already cleared so it will
-      // not be re-selected as due unless the OTHER family still owes.
-      //
-      // CLAMP the re-arm to `ceiling_at`: a backoff that overshot the
-      // ceiling would skip the `[last_attempt, ceiling]` window entirely, so a
-      // family recovering in that window would never be retried in the normal due
-      // window — the route would be force-freed with debt owed. Clamping keeps the
-      // last scheduled attempt at the ceiling, where `poll_withdrawal_transmit`'s
-      // past-ceiling branch then emits exactly one final goodbye.
+      if w.owed == [0, 0] {
+        // Every family's debt is settled: expose an immediate deadline so a
+        // deadline-driven caller drains and frees the route without waiting
+        // another resend interval or the anti-pin ceiling.
+        w.next_at = [now, now];
+        return;
+      }
       let gap = if progressed {
         WITHDRAWAL_INTERVAL
       } else {
         WITHDRAWAL_RETRY_BACKOFF
       };
-      w.next_at = now
-        .checked_add_duration(gap)
-        .unwrap_or(now)
-        .min(w.ceiling_at);
+      let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
+      let [off4, off6] = offered;
+      let [n4, n6] = &mut w.next_at;
+      for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
+        if was_offered {
+          *next_at = next_due;
+        }
+      }
     }
 
     /// Remove every withdrawal ITEM that has COMPLETED — either every family's
@@ -827,7 +896,11 @@ where
       let completed: std::vec::Vec<WithdrawalToken> = self
         .withdrawals
         .iter()
-        .filter(|(_, w)| w.owed == [0, 0] || (now >= w.ceiling_at && w.final_attempt))
+        .filter(|(_, w)| {
+          let [o4, o6] = w.owed;
+          let [f4, f6] = w.final_attempt;
+          w.owed == [0, 0] || (now >= w.ceiling_at && (o4 == 0 || f4) && (o6 == 0 || f6))
+        })
         .map(|(t, _)| *t)
         .collect();
       for token in completed {
@@ -899,6 +972,16 @@ where
     v4: WithdrawalSend,
     v6: WithdrawalSend,
   ) {
+    // Unit tests that exercise the debt-table transitions directly (without a
+    // preceding `poll_withdrawal_transmit`) have `w.offered == [false, false]`;
+    // synthesize the pending-debt offer mask in this test-only helper so
+    // production `note_withdrawal_result` strictly consumes recorded offers.
+    if let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token)
+      && w.offered == [false, false]
+    {
+      let [o4, o6] = w.owed;
+      w.offered = [o4 > 0, o6 > 0];
+    }
     self.note_withdrawal_result(token, now, v4.as_attempt(now), v6.as_attempt(now));
   }
 
@@ -957,7 +1040,16 @@ where
       .withdrawals
       .iter()
       .find(|(_, w)| w.route == Some(handle))
-      .map(|(_, w)| w.next_at)
+      .map(|(_, w)| {
+        let [o4, o6] = w.owed;
+        let [n4, n6] = w.next_at;
+        match (o4 > 0, o6 > 0) {
+          (true, true) => n4.min(n6),
+          (true, false) => n4,
+          (false, true) => n6,
+          (false, false) => n4.min(n6),
+        }
+      })
   }
 }
 
@@ -977,26 +1069,137 @@ cfg_heap! {
     item.route.is_none() && !item.holds_name && item.records.instance().same_owner(name)
   }
 
-  /// What the families that STILL OWE a goodbye round put on the wire, as one
-  /// report.
-  ///
-  /// A family whose debt is `0` — spent, written off, or never owed because it
-  /// carried nothing — contributes nothing, so its records are never named in a
-  /// datagram the remaining families receive. See the residual noted at the call
-  /// site for the case this does not reach.
-  pub(crate) fn union_owed(
-    owned: &[crate::service::EmittedRecords; 2],
-    owed: [u8; 2],
-  ) -> crate::service::EmittedRecords {
-    let mut out = crate::service::EmittedRecords::default();
-    for (e, debt) in owned.iter().zip(owed) {
-      if debt == 0 {
-        continue;
-      }
-      out.merge_instance(e);
-      out.merge_addrs(e);
+  fn family_due<I: Instant>(
+    owed: u8,
+    next_at: I,
+    final_attempt: bool,
+    ceiling_at: I,
+    now: I,
+  ) -> Option<bool> {
+    if owed == 0 {
+      return None;
     }
-    out
+    if next_at <= now && now < ceiling_at {
+      Some(false)
+    } else if now >= ceiling_at && !final_attempt {
+      Some(true)
+    } else {
+      None
+    }
+  }
+
+  /// Compute the next strictly-advancing schedule instant after `now`, clamped
+  /// to `ceiling_at`. Returns `None` only when `ceiling_at <= now` (so no
+  /// strictly later instant exists before the item's ceiling).
+  fn next_schedule_after<I: Instant>(
+    now: I,
+    gap: core::time::Duration,
+    ceiling_at: I,
+  ) -> Option<I> {
+    if let Some(t) = now.checked_add_duration(gap) {
+      let clamped = t.min(ceiling_at);
+      if clamped > now {
+        return Some(clamped);
+      }
+    }
+    if ceiling_at > now {
+      Some(ceiling_at)
+    } else {
+      None
+    }
+  }
+
+  fn family_has_retractable(
+    owned: &crate::service::EmittedRecords,
+    retained: &[core::net::IpAddr],
+  ) -> bool {
+    owned.ptr()
+      || owned.srv()
+      || owned.txt()
+      || owned.subtypes()
+      || owned
+        .a_slice()
+        .iter()
+        .any(|ip| !retained.contains(&core::net::IpAddr::V4(*ip)))
+      || owned
+        .aaaa_slice()
+        .iter()
+        .any(|ip| !retained.contains(&core::net::IpAddr::V6(*ip)))
+  }
+
+  fn resolved_subtypes<'a>(
+    records: &'a crate::records::ServiceRecords,
+    subtypes: &'a crate::service::EmittedSubtypes,
+  ) -> &'a [Name] {
+    match subtypes {
+      crate::service::EmittedSubtypes::None => &[],
+      crate::service::EmittedSubtypes::All => records.subtype_names(),
+      crate::service::EmittedSubtypes::Subset(names) => names.as_slice(),
+    }
+  }
+
+  fn same_goodbye_payload(
+    records: &crate::records::ServiceRecords,
+    v4: &crate::service::EmittedRecords,
+    retained_v4: &[core::net::IpAddr],
+    v6: &crate::service::EmittedRecords,
+    retained_v6: &[core::net::IpAddr],
+  ) -> bool {
+    if v4.ptr() != v6.ptr() || v4.srv() != v6.srv() || v4.txt() != v6.txt() {
+      return false;
+    }
+    let subs4 = resolved_subtypes(records, v4.emitted_subtypes());
+    let subs6 = resolved_subtypes(records, v6.emitted_subtypes());
+    if !subs4.iter().all(|a| subs6.iter().any(|b| a.same_owner(b)))
+      || !subs6.iter().all(|b| subs4.iter().any(|a| b.same_owner(a)))
+    {
+      return false;
+    }
+    let v4_emits_a = |ip: &Ipv4Addr| {
+      v4.a_slice().contains(ip) && !retained_v4.contains(&core::net::IpAddr::V4(*ip))
+    };
+    let v6_emits_a = |ip: &Ipv4Addr| {
+      v6.a_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V4(*ip))
+    };
+    let mut v4_has_a = false;
+    for ip in v4.a_slice().iter().filter(|ip| v4_emits_a(ip)) {
+      v4_has_a = true;
+      if !v6_emits_a(ip) {
+        return false;
+      }
+    }
+    if !v6.a_slice().iter().filter(|ip| v6_emits_a(ip)).all(v4_emits_a) {
+      return false;
+    }
+    let flush_a_v4 = !retained_v4.iter().any(core::net::IpAddr::is_ipv4);
+    let flush_a_v6 = !retained_v6.iter().any(core::net::IpAddr::is_ipv4);
+    if v4_has_a && flush_a_v4 != flush_a_v6 {
+      return false;
+    }
+    let v4_emits_aaaa = |ip: &Ipv6Addr| {
+      v4.aaaa_slice().contains(ip) && !retained_v4.contains(&core::net::IpAddr::V6(*ip))
+    };
+    let v6_emits_aaaa = |ip: &Ipv6Addr| {
+      v6.aaaa_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V6(*ip))
+    };
+    let mut v4_has_aaaa = false;
+    for ip in v4.aaaa_slice().iter().filter(|ip| v4_emits_aaaa(ip)) {
+      v4_has_aaaa = true;
+      if !v6_emits_aaaa(ip) {
+        return false;
+      }
+    }
+    if !v6
+      .aaaa_slice()
+      .iter()
+      .filter(|ip| v6_emits_aaaa(ip))
+      .all(v4_emits_aaaa)
+    {
+      return false;
+    }
+    let flush_aaaa_v4 = !retained_v4.iter().any(core::net::IpAddr::is_ipv6);
+    let flush_aaaa_v6 = !retained_v6.iter().any(core::net::IpAddr::is_ipv6);
+    !(v4_has_aaaa && flush_aaaa_v4 != flush_aaaa_v6)
   }
 
   /// The RFC 6762 §10.1 goodbye budget each family owes for `owned`.

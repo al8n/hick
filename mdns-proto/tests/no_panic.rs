@@ -466,7 +466,7 @@ fn builder_srv_and_txt_are_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over bare `MessageBuilder` NSEC encoding with checkpoint/restore rollback.
+  /// Shim over bare `MessageBuilder` NSEC encoding with checkpoint/rollback.
   fn shim_builder_nsec_and_checkpoint(
     name: &str,
     ttl: u32,
@@ -478,12 +478,14 @@ no_panic_shim! {
     let Ok(mut b) = MessageBuilder::<DEFAULT_COMPRESSION_TABLE>::try_new(out, hdr) else {
       return 0;
     };
-    let cp = b.checkpoint();
-    if b
+    let mut cp = b.checkpoint();
+    if cp
       .push_nsec_additional_str(name, ttl, present_types, cache_flush)
-      .is_err()
+      .is_ok()
     {
-      b.restore(cp);
+      cp.commit();
+    } else {
+      cp.rollback();
     }
     b.finish().unwrap_or(0)
   }
