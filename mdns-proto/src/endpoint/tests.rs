@@ -4321,7 +4321,7 @@ fn retire_query_under_a_live_send_confirm_trips_the_contract_assertion() {
 ///        must bump `queries_done` AND decrement `queries_active`.
 ///   (ii) cancel-after-terminal — `Query::terminate` already performed both
 ///        adjustments; `cancel_query` must NOT repeat them.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn cancel_query_stats_invariant() {
   use crate::{config::QuerySpec, wire::ResourceType};
@@ -4402,7 +4402,7 @@ fn cancel_query_stats_invariant() {
 ///       counter must NOT advance.
 ///   (b) After confirmation + timeout arms the next retry,
 ///       `note_duplicate_question` returns true and the counter advances.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn duplicate_questions_suppressed_only_on_real_suppression() {
   use crate::{
@@ -4769,7 +4769,7 @@ fn response_answer_fans_out_to_any_and_specific_routes() {
 /// `begin_withdrawal` must leave `services_active` unchanged (it is
 /// decremented later) and keep the route in `self.services` so
 /// that a same-name re-registration is still rejected.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn begin_withdrawal_holds_the_name_and_keeps_services_active() {
   let mut ep = build_endpoint();
@@ -7751,7 +7751,7 @@ fn past_ceiling_owed_withdrawal_is_held_until_final_attempt() {
 /// A withdrawal that spends its whole budget COMPLETES: the route is freed,
 /// `services_active` is decremented, the handle is returned for GC, and the
 /// name is re-registerable.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn withdrawal_completes_frees_name_and_decrements_active() {
   let mut ep = build_endpoint();
@@ -8305,7 +8305,7 @@ fn poll_timeout_accounts_for_due_withdrawal() {
 
 /// A never-announced service (empty withdrawal snapshot) completes on the FIRST
 /// `drain_completed_withdrawals` — no spurious goodbye, no 2 s ceiling wait.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn empty_withdrawal_completes_immediately() {
   let mut ep = build_endpoint();
@@ -11226,7 +11226,7 @@ fn a_completed_withdrawals_echo_does_not_retire_the_replacement_at_its_host() {
 /// match has no second (instance) role to fall through to and hits the
 /// `continue` in `RouteEvents::next_service_conflict` — the site issue #92
 /// tracks for host-name-ownership probing and defence.
-#[cfg(feature = "stats")]
+#[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
 #[test]
 fn dropping_a_labelled_host_match_increments_relinquished_host_conflicts_suppressed() {
   let now = StdInstant::now();

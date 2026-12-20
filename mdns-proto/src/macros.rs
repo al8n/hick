@@ -30,12 +30,16 @@ macro_rules! cfg_heap {
   };
 }
 
-// Items gated on the `stats` counter feature.
+// Items gated on the `stats` counter feature (requires the native-atomic heap
+// tier `alloc` or `std`, since shared counter handles use `alloc::sync::Arc`).
 macro_rules! cfg_stats {
   ($($item:item)*) => {
     $(
-      #[cfg(feature = "stats")]
-      #[cfg_attr(docsrs, doc(cfg(feature = "stats")))]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      #[cfg_attr(
+        docsrs,
+        doc(cfg(all(feature = "stats", any(feature = "alloc", feature = "std"))))
+      )]
       $item
     )*
   };

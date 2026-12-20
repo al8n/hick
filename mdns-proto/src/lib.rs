@@ -32,6 +32,18 @@ extern crate alloc as std;
 #[cfg(feature = "std")]
 extern crate std;
 
+// `no-atomic` swaps refcounted storage onto `portable-atomic` for cores without
+// native atomic CAS, which `alloc`'s `smol_str`/`bytes` backends require.
+// Combining `no-atomic` with `alloc` without `std` would silently pull native
+// CAS dependencies onto a CAS-less target, so reject it at compile time.
+// (`std` is exempt: `--all-features` and `docs.rs` run on hosts, where the
+// atomic backend wins by documented precedence and `no-atomic` is inert.)
+#[cfg(all(feature = "no-atomic", feature = "alloc", not(feature = "std")))]
+compile_error!(
+  "mdns-proto: feature `no-atomic` is incompatible with `alloc` without `std`; \
+   disable default features and enable only `no-atomic` on cores without native atomic CAS"
+);
+
 // `cfg_heap!` / `cfg_stats!` — declared first so they are in textual scope for
 // every module below.
 #[macro_use]

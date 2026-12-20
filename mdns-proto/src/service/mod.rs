@@ -395,7 +395,7 @@ cfg_heap! {
   /// and `probes_tx` / `announcements_tx` mean "confirmed delivered by every
   /// obligated link" — neither of which says anything about which generation the
   /// datagram belonged to.
-  #[cfg_attr(not(feature = "stats"), allow(dead_code))]
+  #[cfg_attr(not(all(feature = "stats", any(feature = "alloc", feature = "std"))), allow(dead_code))]
   #[derive(Debug, Clone, Copy, Eq, PartialEq)]
   enum StaleWireFact {
     /// RFC 6762 §8.1 probe: `probes_tx` on a fully-delivered confirm.
@@ -1090,7 +1090,7 @@ cfg_heap! {
   /// `EndpointConfig::with_re_announce(false)`.
   re_announce: bool,
   records: ServiceRecords,
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: Option<std::sync::Arc<hick_trace::stats::Stats>>,
   /// The next scheduled lifecycle deadline (probe, announce, re-announce).
   /// Never modified by response scheduling — only advanced by lifecycle logic.
@@ -1454,7 +1454,7 @@ where
       state,
       re_announce,
       records,
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats: None,
       lifecycle_deadline,
       response_deadline: None,
@@ -1568,13 +1568,13 @@ where
   /// `Endpoint::try_register_service` so that all per-service counters accumulate
   /// into the endpoint-level stats. Before this is called, stats bumps are no-ops
   /// (the field is `None`).
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   pub(crate) fn set_stats(&mut self, stats: std::sync::Arc<hick_trace::stats::Stats>) {
     self.stats = Some(stats);
   }
 
   /// Borrow the stats handle if one has been attached.
-  #[cfg(feature = "stats")]
+  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   #[inline]
   fn stat(&self) -> Option<&hick_trace::stats::Stats> {
     self.stats.as_deref()
@@ -1904,7 +1904,7 @@ where
           } else {
             // Only a genuine delivery counts: `probes_tx` means "reached every
             // obligated link", so an excused advance must not inflate it.
-            #[cfg(feature = "stats")]
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if matches!(advance, PhaseAdvance::Delivered)
               && let Some(s) = self.stat()
             {
@@ -2019,7 +2019,7 @@ where
         // announcement reached all of them — neither of which a covered or an
         // excused round produced.
         if matches!(advance, PhaseAdvance::Delivered) {
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             s.announcements_tx(1);
           }
@@ -2043,7 +2043,7 @@ where
               handle = self.handle.raw(),
               "service: Announcing → Established"
             );
-            #[cfg(feature = "stats")]
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if let Some(s) = self.stat() {
               s.services_established(1);
             }
@@ -2071,7 +2071,7 @@ where
         }
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let kas_suppressed_count = _kas_suppressed_count;
         // a DELIVERED response (multicast question reply or §6.7
         // legacy unicast reply) put our positive-TTL records on the wire, so
@@ -2096,7 +2096,7 @@ where
         // phase, so a partial delivery is handled exactly like a full one: one
         // link's peers heard the records, and that is the whole question here.
         if delivery.any_delivered() {
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             s.responses_tx(1);
             if kas_suppressed_count > 0 {
@@ -2129,7 +2129,7 @@ where
         // reflect every datagram that left the host; there is no phase here, so
         // partial and full delivery are the same event.
         if delivery.any_delivered() {
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             s.responses_tx(1);
           }
@@ -2148,7 +2148,7 @@ where
         // `partial_rounds` nor `partial_announce_streak` is read or written,
         // because both now describe the generation that replaced this one.
         // `classify_advance` is deliberately not called here for that reason.
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           match _fact {
             // `probes_tx` / `announcements_tx` mean "confirmed delivered by every
@@ -4088,7 +4088,7 @@ where
           rtype = ?pc.record().rtype(),
           "service: ProbeConflict (§9 post-establishment) — reverting to probe"
         );
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           s.conflicts(1);
         }
@@ -4478,7 +4478,7 @@ where
           rtype = ?hc.record().rtype(),
           "service: HostConflict — peer claimed our host name with different rdata"
         );
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           s.conflicts(1);
         }
@@ -4646,7 +4646,7 @@ where
           state = ?self.state,
           "service: lost the §8.2 tiebreak — deferring one second and re-probing the SAME name"
         );
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           s.conflicts(1);
         }
@@ -4677,7 +4677,7 @@ where
           defeated_by_owner,
           "service: probe lost — renaming (§8.1 deferral to an existing owner, or §8.2 tiebreak)"
         );
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         if let Some(s) = self.stat() {
           s.conflicts(1);
           s.renames(1);
@@ -5284,7 +5284,7 @@ where
     let mut announce_nsec = false;
     // Per-response KAS suppression count (incremented inside the filter closure
     // via shared Cell, then bumped into stats after encoding).
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     let kas_suppressed = core::cell::Cell::new(0u64);
     let n = match kind {
       PendingTransmitKind::Probe => {
@@ -5376,7 +5376,7 @@ where
               Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
               None => false,
             });
-            #[cfg(feature = "stats")]
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if suppressed {
               kas_suppressed.set(kas_suppressed.get().saturating_add(1));
             }
@@ -5445,7 +5445,7 @@ where
         // Ok(None) means no datagram (and thus no AwaitingConfirm token) is
         // ever produced.
         if resp_emitted.is_empty() {
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             let suppressed = kas_suppressed.get();
             if suppressed > 0 {
@@ -5458,9 +5458,9 @@ where
         // token and defer the answers_suppressed_kas bump to note_transmit_outcome
         // so a socket failure does NOT inflate the counter.
         // responses_tx is also deferred there.
-        #[cfg(feature = "stats")]
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let partial_suppressed = kas_suppressed.get();
-        #[cfg(not(feature = "stats"))]
+        #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.
         Some(AwaitingConfirm::Response(

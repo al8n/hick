@@ -128,7 +128,7 @@ where
     let interface_index = interface_index.unwrap_or(0);
     #[cfg(feature = "tracing")]
     let _span = trace_span!("handle", src = %src, len = data.len()).entered();
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     {
       self.stats.packets_rx(1);
       #[allow(clippy::cast_possible_truncation)]
@@ -141,17 +141,17 @@ where
         src = %src,
         "handle: failed to parse incoming datagram"
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
     if !reader.header().flags().opcode().is_query() {
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidOpcode(reader.header().flags().opcode()));
     }
     if !reader.header().flags().response_code().is_no_error() {
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidResponseCode(
         reader.header().flags().response_code(),
@@ -258,7 +258,7 @@ where
     // the routing iterator's Authority gate on a non-5353 source, say — leaves
     // the datagram's other sections routing, so it is not a drop and bumps
     // nothing. The Authority arm restates this where it applies it.
-    #[cfg(feature = "stats")]
+    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     if !inert {
       let mut section_parse_error = false;
       // Questions: walk regardless of `answer_questions` config —
@@ -316,7 +316,7 @@ where
         untrusted_response,
         "handle: dropped a datagram nothing admits"
       );
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
     }
     // + cache population: walk the answer section ONCE, eagerly
@@ -398,7 +398,7 @@ where
         if is_response {
           // answers_rx counts only actual QR=1 response records, not
           // QR=0 known-answer hints which should not inflate the counter.
-          #[cfg(feature = "stats")]
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           self.stats.answers_rx(1);
           for (_, q) in self.queries.iter_mut() {
             // skip on `is_done` AND `terminal_emitted`, not
@@ -519,7 +519,7 @@ where
     // in the eager pass above: both tally what this endpoint took as a report
     // about the link, so a datagram it does not believe should inflate neither.
     if admits.observation() && !is_response && src.port() == crate::constants::MDNS_PORT {
-      #[cfg(feature = "stats")]
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       for q in reader.questions() {
         match q {
           Ok(_) => self.stats.questions_rx(1),
@@ -560,11 +560,11 @@ where
             && query.qclass() == q.qclass()
             && names_match(query.qname(), q.qname())
           {
-            #[cfg(feature = "stats")]
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             let suppressed = query.note_duplicate_question(now);
-            #[cfg(not(feature = "stats"))]
+            #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
             let _suppressed = query.note_duplicate_question(now);
-            #[cfg(feature = "stats")]
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if suppressed {
               self.stats.duplicate_questions_suppressed(1);
             }

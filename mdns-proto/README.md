@@ -45,8 +45,8 @@ thin layers over this crate. Most applications want one of those, or the
 |----------|-------------|
 | `std` *(default)* | `std` hosts (e.g. tokio, smol) |
 | `alloc` | `no_std` with a global allocator (Embassy, RTIC, ESP-IDF, wasm32) |
-| `no-atomic` | `no_std` + allocator on cores **without** native atomic CAS (Cortex-M0+ / thumbv6m / RP2040): same Endpoint as `alloc`, but the refcounted Name / rdata use `portable-atomic`'s `Arc` (clone via a `critical-section` impl the binary provides) instead of `smol_str` + `bytes`. Mutually exclusive with `alloc` / `std`; no `stats`. |
-| *(none)* | bare-metal `no_std`, no allocator: **parse-only** (borrowed `NameRef`); owned `Name` and the message builder need a tier above |
+| `no-atomic` | `no_std` + allocator on cores **without** native atomic CAS (Cortex-M0+ / thumbv6m / RP2040): same Endpoint as `alloc`, but the refcounted Name / rdata use `portable-atomic`'s `Arc` (clone via a `critical-section` impl the binary provides) instead of `smol_str` + `bytes`. Incompatible with `alloc` without `std`; no `stats`. |
+| *(none)* | bare-metal `no_std`, no allocator: zero-copy parsing and bounded-buffer encoding (`MessageReader`, `NameRef`, `MessageBuilder::push_*_str`); owned `Name` and the `Endpoint` state machine need a tier above |
 
 Other features:
 
@@ -54,23 +54,23 @@ Other features:
 |---------|-------------|
 | `slab` *(default)* | Slab-backed state pools for the protocol machines. |
 | `tracing` | Emit structured `tracing` events/spans internally (queries, cache, probing, conflicts). |
-| `stats` | Enable `no_std`-safe atomic counters; expose a snapshot via `endpoint.stats()`. Requires `alloc`. |
-| `metrics` | Bridge counters to the [`metrics`] facade (Prometheus/StatsD). Implies `stats`. Requires `alloc`. |
+| `stats` | Enable `no_std`-safe atomic counters; expose a snapshot via `endpoint.stats()`. Active when paired with `alloc` or `std` (does not imply either tier). |
+| `metrics` | Bridge counters to the [`metrics`] facade (Prometheus/StatsD). Implies `std` and `stats`. |
 
 ## Installation
 
 ```toml
 [dependencies]
-mdns-proto = "0.3"                                                # std + slab
+mdns-proto = "0.4"                                                # std + slab
 
 # no_std + alloc:
-mdns-proto = { version = "0.3", default-features = false, features = ["alloc"] }
+mdns-proto = { version = "0.4", default-features = false, features = ["alloc"] }
 
 # no_std + alloc on a core WITHOUT native atomics (Cortex-M0+ / RP2040):
-mdns-proto = { version = "0.3", default-features = false, features = ["no-atomic"] }
+mdns-proto = { version = "0.4", default-features = false, features = ["no-atomic"] }
 
 # bare no_std (no allocator):
-mdns-proto = { version = "0.3", default-features = false }
+mdns-proto = { version = "0.4", default-features = false }
 ```
 
 ## Observability
@@ -88,7 +88,7 @@ tracing_subscriber::fmt().init();
 
 ### `stats` — atomic counters
 
-Enable `features = ["stats"]` (requires `alloc`). `Endpoint::stats()` returns
+Enable `features = ["stats"]` (active with `alloc` or `std`). `Endpoint::stats()` returns
 a `hick_trace::stats::StatsSnapshot`:
 
 ```rust,ignore
@@ -106,7 +106,7 @@ established`, `conflicts`, `renames`, `responses_tx`, `probes_tx`,
 
 ### `metrics`
 
-Enable `features = ["metrics"]` (implies `stats`; requires `alloc`). Every
+Enable `features = ["metrics"]` (implies `std` and `stats`). Every
 counter/gauge update is forwarded to the [`metrics`] facade so Prometheus,
 StatsD, or any other exporter receives the data automatically.
 
