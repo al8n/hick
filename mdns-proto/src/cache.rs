@@ -685,6 +685,14 @@ where
     if rtype == ResourceType::Opt {
       return Ok(None);
     }
+    if ttl == Duration::ZERO && self.entries.is_empty() {
+      return Ok(None);
+    }
+    if self.entries.is_empty()
+      && let Err(err) = self.entries.vacant_key()
+    {
+      return Err(err);
+    }
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let rdata: RdataBuf = rdata.into();
     match self.lookup_or_update(
@@ -743,6 +751,14 @@ where
     // cacheable DNS resource record.
     if rtype == ResourceType::Opt {
       return Ok(None);
+    }
+    if ttl == Duration::ZERO && self.entries.is_empty() {
+      return Ok(None);
+    }
+    if self.entries.is_empty()
+      && let Err(err) = self.entries.vacant_key()
+    {
+      return Err(err);
     }
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {

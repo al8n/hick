@@ -67,6 +67,18 @@ pub trait Pool<V> {
   /// `Endpoint::handle` to apply `QueryEvent::Answer` to all matching
   /// owned queries in one pass.
   fn iter_mut(&mut self) -> Self::IterMut<'_>;
+
+  /// Returns `true` if [`Pool::iter`] yields live entries in strict insertion
+  /// (FIFO) order even after removals and slot reuse.
+  ///
+  /// The default returns `false`, which is appropriate for index-ordered pools
+  /// such as `slab::Slab`. Fixed-capacity pools such as [`ArrayPool`] override
+  /// this to `true` so callers that require FIFO draining avoid extra
+  /// bookkeeping allocations.
+  #[inline]
+  fn preserves_insertion_order(&self) -> bool {
+    false
+  }
 }
 
 /// Capacity error returned when an [`ArrayPool`] is full or asked to reserve
@@ -82,14 +94,30 @@ impl core::fmt::Display for ArrayPoolFull {
 
 impl core::error::Error for ArrayPoolFull {}
 
-/// Fixed-capacity, fallible, zero-allocation [`Pool`] backed by `[Option<V>; N]`.
+const ARRAY_POOL_NONE: usize = usize::MAX;
+
+#[derive(Debug)]
+struct ArraySlot<V> {
+  value: Option<V>,
+  prev: usize,
+  next: usize,
+}
+
+/// Fixed-capacity, fallible, zero-allocation [`Pool`] backed by inline slots
+/// with intrusive FIFO linkage.
 ///
 /// Suitable for bare-metal or bounded-memory targets that cannot grow storage
 /// dynamically. Constructed without `unsafe` and available in every feature
 /// tier, including `--no-default-features`.
+///
+/// [`Pool::iter`] yields live entries in strict insertion (FIFO) order in
+/// `O(len)` time even after removals and slot reuse; [`Pool::iter_mut`] yields
+/// live entries in slot index order.
 #[derive(Debug)]
 pub struct ArrayPool<V, const N: usize> {
-  slots: [Option<V>; N],
+  slots: [ArraySlot<V>; N],
+  head: usize,
+  tail: usize,
   len: usize,
 }
 
@@ -100,10 +128,13 @@ impl<V, const N: usize> Default for ArrayPool<V, N> {
   }
 }
 
-/// Immutable iterator over live `(key, &value)` pairs in an [`ArrayPool`].
+/// Immutable iterator over live `(key, &value)` pairs in an [`ArrayPool`],
+/// yielded in insertion (FIFO) order.
 #[derive(Debug)]
 pub struct ArrayPoolIter<'a, V> {
-  inner: core::iter::Enumerate<core::slice::Iter<'a, Option<V>>>,
+  slots: &'a [ArraySlot<V>],
+  next: usize,
+  remaining: usize,
 }
 
 impl<'a, V> Iterator for ArrayPoolIter<'a, V> {
@@ -111,19 +142,27 @@ impl<'a, V> Iterator for ArrayPoolIter<'a, V> {
 
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
-    for (idx, slot) in self.inner.by_ref() {
-      if let Some(v) = slot {
-        return Some((idx, v));
-      }
+    if self.remaining == 0 {
+      return None;
     }
-    None
+    let idx = self.next;
+    let slot = self.slots.get(idx)?;
+    let value = slot.value.as_ref()?;
+    self.next = slot.next;
+    self.remaining = self.remaining.saturating_sub(1);
+    Some((idx, value))
+  }
+
+  #[inline]
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (self.remaining, Some(self.remaining))
   }
 }
 
 /// Mutable iterator over live `(key, &mut value)` pairs in an [`ArrayPool`].
 #[derive(Debug)]
 pub struct ArrayPoolIterMut<'a, V> {
-  inner: core::iter::Enumerate<core::slice::IterMut<'a, Option<V>>>,
+  inner: core::iter::Enumerate<core::slice::IterMut<'a, ArraySlot<V>>>,
 }
 
 impl<'a, V> Iterator for ArrayPoolIterMut<'a, V> {
@@ -132,7 +171,7 @@ impl<'a, V> Iterator for ArrayPoolIterMut<'a, V> {
   #[inline]
   fn next(&mut self) -> Option<Self::Item> {
     for (idx, slot) in self.inner.by_ref() {
-      if let Some(v) = slot {
+      if let Some(v) = slot.value.as_mut() {
         return Some((idx, v));
       }
     }
@@ -158,7 +197,13 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
   #[inline]
   fn new() -> Self {
     Self {
-      slots: core::array::from_fn(|_| None),
+      slots: core::array::from_fn(|_| ArraySlot {
+        value: None,
+        prev: ARRAY_POOL_NONE,
+        next: ARRAY_POOL_NONE,
+      }),
+      head: ARRAY_POOL_NONE,
+      tail: ARRAY_POOL_NONE,
       len: 0,
     }
   }
@@ -180,7 +225,7 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
     self
       .slots
       .iter()
-      .position(Option::is_none)
+      .position(|slot| slot.value.is_none())
       .ok_or(ArrayPoolFull)
   }
 
@@ -196,30 +241,53 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
 
   #[inline]
   fn get(&self, key: usize) -> Option<&V> {
-    self.slots.get(key)?.as_ref()
+    self.slots.get(key)?.value.as_ref()
   }
 
   #[inline]
   fn get_mut(&mut self, key: usize) -> Option<&mut V> {
-    self.slots.get_mut(key)?.as_mut()
+    self.slots.get_mut(key)?.value.as_mut()
   }
 
   #[inline]
   fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
-    let (key, slot) = self
-      .slots
-      .iter_mut()
-      .enumerate()
-      .find(|(_, s)| s.is_none())
-      .ok_or(ArrayPoolFull)?;
-    *slot = Some(value);
+    let key = self.vacant_key()?;
+    let old_tail = self.tail;
+    let slot = self.slots.get_mut(key).ok_or(ArrayPoolFull)?;
+    slot.value = Some(value);
+    slot.prev = old_tail;
+    slot.next = ARRAY_POOL_NONE;
+    if old_tail == ARRAY_POOL_NONE {
+      self.head = key;
+    } else if let Some(tail_slot) = self.slots.get_mut(old_tail) {
+      tail_slot.next = key;
+    }
+    self.tail = key;
     self.len = self.len.saturating_add(1);
     Ok(key)
   }
 
   #[inline]
   fn try_remove(&mut self, key: usize) -> Option<V> {
-    let removed = self.slots.get_mut(key)?.take()?;
+    let (removed, prev, next) = {
+      let slot = self.slots.get_mut(key)?;
+      let removed = slot.value.take()?;
+      let prev = slot.prev;
+      let next = slot.next;
+      slot.prev = ARRAY_POOL_NONE;
+      slot.next = ARRAY_POOL_NONE;
+      (removed, prev, next)
+    };
+    if prev == ARRAY_POOL_NONE {
+      self.head = next;
+    } else if let Some(prev_slot) = self.slots.get_mut(prev) {
+      prev_slot.next = next;
+    }
+    if next == ARRAY_POOL_NONE {
+      self.tail = prev;
+    } else if let Some(next_slot) = self.slots.get_mut(next) {
+      next_slot.prev = prev;
+    }
     self.len = self.len.saturating_sub(1);
     Some(removed)
   }
@@ -227,7 +295,9 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
   #[inline]
   fn iter(&self) -> Self::Iter<'_> {
     ArrayPoolIter {
-      inner: self.slots.iter().enumerate(),
+      slots: &self.slots,
+      next: self.head,
+      remaining: self.len,
     }
   }
 
@@ -236,6 +306,11 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
     ArrayPoolIterMut {
       inner: self.slots.iter_mut().enumerate(),
     }
+  }
+
+  #[inline]
+  fn preserves_insertion_order(&self) -> bool {
+    true
   }
 }
 

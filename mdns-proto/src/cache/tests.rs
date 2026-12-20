@@ -1803,3 +1803,91 @@ fn bounded_insert_retries_transient_failure_after_proactive_eviction_empties_poo
     ResourceClass::In
   ));
 }
+
+#[test]
+fn zero_capacity_cache_try_insert_skips_rdata_conversion() {
+  struct NeverConvertRdata;
+
+  #[allow(clippy::from_over_into)]
+  impl Into<RdataBuf> for NeverConvertRdata {
+    fn into(self) -> RdataBuf {
+      panic!("rdata.into() must not be called when cache insert cannot store");
+    }
+  }
+
+  let now = Instant::now();
+  let host = Name::try_from_str("zero-cap.local.").unwrap();
+  let root = Name::try_from_str(".").unwrap();
+
+  let mut zero_pool: Cache<Instant, crate::ArrayPool<CacheEntry<Instant>, 0>> = Cache::new();
+  // Positive TTL cacheable record propagates ArrayPoolFull without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Err(crate::ArrayPoolFull)
+  );
+  // TTL=0 goodbye on empty zero-capacity pool preserves Ok(None) without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::ZERO,
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+  // OPT pseudo-RR preserves Ok(None) without converting rdata.
+  assert_eq!(
+    zero_pool.try_insert(
+      root,
+      ResourceType::Opt,
+      ResourceClass::from_u16(1232),
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+
+  // Logical cap 0 preserves Ok(None) without converting rdata.
+  let mut logical_zero: Cache<Instant, crate::ArrayPool<CacheEntry<Instant>, 0>> =
+    Cache::with_max_entries(0);
+  assert_eq!(
+    logical_zero.try_insert(
+      host.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::from_secs(120),
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+
+  // Empty non-zero pool with TTL=0 goodbye also skips rdata conversion.
+  let mut empty_slab: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::new();
+  assert_eq!(
+    empty_slab.try_insert(
+      host,
+      ResourceType::A,
+      ResourceClass::In,
+      NeverConvertRdata,
+      Duration::ZERO,
+      now,
+      false,
+    ),
+    Ok(None)
+  );
+}

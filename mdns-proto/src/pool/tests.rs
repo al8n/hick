@@ -132,5 +132,48 @@ mod tests_array_pool {
     let k1_reused = p.insert(99).unwrap();
     assert_eq!(k1_reused, k1);
     assert_eq!(p.len(), 3);
+    assert!(p.preserves_insertion_order());
+    let mut it = p.iter();
+    assert_eq!(it.size_hint(), (3, Some(3)));
+    assert_eq!(it.next(), Some((k0, &30)));
+    assert_eq!(it.next(), Some((k2, &60)));
+    assert_eq!(it.next(), Some((k1_reused, &99)));
+    assert_eq!(it.next(), None);
+  }
+
+  #[test]
+  fn array_pool_preserves_fifo_order_across_slot_reuse_and_zero_cap() {
+    let mut zero: ArrayPool<u32, 0> = Pool::new();
+    assert!(zero.preserves_insertion_order());
+    assert!(zero.is_empty());
+    assert_eq!(zero.vacant_key(), Err(ArrayPoolFull));
+    assert_eq!(zero.insert(1), Err(ArrayPoolFull));
+    assert_eq!(zero.try_remove(0), None);
+    assert_eq!(zero.iter().next(), None);
+    assert_eq!(zero.iter_mut().next(), None);
+
+    let mut p: ArrayPool<u32, 3> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!((k0, k1, k2), (0, 1, 2));
+
+    // Remove head (0), then reuse slot 0 -> order must be [1, 2, 0].
+    assert_eq!(p.try_remove(k0), Some(10));
+    let k0_reused = p.insert(40).unwrap();
+    assert_eq!(k0_reused, 0);
+    let mut it = p.iter();
+    assert_eq!(it.next(), Some((1, &20)));
+    assert_eq!(it.next(), Some((2, &30)));
+    assert_eq!(it.next(), Some((0, &40)));
+    assert_eq!(it.next(), None);
+
+    // Remove tail (0), then head (1), leaving only 2, then drain to empty.
+    assert_eq!(p.try_remove(0), Some(40));
+    assert_eq!(p.try_remove(1), Some(20));
+    assert_eq!(p.iter().next(), Some((2, &30)));
+    assert_eq!(p.try_remove(2), Some(30));
+    assert!(p.is_empty());
+    assert_eq!(p.iter().next(), None);
   }
 }

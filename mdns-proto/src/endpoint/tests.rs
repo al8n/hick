@@ -16711,6 +16711,11 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     {
       let _ = ev;
     }
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=1 must not allocate pending_update_order"
+    );
     assert!(matches!(
       ep.poll_service(h),
       Some(ServiceUpdate::HostConflict)
@@ -16794,6 +16799,11 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     let next_t = ep.poll_service_timeout(h).expect("conflict timeout due").max(t);
     ep.handle_service_timeout(h, next_t).unwrap();
     assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Conflicting);
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=0 must not allocate pending_update_order"
+    );
 
     assert!(matches!(
       ep.poll_service(h),
@@ -16879,6 +16889,11 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     {
       let _ = ev;
     }
+    assert_eq!(
+      ep.service(h).unwrap().pending_update_order_capacity(),
+      0,
+      "StaticPools SERVICE_UPDATES=2 must not allocate pending_update_order across slot reuse"
+    );
     assert!(matches!(
       ep.poll_service(h),
       Some(ServiceUpdate::Established)
@@ -16940,4 +16955,21 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
   assert_eq!(ep.flushed.buckets_capacity(), 0);
   assert_eq!(ep.flushed.names_capacity(), 0);
   assert_eq!(ep.collected_answers(qh).unwrap().count(), 0);
+
+  // Zero-capacity SERVICES=0 and QUERIES=0 reject cleanly before consuming handles.
+  type EmptyPools = crate::StaticPools<0, 0, 0, 0, 0, 0, 0, 0>;
+  type EmptyEndp = Endpoint<StdInstant, rand::rngs::StdRng, EmptyPools>;
+  let mut empty = EmptyEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([43u8; 32]));
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("None._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("none-host.local.").unwrap();
+  let recs = ServiceRecords::new(stype, inst, host.clone(), 631, 120);
+  assert!(matches!(
+    empty.try_register_service(ServiceSpec::new(recs), now),
+    Err(RegisterServiceError::StorageFull(_))
+  ));
+  assert!(matches!(
+    empty.try_start_query(QuerySpec::new(host, ResourceType::A), now),
+    Err(StartQueryError::StorageFull(_))
+  ));
 }

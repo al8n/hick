@@ -1185,8 +1185,12 @@ cfg_heap! {
   rng: Rng,
   _pending_tx: core::marker::PhantomData<TQ>,
   pending_updates: EV,
-  /// Insertion-order FIFO of pool keys stored in `pending_updates` so partial
-  /// drains and slot reuse never reverse notification delivery order.
+  /// Insertion-order FIFO of pool keys stored in `pending_updates` for pools
+  /// whose [`Pool::iter`](crate::Pool::iter) does not natively preserve
+  /// insertion order (such as `slab::Slab`). Pools with
+  /// `preserves_insertion_order() == true` (such as
+  /// [`ArrayPool`](crate::ArrayPool)) leave this empty so FIFO delivery incurs
+  /// zero heap allocation.
   pending_update_order: std::collections::VecDeque<usize>,
   /// Outstanding flags for terminal conflict notifications (across both
   /// `pending_updates` and `terminal_overflow`) so duplicate terminal triggers
@@ -1578,6 +1582,13 @@ where
       #[cfg(test)]
       contract_assertions_off: false,
     }
+  }
+
+  /// Test-only: current heap capacity of `pending_update_order`, used to verify
+  /// zero heap allocation for FIFO notification ordering on fixed-capacity pools.
+  #[cfg(all(test, feature = "std", feature = "slab"))]
+  pub(crate) fn pending_update_order_capacity(&self) -> usize {
+    self.pending_update_order.capacity()
   }
 
   /// Test-only: take `new_name` without going through a conflict.
@@ -2876,6 +2887,7 @@ where
     let [first, _] = self.terminal_overflow;
     if first.is_none()
       && let Ok(key) = self.pending_updates.insert(update)
+      && !self.pending_updates.preserves_insertion_order()
     {
       self.pending_update_order.push_back(key);
     }
@@ -2897,7 +2909,9 @@ where
     if first.is_none()
       && let Ok(key) = self.pending_updates.insert(kind.into_update())
     {
-      self.pending_update_order.push_back(key);
+      if !self.pending_updates.preserves_insertion_order() {
+        self.pending_update_order.push_back(key);
+      }
       return;
     }
     let [first, second] = &mut self.terminal_overflow;
@@ -2911,14 +2925,16 @@ where
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
     let mut upd = None;
-    while let Some(key) = self.pending_update_order.pop_front() {
-      if let Some(found) = self.pending_updates.try_remove(key) {
-        upd = Some(found);
-        break;
+    if !self.pending_updates.preserves_insertion_order() {
+      while let Some(key) = self.pending_update_order.pop_front() {
+        if let Some(found) = self.pending_updates.try_remove(key) {
+          upd = Some(found);
+          break;
+        }
       }
-    }
-    if self.pending_update_order.is_empty() && self.pending_update_order.capacity() > 16 {
-      self.pending_update_order.shrink_to(16);
+      if self.pending_update_order.is_empty() && self.pending_update_order.capacity() > 16 {
+        self.pending_update_order.shrink_to(16);
+      }
     }
     if upd.is_none() {
       let entry = self.pending_updates.iter().next().map(|(k, _)| k);

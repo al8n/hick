@@ -270,6 +270,10 @@ where
         spec.records().host().clone(),
       ));
     }
+    self
+      .services
+      .vacant_key()
+      .map_err(|_| RegisterServiceError::StorageFull(StorageFullError))?;
     let new_h = self.next_service_handle;
     self.next_service_handle = self.next_service_handle.saturating_add(1);
     let handle = ServiceHandle::from_raw(new_h);
