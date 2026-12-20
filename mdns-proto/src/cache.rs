@@ -988,11 +988,10 @@ where
     }
     let key = match self.entries.insert(make_entry()) {
       Ok(k) => k,
-      Err(err) => {
-        if self.entries.is_empty() {
-          return Err(err);
+      Err(_) => {
+        if !self.entries.is_empty() {
+          self.evict_soonest(false);
         }
-        self.evict_soonest(false);
         self.entries.insert(make_entry())?
       }
     };

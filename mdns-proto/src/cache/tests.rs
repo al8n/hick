@@ -1668,3 +1668,138 @@ fn bounded_insert_array_pool_evicts_before_materializing_and_skips_zero_cap() {
     ResourceClass::In
   ));
 }
+
+#[test]
+fn bounded_insert_retries_transient_failure_after_proactive_eviction_empties_pool() {
+  #[derive(Debug)]
+  struct TransientErr;
+
+  impl core::fmt::Display for TransientErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+      f.write_str("transient insert error")
+    }
+  }
+
+  impl core::error::Error for TransientErr {}
+
+  struct TransientFailPool<T> {
+    inner: slab::Slab<T>,
+    fail_next: bool,
+  }
+
+  impl<T> Pool<T> for TransientFailPool<T> {
+    type Error = TransientErr;
+    type Iter<'a>
+      = slab::Iter<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+    type IterMut<'a>
+      = slab::IterMut<'a, T>
+    where
+      Self: 'a,
+      T: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: slab::Slab::new(),
+        fail_next: false,
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: slab::Slab::with_capacity(capacity),
+        fail_next: false,
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      Ok(self.inner.vacant_key())
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&T> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut T> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: T) -> Result<usize, Self::Error> {
+      if self.fail_next {
+        self.fail_next = false;
+        return Err(TransientErr);
+      }
+      Ok(self.inner.insert(value))
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<T> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+  }
+
+  let now = Instant::now();
+  let mut c: Cache<Instant, TransientFailPool<CacheEntry<Instant>>> = Cache::with_max_entries(1);
+
+  // Fresh empty growable pool transiently failing once must retry and succeed.
+  c.entries.fail_next = true;
+  assert!(
+    c.try_insert_ref(
+      "first.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 1],
+      Duration::from_secs(30),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 1);
+
+  // Proactive eviction empties the 1-entry pool; a transient insert failure
+  // must skip eviction (already empty) yet still retry once and succeed.
+  c.entries.fail_next = true;
+  assert!(
+    c.try_insert_ref(
+      "second.local.",
+      ResourceType::A,
+      ResourceClass::In,
+      &[192, 0, 2, 2],
+      Duration::from_secs(60),
+      now,
+      false,
+    )
+    .unwrap()
+    .is_some()
+  );
+  assert_eq!(c.len(), 1);
+  assert!(!c.contains(
+    &Name::try_from_str("first.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(c.contains(
+    &Name::try_from_str("second.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+}

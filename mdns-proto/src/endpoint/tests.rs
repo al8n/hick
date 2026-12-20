@@ -16669,3 +16669,133 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
     assert!(ep.poll_service(h).is_none());
   }
 }
+
+#[test]
+fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  let host = Name::try_from_str("order-host.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Order._ipp._tcp.local.").unwrap();
+  let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+
+  // Two conflicting A records for the same host in ONE authoritative response.
+  let mut dup_pkt = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut dup_pkt, hdr).unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+    .unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 201), true)
+    .unwrap();
+  let dup_len = b.finish().unwrap();
+
+  // (1) Empty SERVICE_UPDATES=1 pool: two conflicting A records coalesce to ONE HostConflict.
+  {
+    type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
+    type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
+    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([31u8; 32]));
+    let t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // (2) SlabPools: two conflicting A records in one response also coalesce to ONE HostConflict.
+  {
+    let mut ep = build_endpoint();
+    let t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // (3) SERVICE_UPDATES=0: HostConflict arrives first, then rename exhaustion
+  // produces Conflict; poll_service must preserve arrival order (HostConflict -> Conflict).
+  {
+    type Pools0 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 0>;
+    type Endp0 = Endpoint<StdInstant, rand::rngs::StdRng, Pools0>;
+    let max_label = "p".repeat(63);
+    let max_inst = Name::try_from_str(&std::format!("{max_label}._ipp._tcp.local.")).unwrap();
+    let other_host = Name::try_from_str("peer-host.local.").unwrap();
+
+    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([33u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype, max_inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    // Confirm first probe so RFC 6762 §8.1 conflict window opens.
+    t = ep.poll_service_timeout(h).expect("initial probe due").max(t);
+    ep.handle_service_timeout(h, t).unwrap();
+    let mut tx_buf = [0u8; 1500];
+    assert!(ep.poll_service_transmit(h, t, &mut tx_buf).unwrap().is_some());
+    let _ = ep.note_service_transmit_outcome(
+      h,
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::NoSocket,
+    );
+
+    // Feed HostConflict first, then differing instance SRV to trigger rename failure.
+    let mut mixed_pkt = [0u8; 512];
+    let mut mb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut mixed_pkt, hdr).unwrap();
+    mb.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+      .unwrap();
+    mb.push_srv_answer(&max_inst, 120, 0, 0, 9999, &other_host, true)
+      .unwrap();
+    let mixed_len = mb.finish().unwrap();
+
+    for ev in ep
+      .handle(t, Received::new(peer, &mixed_pkt[..mixed_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    // Next service timeout attempts rename, fails 63-byte label limit, and queues Conflict.
+    let next_t = ep.poll_service_timeout(h).expect("conflict timeout due").max(t);
+    ep.handle_service_timeout(h, next_t).unwrap();
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Conflicting);
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Conflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+}
