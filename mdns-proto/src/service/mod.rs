@@ -1166,8 +1166,14 @@ cfg_heap! {
   /// cycle by calling `poll_transmit` until it returns `Ok(None)`.
   pending_transmits: [Option<PendingTransmitKind>; 2],
   rng: Rng,
-  pending_tx: TQ,
+  _pending_tx: core::marker::PhantomData<TQ>,
   pending_updates: EV,
+  /// Independent fallback latches for terminal conflict notifications when a
+  /// bounded `EV` pool (e.g. `StaticPools` with small or zero `SERVICE_UPDATES`)
+  /// cannot accept an update. Each flag delivers its update at most once via
+  /// [`Self::poll`].
+  pending_conflict: bool,
+  pending_host_conflict: bool,
   /// Most-recently-seen `now`, kept for [`Self::poll_timeout`] — the one
   /// clock-sensitive method with no `now` of its own. It answers "due
   /// immediately" by naming an instant in the past, and this is the only
@@ -1519,8 +1525,10 @@ where
       rename_attempt: 0,
       pending_transmits: [None, None],
       rng,
-      pending_tx: TQ::new(),
+      _pending_tx: core::marker::PhantomData,
       pending_updates: EV::new(),
+      pending_conflict: false,
+      pending_host_conflict: false,
       last_now: Some(now),
       kas_hints: [None; KAS_RING_SIZE],
       kas_next_slot: 0,
@@ -2839,8 +2847,17 @@ where
 
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
-    let entry = self.pending_updates.iter().next().map(|(k, _)| k)?;
-    let upd = self.pending_updates.try_remove(entry);
+    let upd = if let Some(entry) = self.pending_updates.iter().next().map(|(k, _)| k) {
+      self.pending_updates.try_remove(entry)
+    } else if self.pending_conflict {
+      self.pending_conflict = false;
+      Some(ServiceUpdate::Conflict)
+    } else if self.pending_host_conflict {
+      self.pending_host_conflict = false;
+      Some(ServiceUpdate::HostConflict)
+    } else {
+      None
+    };
     if upd.is_some() {
       debug!(
         target: "mdns_proto::service",
@@ -4591,7 +4608,11 @@ where
         if self.flood_eligible(hc.datagram()) {
           flood.accept(now, hc.datagram(), self.records.host());
         }
-        let _ = self.pending_updates.insert(ServiceUpdate::HostConflict);
+        if !self.pending_host_conflict
+          && self.pending_updates.insert(ServiceUpdate::HostConflict).is_err()
+        {
+          self.pending_host_conflict = true;
+        }
       }
       _ => {}
     }
@@ -4888,7 +4909,11 @@ where
             // opening the reclaim-cancel gate on a terminal service.
             self.stale_live_commit_token(Some(renamed_from));
             self.state = ServiceState::Conflicting;
-            let _ = self.pending_updates.insert(ServiceUpdate::Conflict);
+            if !self.pending_conflict
+              && self.pending_updates.insert(ServiceUpdate::Conflict).is_err()
+            {
+              self.pending_conflict = true;
+            }
             self.lifecycle_deadline = None;
             self.pending_transmits = [None, None];
             self.response_deadline = None;
@@ -5569,7 +5594,6 @@ where
       }
       None => None,
     };
-    let _ = self.pending_tx.iter().next(); // silence unused-field warning
     // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
     // queriers are handled separately via `pending_legacy`.
     Ok(Some(Transmit::new(

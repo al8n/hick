@@ -10,6 +10,8 @@ use std::{net::Ipv4Addr, time::Instant as StdInstant};
 
 type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
+type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
+
 type CustomEndp<I> = Endpoint<I, rand::rngs::StdRng, SlabPools>;
 
 type TestEndp = CustomEndp<StdInstant>;
@@ -16533,4 +16535,137 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
     1
   );
   assert!(e.flushed.is_empty());
+}
+
+#[test]
+fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+  use rand::SeedableRng;
+
+  // Verify unused transmit pool parameter adds zero bytes to ServiceRoute.
+  assert_eq!(
+    core::mem::size_of::<
+      ServiceRoute<StdInstant, crate::ArrayPool<Transmit, 16>, crate::ArrayPool<ServiceUpdate, 1>>,
+    >(),
+    core::mem::size_of::<
+      ServiceRoute<StdInstant, crate::ArrayPool<Transmit, 0>, crate::ArrayPool<ServiceUpdate, 1>>,
+    >(),
+    "Service must not reserve inline storage for unused TQ pool"
+  );
+
+  let host = Name::try_from_str("bounded-host.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+
+  let mut conflict_pkt = [0u8; 256];
+  let hdr = Header::new().with_flags(
+    Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut conflict_pkt, hdr).unwrap();
+  b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
+    .unwrap();
+  let pkt_len = b.finish().unwrap();
+  let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
+
+  // Case 1: SERVICE_UPDATES=1 filled by Established; HostConflict must still
+  // latch and deliver once after Established is drained.
+  {
+    type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
+    type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
+
+    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([11u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    let mut buf = [0u8; 1500];
+    for _ in 0..32 {
+      ep.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = ep.poll_service_transmit(h, t, &mut buf) {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+      if ep.service(h).unwrap().state() == crate::ServiceState::Established {
+        break;
+      }
+      t = ep.poll_service_timeout(h).expect("scheduled").max(t);
+    }
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+
+    // Do NOT poll Established yet so the 1-slot ServiceUpdates pool is full.
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Established)
+    ));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
+
+  // Case 2: SERVICE_UPDATES=0; HostConflict must still latch and deliver once.
+  {
+    type Pools0 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 0>;
+    type Endp0 = Endpoint<StdInstant, rand::rngs::StdRng, Pools0>;
+
+    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([22u8; 32]));
+    let mut t = StdInstant::now();
+    let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+    let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
+
+    let mut buf = [0u8; 1500];
+    for _ in 0..32 {
+      ep.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = ep.poll_service_transmit(h, t, &mut buf) {
+        let _ = ep.note_service_transmit_outcome(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+      if ep.service(h).unwrap().state() == crate::ServiceState::Established {
+        break;
+      }
+      t = ep.poll_service_timeout(h).expect("scheduled").max(t);
+    }
+    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+    // Duplicate conflict while latched must still deliver exactly once.
+    for ev in ep
+      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::HostConflict)
+    ));
+    assert!(ep.poll_service(h).is_none());
+  }
 }

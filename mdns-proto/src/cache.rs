@@ -961,10 +961,14 @@ where
   /// Algorithm:
   /// 1. Proactive eviction: if the pool is at or above `max_entries`, evict the
   ///    soonest-expiring entry BEFORE inserting.
-  /// 2. Attempt the insert once (`make_entry` runs only once on the common path).
-  /// 3. Reactive eviction + single retry: if the pool returns an error (either a
-  ///    fixed-capacity pool or a growable fallible pool whose allocation fails at
-  ///    insertion time), evict the soonest-expiring entry and retry once.
+  /// 2. Fixed-capacity pre-check: if `vacant_key()` reports the backing pool is
+  ///    already full (e.g. `ArrayPool<_, CACHE>` with `CACHE < max_entries`),
+  ///    return the error immediately on a zero-capacity pool without calling
+  ///    `make_entry`, or evict the soonest-expiring entry once before calling
+  ///    `make_entry` so the entry is materialized only once.
+  /// 3. Reactive fallback + single retry: if a growable fallible pool still
+  ///    returns an error from `insert`, evict the soonest-expiring entry and
+  ///    retry once.
   /// 4. Record the new key in the secondary index and update `min_expiry`.
   fn bounded_insert(
     &mut self,
@@ -976,9 +980,18 @@ where
     if self.entries.len() >= self.max_entries {
       self.evict_soonest(true);
     }
+    if let Err(err) = self.entries.vacant_key() {
+      if self.entries.is_empty() {
+        return Err(err);
+      }
+      self.evict_soonest(false);
+    }
     let key = match self.entries.insert(make_entry()) {
       Ok(k) => k,
-      Err(_) => {
+      Err(err) => {
+        if self.entries.is_empty() {
+          return Err(err);
+        }
         self.evict_soonest(false);
         self.entries.insert(make_entry())?
       }
