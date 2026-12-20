@@ -381,6 +381,9 @@ where
               let [_, off6] = &mut w.offered;
               *off6 = false;
             }
+            if w.owed == [0, 0] {
+              w.next_at = [now, now];
+            }
           }
           if !has_v4 && !has_v6 {
             continue;
@@ -474,11 +477,11 @@ where
       w.offered = [false, false];
       let [off4, off6] = offer;
       let [fin4, fin6] = is_final;
-      let [o4, o6] = &mut w.owed;
       let [n4, n6] = &mut w.next_at;
       let [f4, f6] = &mut w.final_attempt;
-      for (offered, final_flag, debt, next_at, final_attempt) in
-        [(off4, fin4, o4, n4, f4), (off6, fin6, o6, n6, f6)]
+      let next_due = next_schedule_after(now, WITHDRAWAL_RETRY_BACKOFF, w.ceiling_at);
+      for (offered, final_flag, next_at, final_attempt) in
+        [(off4, fin4, n4, f4), (off6, fin6, n6, f6)]
       {
         if !offered {
           continue;
@@ -487,9 +490,11 @@ where
           *final_attempt = true;
           continue;
         }
-        match now.checked_add_duration(WITHDRAWAL_RETRY_BACKOFF) {
-          Some(t) if t > now => *next_at = t,
-          _ => *debt = 0,
+        if let Some(due) = next_due {
+          *next_at = due;
+        } else {
+          *next_at = w.ceiling_at;
+          *final_attempt = true;
         }
       }
     }
@@ -745,19 +750,16 @@ where
       let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
         return;
       };
-      let offered = core::mem::replace(&mut w.offered, [false, false]);
-      let active = if offered == [false, false] {
-        let [o4, o6] = w.owed;
-        [o4 > 0, o6 > 0]
-      } else {
-        offered
-      };
+      let offered = core::mem::take(&mut w.offered);
+      if offered == [false, false] {
+        return;
+      }
       let mut progressed = false;
       // Apply outcomes only to families that were actually offered this round
       // AND still owe debt, preserving independent per-family retry schedules
       // when tailored single-family payloads were emitted.
       let owed = &mut w.owed;
-      for ((debt, attempt), was_offered) in owed.iter_mut().zip([v4, v6]).zip(active) {
+      for ((debt, attempt), was_offered) in owed.iter_mut().zip([v4, v6]).zip(offered) {
         if !was_offered || *debt == 0 {
           continue;
         }
@@ -770,18 +772,31 @@ where
           WithdrawalSend::WriteOff => *debt = 0,
         }
       }
+      if w.owed == [0, 0] {
+        // Every family's debt is settled: expose an immediate deadline so a
+        // deadline-driven caller drains and frees the route without waiting
+        // another resend interval or the anti-pin ceiling.
+        w.next_at = [now, now];
+        return;
+      }
       let gap = if progressed {
         WITHDRAWAL_INTERVAL
       } else {
         WITHDRAWAL_RETRY_BACKOFF
       };
-      let next_due = now
-        .checked_add_duration(gap)
-        .unwrap_or(now)
-        .min(w.ceiling_at);
-      for (next_at, was_offered) in w.next_at.iter_mut().zip(active) {
-        if was_offered {
-          *next_at = next_due;
+      let next_due = next_schedule_after(now, gap, w.ceiling_at);
+      let [off4, off6] = offered;
+      let [n4, n6] = &mut w.next_at;
+      let [f4, f6] = &mut w.final_attempt;
+      for (was_offered, next_at, final_attempt) in [(off4, n4, f4), (off6, n6, f6)] {
+        if !was_offered {
+          continue;
+        }
+        if let Some(due) = next_due {
+          *next_at = due;
+        } else {
+          *next_at = w.ceiling_at;
+          *final_attempt = true;
         }
       }
     }
@@ -907,6 +922,16 @@ where
     v4: WithdrawalSend,
     v6: WithdrawalSend,
   ) {
+    // Unit tests that exercise the debt-table transitions directly (without a
+    // preceding `poll_withdrawal_transmit`) have `w.offered == [false, false]`;
+    // synthesize the pending-debt offer mask in this test-only helper so
+    // production `note_withdrawal_result` strictly consumes recorded offers.
+    if let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token)
+      && w.offered == [false, false]
+    {
+      let [o4, o6] = w.owed;
+      w.offered = [o4 > 0, o6 > 0];
+    }
     self.note_withdrawal_result(token, now, v4.as_attempt(now), v6.as_attempt(now));
   }
 
@@ -1008,6 +1033,27 @@ cfg_heap! {
       Some(false)
     } else if now >= ceiling_at && !final_attempt {
       Some(true)
+    } else {
+      None
+    }
+  }
+
+  /// Compute the next strictly-advancing schedule instant after `now`, clamped
+  /// to `ceiling_at`. Returns `None` only when `ceiling_at <= now` (so no
+  /// strictly later instant exists before the item's ceiling).
+  fn next_schedule_after<I: Instant>(
+    now: I,
+    gap: core::time::Duration,
+    ceiling_at: I,
+  ) -> Option<I> {
+    if let Some(t) = now.checked_add_duration(gap) {
+      let clamped = t.min(ceiling_at);
+      if clamped > now {
+        return Some(clamped);
+      }
+    }
+    if ceiling_at > now {
+      Some(ceiling_at)
     } else {
       None
     }

@@ -640,6 +640,13 @@ where
           let [o4, o6] = w.owed;
           let [n4, n6] = w.next_at;
           let [f4, f6] = w.final_attempt;
+          if o4 == 0 && o6 == 0 {
+            // Already complete (never-announced, sibling-retained-only, or
+            // fully paid): expose an immediate deadline so a deadline-driven
+            // caller drains and releases the route without waiting for the
+            // anti-pin ceiling.
+            return n4.min(n6).min(w.ceiling_at);
+          }
           let mut earliest: Option<I> = None;
           for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
             if owed > 0 && !done_final {
