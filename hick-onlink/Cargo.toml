@@ -2,7 +2,7 @@
 name = "hick-onlink"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "The RFC 6762 §11 on-link ingress rule for mDNS, as a pure `no_std` function over what a receive path witnessed."
 repository = "https://github.com/al8n/hick"

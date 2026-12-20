@@ -112,9 +112,9 @@ fuzz_target!(|data: &[u8]| {
   // Also feed arbitrary UTF-8 (when valid) through `push_question_str` with
   // rollback so invalid-name rejection paths never panic.
   if let Ok(raw_str) = core::str::from_utf8(data) {
-    let cp = b.checkpoint();
-    let _ = b.push_question_str(raw_str, ResourceType::Any, ResourceClass::In, false);
-    b.restore(cp);
+    let mut cp = b.checkpoint();
+    let _ = cp.push_question_str(raw_str, ResourceType::Any, ResourceClass::In, false);
+    cp.rollback();
   }
 
   let mut expected_questions: Vec<(String, ResourceType, bool)> = Vec::new();
@@ -135,14 +135,15 @@ fuzz_target!(|data: &[u8]| {
       _ => ResourceType::Any,
     };
     let unicast = cur.next_u8().unwrap_or(0) & 1 != 0;
-    let cp = b.checkpoint();
-    if b
+    let mut cp = b.checkpoint();
+    if cp
       .push_question_str(&name, qtype, ResourceClass::In, unicast)
       .is_ok()
     {
+      cp.commit();
       expected_questions.push((name, qtype, unicast));
     } else {
-      b.restore(cp);
+      cp.rollback();
       break;
     }
   }
@@ -154,7 +155,7 @@ fuzz_target!(|data: &[u8]| {
     let name = cur.next_valid_name();
     let ttl = cur.next_u32().unwrap_or(120);
     let flush = cur.next_u8().unwrap_or(0) & 1 != 0;
-    let cp = b.checkpoint();
+    let mut cp = b.checkpoint();
     let (rtype, res) = match kind {
       0 => {
         let octs = [
@@ -165,7 +166,7 @@ fuzz_target!(|data: &[u8]| {
         ];
         (
           ResourceType::A,
-          b.push_a_answer_str(&name, ttl, Ipv4Addr::from(octs), flush),
+          cp.push_a_answer_str(&name, ttl, Ipv4Addr::from(octs), flush),
         )
       }
       1 => {
@@ -175,14 +176,14 @@ fuzz_target!(|data: &[u8]| {
         }
         (
           ResourceType::Aaaa,
-          b.push_aaaa_answer_str(&name, ttl, Ipv6Addr::from(octs), flush),
+          cp.push_aaaa_answer_str(&name, ttl, Ipv6Addr::from(octs), flush),
         )
       }
       2 => {
         let target = cur.next_valid_name();
         (
           ResourceType::Ptr,
-          b.push_ptr_answer_str(&name, ttl, &target),
+          cp.push_ptr_answer_str(&name, ttl, &target),
         )
       }
       3 => {
@@ -192,7 +193,7 @@ fuzz_target!(|data: &[u8]| {
         let target = cur.next_valid_name();
         (
           ResourceType::Srv,
-          b.push_srv_answer_str(&name, ttl, priority, weight, port, &target, flush),
+          cp.push_srv_answer_str(&name, ttl, priority, weight, port, &target, flush),
         )
       }
       _ => {
@@ -204,15 +205,16 @@ fuzz_target!(|data: &[u8]| {
         }
         (
           ResourceType::Txt,
-          b.push_txt_answer_str(&name, ttl, segs, flush),
+          cp.push_txt_answer_str(&name, ttl, segs, flush),
         )
       }
     };
     let expected_flush = if kind == 2 { false } else { flush };
     if res.is_ok() {
+      cp.commit();
       expected_answers.push((name, rtype, ttl, expected_flush));
     } else {
-      b.restore(cp);
+      cp.rollback();
       break;
     }
   }
@@ -222,31 +224,32 @@ fuzz_target!(|data: &[u8]| {
   for _ in 0..n_ns {
     let name = cur.next_valid_name();
     let ttl = cur.next_u32().unwrap_or(120);
-    let cp = b.checkpoint();
+    let mut cp = b.checkpoint();
     let (rtype, res) = match cur.next_u8().unwrap_or(0) % 3 {
       0 => (
         ResourceType::A,
-        b.push_a_authority_str(&name, ttl, Ipv4Addr::new(192, 0, 2, 2)),
+        cp.push_a_authority_str(&name, ttl, Ipv4Addr::new(192, 0, 2, 2)),
       ),
       1 => {
         let target = cur.next_valid_name();
         (
           ResourceType::Srv,
-          b.push_srv_authority_str(&name, ttl, 0, 0, 80, &target),
+          cp.push_srv_authority_str(&name, ttl, 0, 0, 80, &target),
         )
       }
       _ => {
         let target = cur.next_valid_name();
         (
           ResourceType::Ptr,
-          b.push_ptr_authority_str(&name, ttl, &target),
+          cp.push_ptr_authority_str(&name, ttl, &target),
         )
       }
     };
     if res.is_ok() {
+      cp.commit();
       expected_authority.push((name, rtype, ttl));
     } else {
-      b.restore(cp);
+      cp.rollback();
       break;
     }
   }
@@ -262,14 +265,15 @@ fuzz_target!(|data: &[u8]| {
     for _ in 0..type_count {
       types.push(ResourceType::from_u16(cur.next_u16().unwrap_or(1) % 300));
     }
-    let cp = b.checkpoint();
-    if b
+    let mut cp = b.checkpoint();
+    if cp
       .push_nsec_additional_str(&name, ttl, &types, flush)
       .is_ok()
     {
+      cp.commit();
       expected_additional.push((name, ttl, flush));
     } else {
-      b.restore(cp);
+      cp.rollback();
       break;
     }
   }

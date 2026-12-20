@@ -107,7 +107,7 @@ hick = { version = "0.1", default-features = false, features = ["embassy-no-atom
 Each driver is also published as a standalone crate ([`hick-compio`],
 [`hick-smoltcp`], [`hick-embassy`]) if you would rather depend on it directly.
 
-The minimum supported Rust version (MSRV) is **1.91.0** (edition 2024).
+The minimum supported Rust version (MSRV) is **1.95** (edition 2024).
 
 ## Example
 

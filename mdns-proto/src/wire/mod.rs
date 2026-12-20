@@ -8,12 +8,12 @@
 use crate::error::EncodeError;
 
 pub use dns_proto::{
-  A, Aaaa, Aaaa as AAAA, BuilderCheckpoint, CanonicalRdataForm, Cname, CompressionMode,
-  CompressionProfile, CompressionTable, DEFAULT_COMPRESSION_TABLE, DnsClass as ResourceClass,
-  Flags, HEADER_SIZE, Header, MAX_COMPRESSION_OFFSET, MDNS_HIGH_BIT, MdnsClass,
-  MessageView as MessageReader, NameCase, NameLabels, NameRef, Nsec, NsecTypes, Opcode, Ptr,
-  QuestionRef, Questions, Rdata, RdataCompression, RecordRef as Ref, Records, ResourceType,
-  ResponseCode, Srv, Txt, TxtSegments, TypeBitmap,
+  A, Aaaa, Aaaa as AAAA, CanonicalRdataForm, Cname, CompressionMode, CompressionProfile,
+  CompressionTable, DEFAULT_COMPRESSION_TABLE, DnsClass as ResourceClass, Flags, HEADER_SIZE,
+  Header, MAX_COMPRESSION_OFFSET, MDNS_HIGH_BIT, MdnsClass, MessageView as MessageReader, NameCase,
+  NameLabels, NameRef, Nsec, NsecTypes, Opcode, Ptr, QuestionRef, Questions, Rdata,
+  RdataCompression, RecordRef as Ref, Records, ResourceType, ResponseCode, Srv, Txt, TxtSegments,
+  TypeBitmap,
 };
 
 /// RFC 6762 §10.2 cache-flush bit (bit 15 of the RR class field).
@@ -23,7 +23,7 @@ pub const CACHE_FLUSH_BIT: u16 = MDNS_HIGH_BIT;
 pub const UNICAST_RESPONSE_BIT: u16 = MDNS_HIGH_BIT;
 
 mod builder;
-pub use builder::MessageBuilder;
+pub use builder::{BuilderCheckpoint, BuilderScope, MessageBuilder};
 
 cfg_heap! {
   mod canonical;

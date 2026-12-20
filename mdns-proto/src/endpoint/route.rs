@@ -810,6 +810,12 @@ where
     loop {
       match self.section {
         Section::Questions => {
+          // RFC 6762 §6: questions in received responses MUST be silently
+          // ignored regardless of answering mode.
+          if self.is_response {
+            self.section = Section::Answers;
+            continue;
+          }
           // gate question→service routing on
           // `EndpointConfig::answer_questions`.  When disabled, no
           // `ServiceEvent::Question` events fire at all, so registered
@@ -856,8 +862,7 @@ where
               continue;
             }
           };
-          let could_be_a_probe = !self.is_response
-            && reader.header().authority_count() > 0
+          let could_be_a_probe = reader.header().authority_count() > 0
             && self.src.port() == crate::constants::MDNS_PORT;
           if defence_only && !could_be_a_probe {
             self.section = Section::Answers;
@@ -939,7 +944,8 @@ where
               // of one type emitting the identical meta-PTR is benign (receivers
               // dedup the identical RR); true per-type dedup would require
               // state-aware, cross-service handling at the driver layer.
-              || is_meta_query_name(&qname)))
+              || (is_meta_query_name(&qname)
+                && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any))))
             {
               found = Some((
                 key,
@@ -994,7 +1000,8 @@ where
           // from records being withdrawn.  Skip the whole fan-out for
           // TTL=0 — whatever the cache did with it is the only correct
           // side effect.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.answer_idx = self.answer_idx.saturating_add(1);
             self.answer_service_cursor = None;
             self.answer_service_done = false;
@@ -1072,7 +1079,7 @@ where
                 if names_match_record(route.name(), &r)
                   || names_match_record(route.host(), &r)
                   || names_match_record(route.service_type(), &r)
-                  || is_meta_query_name(&r.name())
+                  || (is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr)
                 {
                   found = Some((key, ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r))));
                   break;
@@ -1238,7 +1245,7 @@ where
           // not a peer claiming the name — emitting ProbeConflict or
           // HostConflict for it would let a withdrawing peer trigger
           // our auto-rename or HostConflict surfacing.
-          if r.ttl() == 0 {
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.authority_idx = self.authority_idx.saturating_add(1);
             self.authority_service_cursor = None;
             continue;
@@ -1299,7 +1306,8 @@ where
           // TTL=0 additionals are withdrawals — already offered to the cache
           // eagerly, on the conditional terms noted in the Answer arm; do not
           // surface a ghost conflict/answer.
-          if r.ttl() == 0 {
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
             self.additional_idx = self.additional_idx.saturating_add(1);
             self.additional_service_cursor = None;
             self.additional_service_done = false;

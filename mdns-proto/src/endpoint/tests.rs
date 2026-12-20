@@ -13,18 +13,20 @@ type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<Query
 
 type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
-type TestEndp = Endpoint<
-  StdInstant,
+type CustomEndp<I> = Endpoint<
+  I,
   rand::rngs::StdRng,
-  slab::Slab<CacheEntry<StdInstant>>,
-  slab::Slab<TestSvcRoute>,
-  slab::Slab<TestQuery>,
+  slab::Slab<CacheEntry<I>>,
+  slab::Slab<ServiceRoute<I, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
+  slab::Slab<Query<I, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>>,
   slab::Slab<EndpointEventEntry>,
   slab::Slab<CollectedAnswer>,
   slab::Slab<QueryUpdate>,
   slab::Slab<Transmit>,
   slab::Slab<ServiceUpdate>,
 >;
+
+type TestEndp = CustomEndp<StdInstant>;
 
 fn build_endpoint() -> TestEndp {
   use rand::SeedableRng;
@@ -153,7 +155,7 @@ fn advance_after_encode_failure_is_a_noop_for_an_unknown_index() {
   let mut e = build_endpoint();
   let now = StdInstant::now();
   // No withdrawal item at this index → the lookup misses and it returns early.
-  e.advance_after_encode_failure(9999, now, false);
+  e.advance_after_encode_failure(9999, now, [true, true], [false, false]);
 }
 
 #[test]
@@ -9127,7 +9129,12 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
   let mut ep = build_endpoint();
   let now = StdInstant::now();
   let (h, token) = withdrawing_route(&mut ep, now);
+  let mut buf = [0u8; 1500];
 
+  let r1 = ep
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("first round due immediately");
+  assert_eq!(r1.token(), token);
   ep.note_withdrawal_result(
     token,
     now,
@@ -9143,9 +9150,16 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
 
   // The contrast that makes the rule sharp: the SAME round with no socket at all
   // on v6 writes only v6 off, because there are no peers on it to retract from.
+  let t2 = now
+    .checked_add_duration(super::WITHDRAWAL_RETRY_BACKOFF)
+    .unwrap();
+  let r2 = ep
+    .poll_withdrawal_transmit(t2, &mut buf)
+    .expect("retry round due after backoff");
+  assert_eq!(r2.token(), token);
   ep.note_withdrawal_result(
     token,
-    now,
+    t2,
     crate::transmit::FamilyAttempt::Refused { permanent: true },
     crate::transmit::FamilyAttempt::NoSocket,
   );
@@ -9163,6 +9177,7 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
 #[test]
 fn only_an_absent_socket_writes_a_goodbye_debt_off() {
   use crate::transmit::FamilyAttempt;
+  let mut buf = [0u8; 1500];
   for keep in [
     FamilyAttempt::Refused { permanent: false },
     FamilyAttempt::Refused { permanent: true },
@@ -9173,6 +9188,10 @@ fn only_an_absent_socket_writes_a_goodbye_debt_off() {
     let mut ep = build_endpoint();
     let now = StdInstant::now();
     let (h, token) = withdrawing_route(&mut ep, now);
+    let r = ep
+      .poll_withdrawal_transmit(now, &mut buf)
+      .expect("withdrawal round must be offered before confirmation");
+    assert_eq!(r.token(), token);
     ep.note_withdrawal_result(token, now, keep, keep);
     assert_eq!(
       ep.route_withdrawal_owed(h),
@@ -9194,45 +9213,54 @@ fn only_an_absent_socket_writes_a_goodbye_debt_off() {
 fn a_zero_debt_family_report_is_masked() {
   use crate::transmit::FamilyAttempt;
   let now = StdInstant::now();
+  let mut buf = [0u8; 1500];
 
   // Drain v4's debt with the rounds it owes, leaving v6 untouched.
   let mut ep = build_endpoint();
   let (h, token) = withdrawing_route(&mut ep, now);
+  let mut t = now;
   for _ in 0..super::WITHDRAWAL_SENDS {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("dual-stack withdrawal round due");
+    assert_eq!(r.token(), token);
     ep.note_withdrawal_result(
       token,
-      now,
-      FamilyAttempt::Accepted { at: now },
+      t,
+      FamilyAttempt::Accepted { at: t },
       FamilyAttempt::Refused { permanent: false },
     );
+    t = t.checked_add_duration(super::WITHDRAWAL_INTERVAL).unwrap();
   }
   assert_eq!(
     ep.route_withdrawal_owed(h),
     Some([0, super::WITHDRAWAL_SENDS]),
     "v4 paid every round it owed; v6 kept its debt"
   );
-  // The short backoff is the no-progress re-arm, and it is what every masked round
-  // below must produce: a still-failing v6 has to be retried soon rather than a
-  // full interval away, or it can miss its last chance before the anti-pin ceiling.
-  let no_progress_at = now
-    .checked_add_duration(super::WITHDRAWAL_RETRY_BACKOFF)
-    .unwrap();
 
   // Every shape a driver could invent for the withheld v4 leaves the item exactly
   // as it stands — including the write-off that would otherwise be the dangerous
   // one, and the acceptance that would otherwise re-arm at the FULL interval and
   // starve the still-failing v6 of its short-backoff retry.
   for invented in [
-    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::Accepted { at: t },
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::GateShut,
     FamilyAttempt::NoSocket,
     FamilyAttempt::NotAddressed,
     FamilyAttempt::WouldBlock,
   ] {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("v6-only withdrawal round due");
+    assert_eq!(r.token(), token);
+    assert!(!r.debt().v4_owed() && r.debt().v6_owed());
+    let no_progress_at = t
+      .checked_add_duration(super::WITHDRAWAL_RETRY_BACKOFF)
+      .unwrap();
     ep.note_withdrawal_result(
       token,
-      now,
+      t,
       invented,
       FamilyAttempt::Refused { permanent: false },
     );
@@ -9249,6 +9277,7 @@ fn a_zero_debt_family_report_is_masked() {
        would starve the family that still owes",
       invented.as_str()
     );
+    t = no_progress_at;
   }
 }
 
@@ -14853,4 +14882,1520 @@ fn debug_and_to_query_into_event() {
     tq.into_event(),
     crate::event::QueryEvent::Truncated
   ));
+}
+
+#[test]
+fn query_class_and_type_normalization_roundtrips_answers() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+
+  let src: SocketAddr = "192.0.2.40:5353".parse().unwrap();
+  let now = StdInstant::now();
+  let host = Name::try_from_str("norm.local.").unwrap();
+
+  // Both QU=false and QU=true for raw 0x8001 (-> In) and 0x80ff (-> Any).
+  for qu in [false, true] {
+    for (raw_class, expected_class) in [
+      (0x8001u16, ResourceClass::In),
+      (0x80FFu16, ResourceClass::Any),
+    ] {
+      let mut e = build_endpoint();
+      let spec = QuerySpec::new(host.clone(), ResourceType::A)
+        .with_qclass(ResourceClass::from_u16(raw_class))
+        .with_unicast_response(qu);
+      assert_eq!(spec.qclass(), expected_class);
+
+      let h = e.try_start_query(spec, now).unwrap();
+      let mut tx_buf = [0u8; 512];
+      let tx = e
+        .poll_query_transmit(h, || now, &mut tx_buf)
+        .unwrap()
+        .expect("initial question must be emitted");
+      let reader = MessageReader::try_parse(&tx_buf[..tx.size()]).unwrap();
+      let q = reader.questions().next().unwrap();
+      assert_eq!(q.mdns_class().class(), expected_class);
+      assert_eq!(q.mdns_class().high_bit(), qu);
+      e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+      // Feed both a normal IN answer and a cache-flushed IN answer.
+      for (ip, flush) in [
+        (Ipv4Addr::new(192, 0, 2, 1), false),
+        (Ipv4Addr::new(192, 0, 2, 2), true),
+      ] {
+        let mut rx_buf = [0u8; 512];
+        let mut hdr = Header::new();
+        hdr.flags_mut().set_response(true);
+        let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+          MessageBuilder::try_new(&mut rx_buf, hdr).unwrap();
+        b.push_a_answer(&host, 120, ip, flush).unwrap();
+        let n = b.finish().unwrap();
+        let evs: std::vec::Vec<_> = e
+          .handle(now, Received::new(src, &rx_buf[..n], Provenance::NotFromUs))
+          .unwrap()
+          .collect::<Result<_, _>>()
+          .unwrap();
+        assert!(
+          evs
+            .iter()
+            .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+          "normalized query must emit ToQuery for matching IN answer (flush={flush})"
+        );
+      }
+      assert_eq!(
+        e.collected_answers(h).count(),
+        2,
+        "raw class {raw_class:#06x} with qu={qu} must collect both normal and cache-flushed IN answers"
+      );
+    }
+  }
+
+  // Raw Unknown(2) normalizes to ResourceType::Ns and matches NS wire answers.
+  let mut e = build_endpoint();
+  let spec = QuerySpec::new(host.clone(), ResourceType::Unknown(2));
+  assert_eq!(spec.qtype(), ResourceType::Ns);
+  let h = e.try_start_query(spec, now).unwrap();
+  let mut tx_buf = [0u8; 512];
+  let tx = e
+    .poll_query_transmit(h, || now, &mut tx_buf)
+    .unwrap()
+    .unwrap();
+  let q = MessageReader::try_parse(&tx_buf[..tx.size()])
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap();
+  assert_eq!(q.qtype(), ResourceType::Ns);
+  e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+  // Build QR=1 response carrying one NS answer for `norm.local.`.
+  let mut pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+  pkt.extend_from_slice(b"\x04norm\x05local\x00");
+  pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  pkt.extend_from_slice(&120u32.to_be_bytes());
+  let rdata = b"\x03ns1\x05local\x00";
+  pkt.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+  pkt.extend_from_slice(rdata);
+  let evs: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h))
+  );
+  assert_eq!(e.collected_answers(h).count(), 1);
+  assert!(e.cache.contains(
+    &host,
+    ResourceType::Unknown(2),
+    ResourceClass::from_u16(0x8001)
+  ));
+  assert_eq!(
+    e.cache.count_matching(
+      &host,
+      ResourceType::Unknown(2),
+      ResourceClass::from_u16(0x8001)
+    ),
+    1
+  );
+}
+
+#[test]
+fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.41:5353".parse().unwrap();
+  let now = StdInstant::now();
+  let host = Name::try_from_str("badvers.local.").unwrap();
+  let h = e
+    .try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+    .unwrap();
+
+  // QR=1, header RCODE=0, ANCOUNT=1 (A record), ARCOUNT=1 (root OPT with
+  // extended RCODE upper byte 1 => BADVERS = 16).
+  let mut badvers = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  badvers.extend_from_slice(b"\x07badvers\x05local\x00");
+  badvers.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 9]);
+  badvers.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before_badvers = e.stats();
+  let res = e.handle(now, Received::new(src, &badvers, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadVers))
+    ),
+    "BADVERS response must be rejected with InvalidResponseCode(BadVers)"
+  );
+  assert_eq!(e.cache.len(), 0, "BADVERS response must not populate cache");
+  assert_eq!(
+    e.collected_answers(h).count(),
+    0,
+    "BADVERS response must not feed active queries"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_badvers.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_badvers.parse_errors);
+  }
+
+  // Mixed-bit extended RCODE: header low4 = 1 (FormErr) + EDNS upper8 = 1 =>
+  // BADKEY (17), not truncated FormErr (1).
+  let mut badkey = std::vec![0, 0, 0x84, 0x01, 0, 0, 0, 0, 0, 0, 0, 1];
+  badkey.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  #[cfg(feature = "stats")]
+  let before_badkey = e.stats();
+  let res = e.handle(now, Received::new(src, &badkey, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadKey))
+    ),
+    "extended RCODE 17 must be reported as BadKey, not truncated FormErr"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_badkey.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_badkey.parse_errors);
+  }
+
+  // Inert packet (OwnEcho) with nonzero header RCODE rejects without section parsing.
+  let own_err = [0u8, 0, 0x84, 0x01, 0, 0, 0, 1, 0, 0, 0, 0];
+  #[cfg(feature = "stats")]
+  let before_own_err = e.stats();
+  let res = e.handle(now, Received::new(src, &own_err, Provenance::OwnEcho));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::FormErr))
+    ),
+    "inert packet with nonzero header RCODE must drop with InvalidResponseCode without parsing sections"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_own_err.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_own_err.parse_errors);
+  }
+
+  // Malformed OPT: non-root owner name must fail with OptNonRootName and bump
+  // parse_errors (not packets_dropped).
+  let mut non_root_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 1];
+  non_root_opt.extend_from_slice(b"\x03bad\x00");
+  non_root_opt.extend_from_slice(&[0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before_non_root = e.stats();
+  let res = e.handle(now, Received::new(src, &non_root_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(crate::error::ParseError::OptNonRootName))
+    ),
+    "non-root OPT must be rejected with ParseError::OptNonRootName"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_non_root.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_non_root.packets_dropped);
+  }
+
+  // Malformed OPT: duplicate OPT in Additional must fail with DuplicateOpt.
+  let mut dup_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 2];
+  for _ in 0..2 {
+    dup_opt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  }
+  #[cfg(feature = "stats")]
+  let before_dup = e.stats();
+  let res = e.handle(now, Received::new(src, &dup_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(crate::error::ParseError::DuplicateOpt))
+    ),
+    "duplicate OPT must be rejected with ParseError::DuplicateOpt"
+  );
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_dup.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_dup.packets_dropped);
+  }
+
+  // Malformed EDNS option TLV (truncated 1-byte RDATA [0]) alongside a valid A
+  // answer must fail with ParseError::MalformedEdnsOption and leave cache clean.
+  let mut bad_edns_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_opt.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_opt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 19]);
+  bad_edns_opt.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_opt = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_opt, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::Parse(
+        crate::error::ParseError::MalformedEdnsOption(_)
+      ))
+    ),
+    "truncated EDNS option TLV must fail with MalformedEdnsOption"
+  );
+  assert_eq!(e.cache.len(), 0);
+  assert_eq!(e.collected_answers(h).count(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.parse_errors, before_bad_opt.parse_errors + 1);
+    assert_eq!(after.packets_dropped, before_bad_opt.packets_dropped);
+  }
+
+  // Unsupported EDNS version (version = 1, TTL = 0x0001_0000) must be rejected
+  // with InvalidResponseCode(BadVers) and bump packets_dropped (not parse_errors).
+  let mut bad_edns_ver = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  bad_edns_ver.extend_from_slice(b"\x07badvers\x05local\x00");
+  bad_edns_ver.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 20]);
+  bad_edns_ver.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  #[cfg(feature = "stats")]
+  let before_bad_ver = e.stats();
+  let res = e.handle(now, Received::new(src, &bad_edns_ver, Provenance::NotFromUs));
+  assert!(
+    matches!(
+      res,
+      Err(HandleError::InvalidResponseCode(ResponseCode::BadVers))
+    ),
+    "unsupported EDNS version must be rejected with BadVers"
+  );
+  assert_eq!(e.cache.len(), 0);
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(after.packets_dropped, before_bad_ver.packets_dropped + 1);
+    assert_eq!(after.parse_errors, before_bad_ver.parse_errors);
+  }
+}
+
+#[test]
+fn valid_edns_opt_is_excluded_from_cache_answers_and_routing() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.42:5353".parse().unwrap();
+  let now = StdInstant::now();
+
+  let root = Name::try_from_str(".").unwrap();
+  let root_q = e
+    .try_start_query(
+      QuerySpec::new(root.clone(), ResourceType::Any).with_qclass(ResourceClass::Any),
+      now,
+    )
+    .unwrap();
+
+  // QR=1, RCODE=0, ANCOUNT=1 (host.local. A), ARCOUNT=1 (valid root OPT with
+  // UDP size 1232 and DO=1 so raw TTL is 0x0000_8000 = 32768).
+  let mut pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  pkt.extend_from_slice(b"\x04host\x05local\x00");
+  pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 12]);
+  pkt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]);
+
+  #[cfg(feature = "stats")]
+  let before = e.stats();
+  let evs: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+
+  assert!(
+    !evs
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == root_q)),
+    "EDNS OPT must never route as a ToQuery answer"
+  );
+  assert_eq!(
+    e.collected_answers(root_q).count(),
+    0,
+    "EDNS OPT must never be collected by a root ANY/ANY query"
+  );
+  assert_eq!(
+    e.cache.len(),
+    1,
+    "only the ordinary A record may enter the cache, never the EDNS OPT"
+  );
+  assert!(e.cache.contains(
+    &Name::try_from_str("host.local.").unwrap(),
+    ResourceType::A,
+    ResourceClass::In
+  ));
+  assert!(!e.cache.contains(&root, ResourceType::Opt, ResourceClass::from_u16(1232)));
+  #[cfg(feature = "stats")]
+  {
+    let after = e.stats();
+    assert_eq!(
+      after.answers_rx,
+      before.answers_rx + 1,
+      "answers_rx must count only ordinary records, excluding OPT"
+    );
+  }
+
+  // Direct Query::handle_event also ignores OPT pseudo-RRs.
+  let reader = MessageReader::try_parse(&pkt).unwrap();
+  let opt_rr = reader.additional().next().unwrap();
+  assert_eq!(opt_rr.rtype(), ResourceType::Opt);
+  let mut direct_q = TestQuery::try_new(
+    QueryHandle::from_raw(99),
+    root,
+    ResourceType::Any,
+    ResourceClass::Any,
+    1,
+    false,
+    None,
+  );
+  direct_q.handle_event(QueryEvent::Answer(opt_rr), now);
+  assert_eq!(direct_q.collected_answers().count(), 0);
+}
+
+#[test]
+fn root_name_query_matches_literal_and_compressed_root_answers() {
+  let mut e = build_endpoint();
+  let src: SocketAddr = "192.0.2.43:5353".parse().unwrap();
+  let now = StdInstant::now();
+
+  let root_dot = Name::try_from_str(".").unwrap();
+  let root_empty = Name::try_from_str("").unwrap();
+  assert_eq!(root_dot, root_empty);
+  assert_eq!(root_dot.as_str(), "");
+
+  let h = e
+    .try_start_query(QuerySpec::new(root_dot, ResourceType::Ns), now)
+    .unwrap();
+  let mut tx_buf = [0u8; 512];
+  let tx = e
+    .poll_query_transmit(h, || now, &mut tx_buf)
+    .unwrap()
+    .unwrap();
+  let tx_q = MessageReader::try_parse(&tx_buf[..tx.size()])
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap();
+  assert!(tx_q.qname().is_root());
+  assert!(tx_q.qname().labels().next().is_none());
+  e.note_query_delivery(h, now, TransmitDelivery::ALL);
+
+  // (1) Literal root owner (0x00) NS answer.
+  let mut literal_pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+  literal_pkt.push(0x00);
+  literal_pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  literal_pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  literal_pkt.extend_from_slice(&120u32.to_be_bytes());
+  let ns1 = b"\x03ns1\x07example\x00";
+  literal_pkt.extend_from_slice(&u16::try_from(ns1.len()).unwrap().to_be_bytes());
+  literal_pkt.extend_from_slice(ns1);
+
+  let evs1: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &literal_pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs1
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+    "literal root answer must route to root query"
+  );
+
+  // (2) Compressed root owner (pointer 0xC0 0x0C to root QNAME at offset 12) NS answer.
+  let mut comp_pkt = std::vec![0, 0, 0x84, 0x00, 0, 1, 0, 1, 0, 0, 0, 0];
+  comp_pkt.extend_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x01]); // Q: . NS IN at offset 12
+  comp_pkt.extend_from_slice(&[0xC0, 0x0C]); // compressed pointer to root 0x00 at offset 12
+  comp_pkt.extend_from_slice(&2u16.to_be_bytes()); // NS
+  comp_pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+  comp_pkt.extend_from_slice(&120u32.to_be_bytes());
+  let ns2 = b"\x03ns2\x07example\x00";
+  comp_pkt.extend_from_slice(&u16::try_from(ns2.len()).unwrap().to_be_bytes());
+  comp_pkt.extend_from_slice(ns2);
+
+  let evs2: std::vec::Vec<_> = e
+    .handle(now, Received::new(src, &comp_pkt, Provenance::NotFromUs))
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap();
+  assert!(
+    evs2
+      .iter()
+      .any(|ev| matches!(ev, RouteEvent::ToQuery(tq) if tq.handle() == h)),
+    "compressed root answer must route to root query"
+  );
+  assert_eq!(
+    e.collected_answers(h).count(),
+    2,
+    "root query must collect both literal and compressed root NS answers"
+  );
+
+  // Non-root names and malformed pointer cycles must NOT match root.
+  let non_root_pkt = [
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header QDCOUNT=1
+    1, b'a', 0, 0, 1, 0, 1, // Q: a. A IN
+  ];
+  let non_root = MessageReader::try_parse(&non_root_pkt)
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap()
+    .qname();
+  assert!(!names_match_str("", &non_root));
+  assert!(!names_match_str(".", &non_root));
+
+  let cyclic_pkt = [
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, // header QDCOUNT=1
+    0xC0, 0x0C, 0, 1, 0, 1, // QNAME is self-referential pointer to offset 12
+  ];
+  let cyclic = MessageReader::try_parse(&cyclic_pkt)
+    .unwrap()
+    .questions()
+    .next()
+    .unwrap()
+    .qname();
+  assert!(!names_match_str("", &cyclic));
+  assert!(!names_match_str(".", &cyclic));
+}
+
+#[test]
+fn qr1_response_questions_are_ignored_in_all_answering_mode() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let other = Name::try_from_str("other.local.").unwrap();
+  let mut buf = [0u8; 512];
+  let mut hdr = Header::new();
+  hdr.flags_mut().set_response(true);
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, hdr).unwrap();
+  b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  b.push_a_answer(&other, 120, Ipv4Addr::new(192, 0, 2, 51), false)
+    .unwrap();
+  let n = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.52:5353".parse().unwrap();
+  let events: std::vec::Vec<_> =
+    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::NotFromUs))
+      .into_iter()
+      .map(Result::unwrap)
+      .collect();
+  assert!(
+    !events
+      .iter()
+      .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question())),
+    "RFC 6762 §6: questions in QR=1 responses must be ignored"
+  );
+  assert!(
+    e.cache.contains(&other, ResourceType::A, ResourceClass::In),
+    "answers in the same QR=1 response must still be observed"
+  );
+}
+
+#[test]
+fn dual_stack_differing_subtype_goodbyes_emit_tailored_per_family_payloads() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+  let sub_b = recs.subtype_names()[1].clone();
+
+  // IPv4 advertised ALL subtypes; IPv6 advertised ONLY `_a` (e.g. truncated
+  // legacy reply before IPv6 full announce succeeded).
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned.clone(), v6_owned.clone()];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs.clone(),
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll #1 at t0: tailored IPv4-only goodbye containing BOTH `_a` and `_b`.
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 tailored goodbye must be emitted first");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  let o1: std::vec::Vec<_> = r1
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o1.len(), 2);
+  assert!(o1.iter().any(|n| n.same_owner(&sub_a)));
+  assert!(o1.iter().any(|n| n.same_owner(&sub_b)));
+
+  // Confirm IPv4 Sent (even if caller passes Sent for v6 too, v6 was NOT
+  // offered tx1 so v6 debt MUST remain untouched at 3!).
+  e.note_withdrawal_sends(
+    tx1.token(),
+    t0,
+    WithdrawalSend::Sent,
+    WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 3]));
+
+  // Poll #2 at the SAME t0: tailored IPv6-only goodbye containing ONLY `_a`
+  // (never over-withdrawing `_b` on IPv6!).
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 tailored goodbye must immediately follow at t0");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let o2: std::vec::Vec<_> = r2
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o2.len(), 1);
+  assert!(o2[0].same_owner(&sub_a));
+
+  // Confirm IPv6 Sent -> v6 debt decrements 3 -> 2 while v4 stays at 2.
+  e.note_withdrawal_sends(
+    tx2.token(),
+    t0,
+    WithdrawalSend::Sent,
+    WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 2]));
+  assert!(e.poll_withdrawal_transmit(t0, &mut buf).is_none());
+
+  // Reclaim-cancel: a replacement announcing `inst` with subtype `_a` retires
+  // IPv6's debt completely (`_a` superseded -> owed[v6] = 0) while IPv4 still
+  // owes `_b` alone.
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl_h = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  e.note_service_announced_for_test(repl_h, true, &[], &[]);
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 0]));
+
+  let t1 = t0 + core::time::Duration::from_secs(1);
+  let tx3 = e
+    .poll_withdrawal_transmit(t1, &mut buf)
+    .expect("v4 must still retract remaining `_b`");
+  assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
+  let r3 = MessageReader::try_parse(&buf[..tx3.len()]).unwrap();
+  let o3: std::vec::Vec<_> = r3
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o3.len(), 1);
+  assert!(o3[0].same_owner(&sub_b));
+}
+
+#[test]
+fn reclaim_between_poll_and_confirm_does_not_transfer_writeoff_to_unoffered_family() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+  let sub_b = recs.subtype_names()[1].clone();
+
+  // IPv4 advertised only `_a`; IPv6 advertised both `_a` and `_b`.
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll #1 offers an IPv4-only tailored datagram (`_a`).
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 tailored goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+
+  // Before tx1 is confirmed, a replacement announcing `_a` reclaims IPv4's
+  // entire remaining exposure, clearing IPv4's debt and offered bit while IPv6
+  // still owes `_b`.
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl_h = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  e.note_service_announced_for_test(repl_h, true, &[], &[]);
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::WITHDRAWAL_SENDS])
+  );
+
+  // Confirming the invalidated IPv4 offer with a NoSocket placeholder on the
+  // unoffered IPv6 family must be a no-op and preserve IPv6's debt.
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::WITHDRAWAL_SENDS]),
+    "an invalidated offer must never transfer an unoffered NoSocket write-off to IPv6"
+  );
+
+  // Poll #2 immediately emits IPv6's tailored goodbye for `_b`.
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 goodbye for _b must remain scheduled");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let o2: std::vec::Vec<_> = r2
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o2.len(), 1);
+  assert!(o2[0].same_owner(&sub_b));
+
+  // Confirm IPv6 once, then verify a duplicate confirmation is a no-op.
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t0 },
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::WITHDRAWAL_SENDS - 1])
+  );
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::WITHDRAWAL_SENDS - 1]),
+    "duplicate confirmation must not modify remaining debt"
+  );
+}
+
+#[test]
+fn non_advancing_retry_does_not_starve_other_family() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+  use rand::SeedableRng;
+
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+  struct BoundedMs(u64);
+
+  impl crate::Instant for BoundedMs {
+    fn checked_add_duration(self, dur: core::time::Duration) -> Option<Self> {
+      let ms = u64::try_from(dur.as_millis()).ok()?;
+      let next = self.0.checked_add(ms)?;
+      (next <= 2_500).then_some(Self(next))
+    }
+
+    fn checked_duration_since(self, earlier: Self) -> Option<core::time::Duration> {
+      self
+        .0
+        .checked_sub(earlier.0)
+        .map(core::time::Duration::from_millis)
+    }
+  }
+
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+  struct CoarseSecs(u64);
+
+  impl crate::Instant for CoarseSecs {
+    fn checked_add_duration(self, dur: core::time::Duration) -> Option<Self> {
+      self.0.checked_add(dur.as_secs()).map(Self)
+    }
+
+    fn checked_duration_since(self, earlier: Self) -> Option<core::time::Duration> {
+      self
+        .0
+        .checked_sub(earlier.0)
+        .map(core::time::Duration::from_secs)
+    }
+  }
+
+  fn make_handoff() -> (Name, RenameGoodbyeHandoff) {
+    let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+    let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+    let host = Name::try_from_str("h.local.").unwrap();
+    let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+    recs.add_subtype("_a").unwrap();
+    recs.add_subtype("_b").unwrap();
+    let sub_a = recs.subtype_names()[0].clone();
+    let v4_owned = EmittedRecords::with_emitted_subtypes(
+      false,
+      false,
+      false,
+      std::vec::Vec::new(),
+      std::vec::Vec::new(),
+      EmittedSubtypes::All,
+      false,
+    );
+    let v6_owned = EmittedRecords::with_emitted_subtypes(
+      false,
+      false,
+      false,
+      std::vec::Vec::new(),
+      std::vec::Vec::new(),
+      EmittedSubtypes::Subset(std::vec![sub_a]),
+      false,
+    );
+    let owned = [v4_owned, v6_owned];
+    (
+      inst,
+      RenameGoodbyeHandoff {
+        records: recs,
+        owned: owned.clone(),
+        multicast: owned,
+      },
+    )
+  }
+
+  // Case 1: bounded millisecond clock with 10 ms before its maximum (2500 ms).
+  // The 20 ms retry backoff overflows, while the 2500 ms ceiling is representable.
+  let mut ep_bounded: CustomEndp<BoundedMs> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([99u8; 32]),
+  );
+  let (inst, handoff) = make_handoff();
+  ep_bounded.enqueue_rename_withdrawal(handoff, BoundedMs(500), false);
+  let mut buf = [0u8; 1500];
+  let now = BoundedMs(2_490);
+  let tx1 = ep_bounded
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("v4 due at 2490 ms");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  ep_bounded.note_withdrawal_result(
+    tx1.token(),
+    now,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::NoSocket,
+  );
+
+  // Immediately polling again at the same instant must select IPv6 rather than
+  // repeating the blocked IPv4 datagram.
+  let tx2 = ep_bounded
+    .poll_withdrawal_transmit(now, &mut buf)
+    .expect("v6 must be selected at 2490 ms once v4 backs off to ceiling");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  ep_bounded.note_withdrawal_result(
+    tx2.token(),
+    now,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: now },
+  );
+  assert_eq!(
+    ep_bounded.detached_withdrawal_owed_for(&inst),
+    Some([super::WITHDRAWAL_SENDS, super::WITHDRAWAL_SENDS - 1])
+  );
+  assert!(ep_bounded.poll_withdrawal_transmit(now, &mut buf).is_none());
+
+  // At the ceiling (2500 ms), IPv4 still gets its final ceiling attempt.
+  let tx3 = ep_bounded
+    .poll_withdrawal_transmit(BoundedMs(2_500), &mut buf)
+    .expect("v4 must still get its final attempt at ceiling");
+  assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
+
+  // Case 2: coarse 1-second clock where adding 20 ms returns the same instant.
+  let mut ep_coarse: CustomEndp<CoarseSecs> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([99u8; 32]),
+  );
+  let (_, handoff2) = make_handoff();
+  let t0 = CoarseSecs(0);
+  ep_coarse.enqueue_rename_withdrawal(handoff2, t0, false);
+  let c1 = ep_coarse
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 due at t0");
+  assert!(c1.debt().v4_owed() && !c1.debt().v6_owed());
+  ep_coarse.note_withdrawal_result(
+    c1.token(),
+    t0,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::NoSocket,
+  );
+  let c2 = ep_coarse
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 must be selected at t0 on a coarse clock");
+  assert!(!c2.debt().v4_owed() && c2.debt().v6_owed());
+}
+
+#[test]
+fn zero_debt_withdrawal_exposes_immediate_deadline() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut ep = build_endpoint();
+  let t0 = StdInstant::now();
+  let recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    Name::try_from_str("Unadvertised._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  let h = ep.try_register_service(ServiceSpec::new(recs), t0).unwrap();
+  ep.unregister_service(h, t0);
+  assert_eq!(
+    ep.next_withdrawal_deadline(),
+    Some(t0),
+    "an unadvertised zero-debt withdrawal must wake immediately for drain"
+  );
+  assert_eq!(ep.poll_timeout(), Some(t0));
+
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  ep.drain_completed_withdrawals(t0, &mut done);
+  assert_eq!(done, std::vec![h]);
+  assert_eq!(ep.next_withdrawal_deadline(), None);
+
+  // Also verify a fully-paid withdrawal exposes an immediate deadline before
+  // drain_completed_withdrawals is invoked.
+  let (h2, token) = withdrawing_route(&mut ep, t0);
+  let mut buf = [0u8; 1500];
+  let mut t = t0;
+  for i in 0..super::WITHDRAWAL_SENDS {
+    let r = ep
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("withdrawal round due");
+    assert_eq!(r.token(), token);
+    ep.note_withdrawal_result(
+      token,
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::Accepted { at: t },
+    );
+    if i + 1 < super::WITHDRAWAL_SENDS {
+      t = t.checked_add_duration(super::WITHDRAWAL_INTERVAL).unwrap();
+    }
+  }
+  assert_eq!(ep.route_withdrawal_owed(h2), Some([0, 0]));
+  assert_eq!(
+    ep.next_withdrawal_deadline(),
+    Some(t),
+    "a newly settled zero-debt withdrawal must wake immediately rather than after another interval"
+  );
+}
+
+#[test]
+fn late_confirmation_crossing_ceiling_still_allows_one_final_attempt() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut ep = build_endpoint();
+  let t0 = StdInstant::now();
+  let (h, token) = withdrawing_route(&mut ep, t0);
+  let mut buf = [0u8; 1500];
+
+  // Poll 10 ms before the 2 s ceiling (non-final poll).
+  let t_pre = t0
+    .checked_add_duration(super::WITHDRAWAL_CEILING - core::time::Duration::from_millis(10))
+    .unwrap();
+  let pre = ep
+    .poll_withdrawal_transmit(t_pre, &mut buf)
+    .expect("pre-ceiling poll must be emitted");
+  assert_eq!(pre.token(), token);
+
+  // Confirm 1 ms AFTER the ceiling with WouldBlock (late confirmation).
+  let t_late = t0
+    .checked_add_duration(super::WITHDRAWAL_CEILING + core::time::Duration::from_millis(1))
+    .unwrap();
+  ep.note_withdrawal_result(
+    token,
+    t_late,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+
+  // The pre-ceiling poll was NOT the ceiling attempt: drain must hold the
+  // route until one actual ceiling attempt is emitted.
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert!(
+    done.is_empty(),
+    "a late confirmation of a pre-ceiling poll must not consume the final ceiling attempt"
+  );
+
+  // Exactly one final ceiling attempt is emitted at t_late.
+  let final_tx = ep
+    .poll_withdrawal_transmit(t_late, &mut buf)
+    .expect("owed families must still get one final ceiling attempt");
+  assert_eq!(final_tx.token(), token);
+  assert!(final_tx.debt().v4_owed() && final_tx.debt().v6_owed());
+  assert!(
+    ep.poll_withdrawal_transmit(t_late, &mut buf).is_none(),
+    "final ceiling attempt must fire at most once"
+  );
+
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert_eq!(done, std::vec![h]);
+}
+
+#[test]
+fn ipv4_only_sibling_does_not_cancel_ipv6_host_address_goodbye() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared.local.").unwrap();
+  let shared_ip = Ipv4Addr::new(10, 0, 0, 9);
+
+  let mut recs1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S1._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs1.add_a(shared_ip);
+  let s1 = e
+    .try_register_service(ServiceSpec::new(recs1.clone()), t0)
+    .unwrap();
+
+  let mut recs2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs2.add_a(shared_ip);
+  let s2 = e
+    .try_register_service(ServiceSpec::new(recs2), t0)
+    .unwrap();
+
+  // Drive sibling S2 to announce ONLY over IPv4 (no IPv6 socket).
+  let mut t = t0;
+  let mut buf = [0u8; 1500];
+  for _ in 0..32 {
+    e.handle_service_timeout(s2, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(s2, t, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        s2,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+    }
+    if !e.sibling_retained_addrs_by_family(s1)[0].is_empty() {
+      break;
+    }
+    t = e.poll_service_timeout(s2).expect("s2 scheduled").max(t);
+  }
+  assert_eq!(
+    e.sibling_retained_addrs_by_family(s1),
+    [
+      std::vec![core::net::IpAddr::V4(shared_ip)],
+      std::vec::Vec::new(),
+    ],
+    "IPv4-only sibling must retain the shared host address on IPv4 only"
+  );
+
+  // S1 advertised instance + host A over IPv4, and ONLY host A over IPv6
+  // (e.g. after renaming and announcing the new instance only over IPv4).
+  let v4_owned = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let v6_owned = EmittedRecords::new(
+    false,
+    false,
+    false,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let snap = WithdrawalSnapshot::announced(recs1, [v4_owned, v6_owned]);
+  e.begin_withdrawal(s1, snap, t);
+
+  // Poll #1: tailored IPv4-only goodbye carrying instance records while
+  // RETAINING `shared_ip` (owned on IPv4 by live sibling S2).
+  let tx1 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v4 goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(
+    !r1.answers().any(|r| r.rtype() == ResourceType::A),
+    "v4 goodbye must retain the host A record still advertised by S2 on IPv4"
+  );
+  e.note_withdrawal_result(
+    tx1.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.route_withdrawal_owed(s1),
+    Some([super::WITHDRAWAL_SENDS - 1, super::WITHDRAWAL_SENDS]),
+    "IPv6 debt must stay intact because S2 never advertised shared_ip on IPv6"
+  );
+
+  // Poll #2 at the SAME instant: tailored IPv6-only goodbye withdrawing
+  // `shared_ip` with TTL=0 on IPv6.
+  let tx2 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v6 goodbye must immediately retract shared_ip on IPv6");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let withdrawn_a: std::vec::Vec<_> = r2
+    .answers()
+    .filter_map(|r| match r.rdata_view() {
+      Ok(crate::wire::Rdata::A(a)) => {
+        assert_eq!(r.ttl(), 0);
+        assert!(names_match(&host, &r.name()));
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    withdrawn_a,
+    std::vec![shared_ip],
+    "IPv6 goodbye must still emit TTL=0 A record when sibling advertised it only on IPv4"
+  );
+}
+
+#[test]
+fn partial_sibling_retention_clears_cache_flush_on_withdrawn_host_address() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared.local.").unwrap();
+  let x = Ipv4Addr::new(10, 0, 0, 1);
+  let y = Ipv4Addr::new(10, 0, 0, 2);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("A._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(x);
+  recs_a.add_a(y);
+  let ha = e
+    .try_register_service(ServiceSpec::new(recs_a.clone()), t0)
+    .unwrap();
+
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("B._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs_b.add_a(x);
+  recs_b.add_a(y);
+  let hb = e
+    .try_register_service(ServiceSpec::new(recs_b.clone()), t0)
+    .unwrap();
+
+  // Sibling B confirmed-advertised X on both families and Y on IPv4 only.
+  {
+    let (_, route_b) = e
+      .services
+      .iter_mut()
+      .find(|(_, r)| r.handle() == hb)
+      .unwrap();
+    route_b.advertised_a = [std::vec![x, y], std::vec![x]];
+  }
+
+  // Service A advertised both X and Y on both families, then withdraws.
+  let a_both = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x, y],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    ha,
+    WithdrawalSnapshot::announced(recs_a, [a_both.clone(), a_both]),
+    t0,
+  );
+
+  // Poll #1: IPv4 goodbye omits both X and Y (B retains both on IPv4).
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(!r1.answers().any(|r| r.rtype() == ResourceType::A));
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Poll #2: IPv6 goodbye withdraws ONLY Y with cache-flush CLEARED so a
+  // receiver applying RFC 6762 §10.2 does not evict B's retained X.
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 goodbye due");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let mut saw_y = false;
+  for rr in r2.answers() {
+    if rr.rtype() == ResourceType::A {
+      assert_eq!(rr.ttl(), 0);
+      assert!(
+        !rr.mdns_class().high_bit(),
+        "partial host A goodbye must clear cache-flush so sibling's retained X survives §10.2"
+      );
+      let Ok(crate::wire::Rdata::A(a)) = rr.rdata_view() else {
+        panic!("expected A rdata");
+      };
+      assert_eq!(a.addr(), y);
+      saw_y = true;
+    }
+  }
+  assert!(saw_y, "IPv6 goodbye must withdraw Y");
+
+  // Once B also begins withdrawing (no live sibling remains on IPv6), B's IPv6
+  // goodbye for X sets cache-flush again as the complete remaining RRset.
+  let b_v4 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x, y],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let b_v6 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![x],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(hb, WithdrawalSnapshot::announced(recs_b, [b_v4, b_v6]), t0);
+  e.note_withdrawal_result(
+    tx2.token(),
+    t0,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t0 },
+  );
+  // Drain B's v4 then v6 goodbye at t0.
+  let b_tx1 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    b_tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+  let b_tx2 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(!b_tx2.debt().v4_owed() && b_tx2.debt().v6_owed());
+  let br2 = MessageReader::try_parse(&buf[..b_tx2.len()]).unwrap();
+  let mut saw_b_x_flushed = false;
+  for rr in br2.answers() {
+    if rr.rtype() == ResourceType::A {
+      assert_eq!(rr.ttl(), 0);
+      assert!(rr.mdns_class().high_bit());
+      if let Ok(crate::wire::Rdata::A(a)) = rr.rdata_view()
+        && a.addr() == x
+      {
+        saw_b_x_flushed = true;
+      }
+    }
+  }
+  assert!(saw_b_x_flushed, "final sibling withdrawal must retract X");
+}
+
+#[test]
+fn persistent_ipv4_wouldblock_with_25ms_polls_does_not_starve_ipv6_goodbye() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a]),
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll ONCE every 25 ms with IPv4 persistently returning WouldBlock (20 ms
+  // backoff) while IPv6 accepts. IPv6 must complete its entire 3-round budget
+  // well before the 2 s ceiling.
+  let mut buf = [0u8; 1500];
+  let ceiling = t0.checked_add_duration(super::WITHDRAWAL_CEILING).unwrap();
+  let mut t = t0;
+  let mut v6_completed_at: Option<StdInstant> = None;
+  for _ in 0..80 {
+    if t >= ceiling {
+      break;
+    }
+    if let Some(tx) = e.poll_withdrawal_transmit(t, &mut buf) {
+      let v4_res = if tx.debt().v4_owed() {
+        FamilyAttempt::WouldBlock
+      } else {
+        FamilyAttempt::NoSocket
+      };
+      let v6_res = if tx.debt().v6_owed() {
+        FamilyAttempt::Accepted { at: t }
+      } else {
+        FamilyAttempt::NoSocket
+      };
+      e.note_withdrawal_result(tx.token(), t, v4_res, v6_res);
+    }
+    if e.detached_withdrawal_owed_for(&inst) == Some([super::WITHDRAWAL_SENDS, 0]) {
+      v6_completed_at = Some(t);
+      break;
+    }
+    t = t
+      .checked_add_duration(core::time::Duration::from_millis(25))
+      .unwrap();
+  }
+  assert!(
+    v6_completed_at.is_some_and(|done| done < ceiling),
+    "IPv6 must finish its full goodbye budget before the ceiling despite 25 ms IPv4 WouldBlock retries"
+  );
+}
+
+#[test]
+fn mixed_all_and_subset_duplicate_subtypes_fit_in_512b_goodbye() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("dup._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  for _ in 0..40 {
+    recs.add_subtype("_a").unwrap();
+  }
+  let sub_a = recs.subtype_names()[0].clone();
+
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned, v6_owned];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // With 40 duplicate configured subtypes, deduplication inside write_goodbye
+  // must keep the shared dual-stack goodbye well inside a 512-byte buffer.
+  let mut buf = [0u8; 512];
+  let tx = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("deduplicated All/Subset goodbye must fit in 512 bytes");
+  assert!(tx.debt().v4_owed() && tx.debt().v6_owed());
+  let r = MessageReader::try_parse(&buf[..tx.len()]).unwrap();
+  let owners: std::vec::Vec<_> = r
+    .answers()
+    .map(|rr| {
+      assert_eq!(rr.ttl(), 0);
+      Name::from_wire_labels(rr.name().labels()).unwrap()
+    })
+    .collect();
+  assert_eq!(owners.len(), 1);
+  assert!(owners[0].same_owner(&sub_a));
+}
+
+#[test]
+fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  let mut e = build_endpoint();
+  let now = StdInstant::now();
+  let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+
+  let non_owner_recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    Name::try_from_str("Normal._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("normal.local.").unwrap(),
+    631,
+    120,
+  );
+  let _non_owner = e
+    .try_register_service(ServiceSpec::new(non_owner_recs), now)
+    .unwrap();
+
+  let mut overlap_recs = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("Overlap._http._tcp.local.").unwrap(),
+    meta.clone(),
+    80,
+    120,
+  );
+  overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, 42));
+  let overlap = e
+    .try_register_service(ServiceSpec::new(overlap_recs), now)
+    .unwrap();
+
+  let mut pkt = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt, Header::new().with_id(0x42).with_flags(Flags::new()))
+      .unwrap();
+  b.push_question(&meta, ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let len = b.finish().unwrap();
+
+  let src: SocketAddr = "192.0.2.5:40000".parse().unwrap();
+  let events = route_events(&mut e, now, Received::new(src, &pkt[..len], Provenance::Unknown));
+  let dispatched: std::vec::Vec<_> = events
+    .iter()
+    .filter_map(|ev| match ev {
+      Ok(TestRoute::ToService(d)) if d.kind == DispatchedKind::Question => Some(d.handle),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    dispatched,
+    std::vec![overlap],
+    "A/IN query for _services._dns-sd._udp.local. must route only to the service owning that host"
+  );
 }

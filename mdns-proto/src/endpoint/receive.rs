@@ -150,13 +150,7 @@ where
       self.stats.packets_dropped(1);
       return Err(HandleError::InvalidOpcode(header.flags().opcode()));
     }
-    if header.flags().response_code() != ResponseCode::NoError {
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      self.stats.packets_dropped(1);
-      return Err(HandleError::InvalidResponseCode(
-        header.flags().response_code(),
-      ));
-    }
+    let header_rcode = header.flags().response_code();
     let is_response = header.flags().is_response();
     // Self-loopback detection. The AUTHORITATIVE per-Endpoint self signal is the
     // caller's [`Provenance`]. The driver computes it by content-matching the
@@ -232,6 +226,9 @@ where
       // received datagram; skip section parsing entirely for inert packets.
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       self.stats.packets_dropped(1);
+      if header_rcode != ResponseCode::NoError {
+        return Err(HandleError::InvalidResponseCode(header_rcode));
+      }
       self.datagram_seq = self.datagram_seq.wrapping_add(1);
       return Ok(RouteEvents {
         src,
@@ -273,6 +270,57 @@ where
       self.stats.parse_errors(1);
       HandleError::Parse(e)
     })?;
+    // RFC 6891 §6.1.1-§6.1.3: validate EDNS0 OPT placement, EDNS version,
+    // option TLV framing, and the full 12-bit extended RCODE before applying
+    // any observation or routing effects. Placement and option-TLV violations
+    // are parse errors; unsupported EDNS versions and nonzero extended codes
+    // (e.g. BADVERS, BADKEY) are whole-datagram drops, keeping `parse_errors`
+    // and `packets_dropped` mutually exclusive per datagram.
+    let extended_rcode = match reader.edns() {
+      Ok(Some(opt)) => {
+        let rcode = ResponseCode::from_parts(header_rcode.header_low4(), opt.extended_rcode_upper());
+        if opt.version() != 0 {
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+          self.stats.packets_dropped(1);
+          return Err(HandleError::InvalidResponseCode(
+            if rcode != ResponseCode::NoError {
+              rcode
+            } else {
+              ResponseCode::BadVers
+            },
+          ));
+        }
+        for option in opt.options() {
+          if let Err(e) = option {
+            warn!(
+              target: "mdns_proto::endpoint",
+              src = %src,
+              "handle: failed to parse incoming EDNS OPT option"
+            );
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+            self.stats.parse_errors(1);
+            return Err(HandleError::Parse(e));
+          }
+        }
+        rcode
+      }
+      Ok(None) => header_rcode,
+      Err(e) => {
+        warn!(
+          target: "mdns_proto::endpoint",
+          src = %src,
+          "handle: failed to validate incoming EDNS OPT record"
+        );
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        self.stats.parse_errors(1);
+        return Err(HandleError::Parse(e));
+      }
+    };
+    if extended_rcode != ResponseCode::NoError {
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      self.stats.packets_dropped(1);
+      return Err(HandleError::InvalidResponseCode(extended_rcode));
+    }
     // + cache population: walk the answer section ONCE, eagerly
     // applying side effects so that dropping the returned `RouteEvents`
     // iterator early cannot lose state:
@@ -323,6 +371,13 @@ where
       // additionals are skipped below by the same is_response gates as QR=0
       // answers — additionals are never known-answer hints.)
       for r in reader.answers().chain(reader.additional()) {
+        // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR whose CLASS
+        // encodes UDP payload size and whose TTL encodes extended
+        // RCODE/version/flags. Consume OPT exclusively through `MessageReader`'s
+        // EDNS accessors, never as an answer or cached RR.
+        if r.rtype() == ResourceType::Opt {
+          continue;
+        }
 
         // eager query state update.  Apply this answer to every
         // matching owned Query in a single mutable pass.  iter_mut is
@@ -571,7 +626,29 @@ where
       self
         .withdrawals
         .iter()
-        .map(|(_, w)| w.next_at.min(w.ceiling_at))
+        .map(|(_, w)| {
+          let [o4, o6] = w.owed;
+          let [n4, n6] = w.next_at;
+          let [f4, f6] = w.final_attempt;
+          if o4 == 0 && o6 == 0 {
+            // Already complete (never-announced, sibling-retained-only, or
+            // fully paid): expose an immediate deadline so a deadline-driven
+            // caller drains and releases the route without waiting for the
+            // anti-pin ceiling.
+            return n4.min(n6).min(w.ceiling_at);
+          }
+          let mut earliest: Option<I> = None;
+          for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
+            if owed > 0 && !done_final {
+              let cand = next.min(w.ceiling_at);
+              earliest = Some(match earliest {
+                Some(prev) if prev <= cand => prev,
+                _ => cand,
+              });
+            }
+          }
+          earliest.unwrap_or(w.ceiling_at)
+        })
         .min()
     }
 

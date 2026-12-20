@@ -161,10 +161,10 @@ fn bare_builder_roundtrips_all_record_types() {
     .unwrap();
 
   // Checkpoint + rollback discards speculative record cleanly.
-  let cp = b.checkpoint();
-  b.push_nsec_additional_str("discard.local.", 120, &[ResourceType::A], true)
+  let mut cp = b.checkpoint();
+  cp.push_nsec_additional_str("discard.local.", 120, &[ResourceType::A], true)
     .unwrap();
-  b.restore(cp);
+  cp.rollback();
 
   b.push_nsec_additional_str(
     "host.local.",
@@ -610,4 +610,122 @@ fn header_accessor_dotted_edge_cases_and_wire_name_fast_path() {
     Name::from_wire_labels(q.qname().labels()).as_ref(),
     Some(&plain)
   );
+}
+
+#[test]
+fn checkpoint_and_scope_commit_rollback_and_nested_accessors() {
+  let mut buf = [0u8; 256];
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  assert!(b.is_empty());
+  assert_eq!(b.len(), HEADER_SIZE);
+  assert_eq!(b.remaining(), 256 - HEADER_SIZE);
+
+  // Explicit checkpoint accessors + nested checkpoint + commit.
+  {
+    let mut cp = b.checkpoint();
+    assert!(cp.is_empty());
+    assert_eq!(cp.len(), HEADER_SIZE);
+    assert_eq!(cp.remaining(), 256 - HEADER_SIZE);
+    cp.header_mut().set_id(0x1111);
+    assert_eq!(cp.header().id(), 0x1111);
+    cp.push_question_str("keep.local.", ResourceType::A, ResourceClass::In, false)
+      .unwrap();
+    assert!(!cp.is_empty());
+
+    // Nested checkpoint rolled back via implicit drop.
+    {
+      let mut inner = cp.checkpoint();
+      inner
+        .push_question_str("drop.local.", ResourceType::A, ResourceClass::In, false)
+        .unwrap();
+      assert_eq!(inner.header().question_count(), 2);
+    }
+    assert_eq!(cp.header().question_count(), 1);
+
+    // Nested try_with_checkpoint error rolls back cleanly.
+    let err: Result<(), EncodeError> = cp.try_with_checkpoint(|scope| {
+      scope.push_question_str("bad..name.", ResourceType::A, ResourceClass::In, false)
+    });
+    assert!(err.is_err());
+    assert_eq!(cp.header().question_count(), 1);
+    cp.commit();
+  }
+  assert_eq!(b.header().id(), 0x1111);
+  assert_eq!(b.header().question_count(), 1);
+
+  // BuilderScope accessors + nested checkpoint + nested try_with_checkpoint.
+  b.try_with_checkpoint(|scope| -> Result<(), EncodeError> {
+    assert!(!scope.is_empty());
+    assert!(scope.len() > HEADER_SIZE);
+    assert!(scope.remaining() < 256 - HEADER_SIZE);
+    scope.header_mut().set_id(0x2222);
+    assert_eq!(scope.header().id(), 0x2222);
+    scope.push_a_answer_str("keep.local.", 120, core::net::Ipv4Addr::LOCALHOST, true)?;
+    let mut nested = scope.checkpoint();
+    nested.push_a_answer_str("rolled.local.", 120, core::net::Ipv4Addr::LOCALHOST, true)?;
+    nested.rollback();
+    let _: Result<(), ()> = scope.try_with_checkpoint(|inner| {
+      inner.header_mut().set_id(0x3333);
+      Err(())
+    });
+    assert_eq!(scope.header().id(), 0x2222);
+    Ok(())
+  })
+  .unwrap();
+
+  let n = b.finish().unwrap();
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().id(), 0x2222);
+  assert_eq!(reader.header().question_count(), 1);
+  assert_eq!(reader.header().answer_count(), 1);
+}
+
+#[test]
+fn failed_push_rolls_back_and_pointer_chain_stays_within_hop_limit() {
+  // Failed push in tight buffer rolls back cleanly so a smaller retry succeeds.
+  let mut tiny = [0u8; 20];
+  let mut bt: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut tiny, Header::new()).unwrap();
+  assert!(matches!(
+    bt.push_question_str("abcdefgh", ResourceType::A, ResourceClass::In, false),
+    Err(EncodeError::BufferTooSmall(_))
+  ));
+  assert!(bt.is_empty());
+  bt.push_question_str("a", ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let nt = bt.finish().unwrap();
+  let rt = MessageReader::try_parse(&tiny[..nt]).unwrap();
+  assert_eq!(rt.header().question_count(), 1);
+  assert_labels(rt.questions().next().unwrap().qname(), &[b"a"]);
+
+  // 34 successively longer names x, x.x, ..., x^34 must stay within MAX_POINTER_HOPS.
+  let mut buf = [0u8; 640];
+  let mut b: MessageBuilder<'_, 64> = MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
+  let mut name_buf = [0u8; 68];
+  for depth in 1..=34usize {
+    let mut len = 0usize;
+    for idx in 0..depth {
+      if idx > 0 {
+        name_buf[len] = b'.';
+        len += 1;
+      }
+      name_buf[len] = b'x';
+      len += 1;
+    }
+    let name = core::str::from_utf8(&name_buf[..len]).unwrap();
+    b.push_question_str(name, ResourceType::A, ResourceClass::In, false)
+      .unwrap();
+  }
+  let n = b.finish().unwrap();
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert_eq!(reader.header().question_count(), 34);
+  for (idx, q) in reader.questions().enumerate() {
+    let mut count = 0usize;
+    for lbl in q.qname().labels() {
+      assert_eq!(lbl.unwrap(), b"x");
+      count += 1;
+    }
+    assert_eq!(count, idx + 1);
+  }
 }

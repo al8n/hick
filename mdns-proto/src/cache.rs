@@ -6,7 +6,7 @@ use crate::{
   Instant, Name, Pool,
   backend::RdataBuf,
   trace::*,
-  wire::{ResourceClass, ResourceType},
+  wire::{MdnsClass, ResourceClass, ResourceType},
 };
 
 /// One cached resource record.
@@ -444,6 +444,13 @@ where
     if self.max_entries == 0 {
       return Ok(None);
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR, never a
+    // cacheable DNS resource record.
+    if rtype == ResourceType::Opt {
+      return Ok(None);
+    }
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let rdata: RdataBuf = rdata.into();
     match self.lookup_or_update(
       name.as_str(),
@@ -481,6 +488,13 @@ where
     if self.max_entries == 0 {
       return Ok(None);
     }
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    // RFC 6891 §6.1.1: OPT is a message-level EDNS0 pseudo-RR, never a
+    // cacheable DNS resource record.
+    if rtype == ResourceType::Opt {
+      return Ok(None);
+    }
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {
       LookupOutcome::Done(res) => Ok(res),
       LookupOutcome::Insert { hash, expires_at } => {
@@ -768,6 +782,8 @@ where
   /// Look up whether the cache contains a record matching
   /// `(name, rtype, rclass)`.  class is part of the cache key.
   pub fn contains(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> bool {
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let hash = hash_key(name.as_str(), rtype, rclass);
     self
       .index
@@ -786,6 +802,8 @@ where
   /// check cannot tell you whether the full RRSet landed.  Use this for
   /// RRSet-coherency checks.
   pub fn count_matching(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> usize {
+    let rtype = ResourceType::from_u16(rtype.to_u16());
+    let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     let hash = hash_key(name.as_str(), rtype, rclass);
     let mut count = 0usize;
     self.index.for_each_key(hash, |key| {

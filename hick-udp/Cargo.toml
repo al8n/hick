@@ -2,7 +2,7 @@
 name = "hick-udp"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Sync multicast UDP helpers + interface enumeration for mDNS. Cross-platform shim used by the async wrapper crates."
 repository = "https://github.com/al8n/hick"
