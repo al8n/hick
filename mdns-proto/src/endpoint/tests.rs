@@ -16405,15 +16405,32 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
 
   let mut e = build_endpoint();
-  let now = StdInstant::now();
+  let t0 = StdInstant::now();
+  let t1 = t0 + Duration::from_secs(10);
   let suffix = std::format!(
     "{}.{}.{}.local.",
     "a".repeat(60),
     "b".repeat(60),
     "c".repeat(60)
   );
+  let first_owner = Name::try_from_str(&std::format!("h000.{suffix}")).unwrap();
 
-  let mut pkt = std::vec![0u8; 8192];
+  // Seed an older A record for h000 so the first cache-flush record in the
+  // burst packet at t1 clamps it to t1 + 1s while the second A record for h000
+  // in the same packet lands alongside the first.
+  e.cache
+    .try_insert(
+      first_owner.clone(),
+      ResourceType::A,
+      ResourceClass::In,
+      std::vec![192, 0, 99, 99],
+      Duration::from_secs(120),
+      t0,
+      false,
+    )
+    .unwrap();
+
+  let mut pkt = std::vec![0u8; 16_384];
   let header = Header::new().with_flags(
     Flags::new()
       .with_response(true)
@@ -16421,31 +16438,72 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut pkt, header).unwrap();
-  for i in 0u8..100 {
+  for i in 0u16..400 {
     let owner = Name::try_from_str(&std::format!("h{i:03}.{suffix}")).unwrap();
-    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, 2, i), true)
+    let [hi, lo] = i.to_be_bytes();
+    b.push_a_answer(&owner, 120, Ipv4Addr::new(192, 0, hi, lo), true)
       .unwrap();
   }
+  b.push_a_answer(&first_owner, 120, Ipv4Addr::new(192, 0, 99, 1), true)
+    .unwrap();
   let len = b.finish().unwrap();
 
   let src: SocketAddr = "192.0.2.5:5353".parse().unwrap();
   let _ = route_events(
     &mut e,
-    now,
+    t1,
     Received::new(src, &pkt[..len], Provenance::Unknown),
   );
 
-  assert_eq!(e.cache.len(), 100);
-  assert!(e.flushed_scratch.is_empty());
-  assert!(e.flushed_names.is_empty());
+  // Stale record is still in the 1s deferred-eviction window until t1 + 1s.
+  assert_eq!(e.cache.len(), 402);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    3
+  );
+  assert_eq!(e.cache.sweep_expired(t1 + Duration::from_secs(2)), 1);
+  assert_eq!(e.cache.len(), 401);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    2
+  );
+  assert!(e.flushed.is_empty());
   assert!(
-    e.flushed_scratch.capacity() <= 64,
-    "flushed_scratch retained oversized capacity {}",
-    e.flushed_scratch.capacity()
+    e.flushed.markers_capacity() <= 64,
+    "flushed markers retained oversized capacity {}",
+    e.flushed.markers_capacity()
   );
   assert!(
-    e.flushed_names.capacity() <= 4096,
-    "flushed_names retained oversized capacity {}",
-    e.flushed_names.capacity()
+    e.flushed.buckets_capacity() <= 128,
+    "flushed buckets retained oversized capacity {}",
+    e.flushed.buckets_capacity()
   );
+  assert!(
+    e.flushed.names_capacity() <= 4096,
+    "flushed names retained oversized capacity {}",
+    e.flushed.names_capacity()
+  );
+
+  // A subsequent packet after reset still applies cache-flush for `first_owner`.
+  let t2 = t1 + Duration::from_secs(10);
+  let mut pkt2 = [0u8; 512];
+  let mut b2: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pkt2, header).unwrap();
+  b2.push_a_answer(&first_owner, 120, Ipv4Addr::new(192, 0, 99, 2), true)
+    .unwrap();
+  let len2 = b2.finish().unwrap();
+  let _ = route_events(
+    &mut e,
+    t2,
+    Received::new(src, &pkt2[..len2], Provenance::Unknown),
+  );
+  assert_eq!(e.cache.sweep_expired(t2 + Duration::from_secs(2)), 2);
+  assert_eq!(
+    e.cache
+      .count_matching(&first_owner, ResourceType::A, ResourceClass::In),
+    1
+  );
+  assert!(e.flushed.is_empty());
 }

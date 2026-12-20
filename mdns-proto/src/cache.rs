@@ -111,19 +111,22 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct IndexNode {
-  hash: u64,
+  rrset_hash: u64,
+  exact_hash: u64,
   key: usize,
-  prev: u32,
-  next: u32,
+  rrset_prev: u32,
+  rrset_next: u32,
+  exact_prev: u32,
+  exact_next: u32,
 }
 
 /// Deterministic FNV-1a + SplitMix64 hash of the canonical `(name, rtype, rclass)`
-/// cache identity.
+/// RRset identity.
 ///
 /// The index is strictly a hint: every lookup verifies full `(name, rtype, rclass)`
 /// equality against the live [`CacheEntry`] in the backing pool.
 #[inline]
-fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
+pub(crate) fn hash_rrset(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
   let mut h: u64 = 0xcbf2_9ce4_8422_2325;
   for &b in name.as_bytes() {
     h ^= u64::from(b);
@@ -140,29 +143,44 @@ fn hash_key(name: &str, rtype: ResourceType, rclass: ResourceClass) -> u64 {
   h ^ (h >> 31)
 }
 
-/// Flat-arena chained secondary index mapping `(name, rtype, rclass)` hashes to
-/// backing pool keys, with `O(1)` insertion, `O(cap + len)` rehash and bulk
-/// retain, `O(1)` swap-remove node compaction, and capacity retention across
-/// sweeps.
-///
-/// Multiple pool entries may share the same `(name, rtype, rclass)` (multi-record
-/// RRsets) or collide in bucket; each live entry occupies one node in `nodes`,
-/// linked into its home bucket `(hash as usize) & mask` without probing across
-/// neighboring buckets.
+/// Deterministic hash of the full `(name, rtype, rclass, rdata)` record
+/// identity built from `rrset_hash` and canonical folded `rdata`.
+#[inline]
+fn hash_exact(rrset_hash: u64, rdata: &[u8]) -> u64 {
+  let mut h = rrset_hash ^ 0x9e37_79b9_7f4a_7c15;
+  for &b in rdata {
+    h ^= u64::from(b);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+  }
+  h ^= u64::try_from(rdata.len()).unwrap_or(u64::MAX);
+  h = h.wrapping_mul(0x0100_0000_01b3);
+  h ^= h >> 30;
+  h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  h ^= h >> 27;
+  h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+  h ^ (h >> 31)
+}
+
+/// Dual-chain flat-arena secondary index mapping both RRset identity
+/// `(name, rtype, rclass)` and exact record identity `(name, rtype, rclass, rdata)`
+/// to backing pool keys, with `O(1)` insertion, `O(1)` exact dedup/goodbye/removal,
+/// `O(cap + len)` rehash and bulk retain, and capacity retention across sweeps.
 struct CacheIndex {
-  buckets: std::vec::Vec<u32>,
+  rrset_buckets: std::vec::Vec<u32>,
+  exact_buckets: std::vec::Vec<u32>,
   nodes: std::vec::Vec<IndexNode>,
 }
 
 impl CacheIndex {
   const fn new() -> Self {
     Self {
-      buckets: std::vec::Vec::new(),
+      rrset_buckets: std::vec::Vec::new(),
+      exact_buckets: std::vec::Vec::new(),
       nodes: std::vec::Vec::new(),
     }
   }
 
-  #[cfg(test)]
+  #[cfg(all(test, feature = "std", feature = "slab"))]
   fn len(&self) -> usize {
     self.nodes.len()
   }
@@ -176,17 +194,17 @@ impl CacheIndex {
     raw & mask
   }
 
-  fn insert(&mut self, hash: u64, key: usize) {
+  fn insert(&mut self, rrset_hash: u64, exact_hash: u64, key: usize) {
     let Ok(node_idx) = u32::try_from(self.nodes.len()) else {
       return;
     };
     if node_idx == NONE {
       return;
     }
-    let cap = self.buckets.len();
+    let cap = self.rrset_buckets.len();
     let next_len = self.nodes.len().saturating_add(1);
-    // Keep load factor <= 75% so distinct `(name, rtype, rclass)` keys maintain
-    // O(1) expected bucket chain length.
+    // Keep load factor <= 75% so both RRset and exact chains stay O(1) expected
+    // length without linear-probing spillover.
     if cap == 0 || next_len.saturating_mul(4) > cap.saturating_mul(3) {
       let new_cap = if cap == 0 {
         MIN_INDEX_CAP
@@ -195,60 +213,92 @@ impl CacheIndex {
       };
       self.rehash(new_cap);
     }
-    let cap = self.buckets.len();
+    let cap = self.rrset_buckets.len();
     if cap == 0 {
       return;
     }
     let mask = cap.wrapping_sub(1);
-    let b = Self::bucket_of(hash, mask);
-    let old_head = self.buckets.get(b).copied().unwrap_or(NONE);
+    let rb = Self::bucket_of(rrset_hash, mask);
+    let eb = Self::bucket_of(exact_hash, mask);
+    let old_rrset_head = self.rrset_buckets.get(rb).copied().unwrap_or(NONE);
+    let old_exact_head = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
     self.nodes.push(IndexNode {
-      hash,
+      rrset_hash,
+      exact_hash,
       key,
-      prev: NONE,
-      next: old_head,
+      rrset_prev: NONE,
+      rrset_next: old_rrset_head,
+      exact_prev: NONE,
+      exact_next: old_exact_head,
     });
-    if let Some(head) = self.buckets.get_mut(b) {
+    if let Some(head) = self.rrset_buckets.get_mut(rb) {
       *head = node_idx;
     }
-    if old_head != NONE
-      && let Ok(old_idx) = usize::try_from(old_head)
+    if old_rrset_head != NONE
+      && let Ok(old_idx) = usize::try_from(old_rrset_head)
       && let Some(old_node) = self.nodes.get_mut(old_idx)
     {
-      old_node.prev = node_idx;
+      old_node.rrset_prev = node_idx;
+    }
+    if let Some(head) = self.exact_buckets.get_mut(eb) {
+      *head = node_idx;
+    }
+    if old_exact_head != NONE
+      && let Ok(old_idx) = usize::try_from(old_exact_head)
+      && let Some(old_node) = self.nodes.get_mut(old_idx)
+    {
+      old_node.exact_prev = node_idx;
     }
   }
 
-  /// Re-links every live node in `self.nodes` into `self.buckets` in a single
-  /// `O(cap + len)` pass with zero probing and zero heap allocation.
+  /// Re-links every live node in `self.nodes` into both bucket tables in a
+  /// single `O(cap + len)` pass with zero probing and zero heap allocation.
   fn rebuild_buckets(&mut self) {
-    let cap = self.buckets.len();
+    let cap = self.rrset_buckets.len();
     if cap == 0 {
       return;
     }
-    self.buckets.fill(NONE);
+    self.rrset_buckets.fill(NONE);
+    self.exact_buckets.fill(NONE);
     let mask = cap.wrapping_sub(1);
     for idx in 0..self.nodes.len() {
       let Ok(node_idx) = u32::try_from(idx) else {
         break;
       };
-      let Some(hash) = self.nodes.get(idx).map(|n| n.hash) else {
+      let Some((rrset_hash, exact_hash)) = self
+        .nodes
+        .get(idx)
+        .map(|n| (n.rrset_hash, n.exact_hash))
+      else {
         break;
       };
-      let b = Self::bucket_of(hash, mask);
-      let old_head = self.buckets.get(b).copied().unwrap_or(NONE);
+      let rb = Self::bucket_of(rrset_hash, mask);
+      let eb = Self::bucket_of(exact_hash, mask);
+      let old_rrset_head = self.rrset_buckets.get(rb).copied().unwrap_or(NONE);
+      let old_exact_head = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
       if let Some(node) = self.nodes.get_mut(idx) {
-        node.prev = NONE;
-        node.next = old_head;
+        node.rrset_prev = NONE;
+        node.rrset_next = old_rrset_head;
+        node.exact_prev = NONE;
+        node.exact_next = old_exact_head;
       }
-      if let Some(head) = self.buckets.get_mut(b) {
+      if let Some(head) = self.rrset_buckets.get_mut(rb) {
         *head = node_idx;
       }
-      if old_head != NONE
-        && let Ok(old_idx) = usize::try_from(old_head)
+      if old_rrset_head != NONE
+        && let Ok(old_idx) = usize::try_from(old_rrset_head)
         && let Some(old_node) = self.nodes.get_mut(old_idx)
       {
-        old_node.prev = node_idx;
+        old_node.rrset_prev = node_idx;
+      }
+      if let Some(head) = self.exact_buckets.get_mut(eb) {
+        *head = node_idx;
+      }
+      if old_exact_head != NONE
+        && let Ok(old_idx) = usize::try_from(old_exact_head)
+        && let Some(old_node) = self.nodes.get_mut(old_idx)
+      {
+        old_node.exact_prev = node_idx;
       }
     }
   }
@@ -257,18 +307,19 @@ impl CacheIndex {
     let Some(new_cap) = new_cap.max(MIN_INDEX_CAP).checked_next_power_of_two() else {
       return;
     };
-    self.buckets.resize(new_cap, NONE);
+    self.rrset_buckets.resize(new_cap, NONE);
+    self.exact_buckets.resize(new_cap, NONE);
     self.rebuild_buckets();
   }
 
-  fn remove(&mut self, hash: u64, key: usize) -> bool {
-    let cap = self.buckets.len();
+  fn remove(&mut self, rrset_hash: u64, exact_hash: u64, key: usize) -> bool {
+    let cap = self.exact_buckets.len();
     if cap == 0 || self.nodes.is_empty() {
       return false;
     }
     let mask = cap.wrapping_sub(1);
-    let b = Self::bucket_of(hash, mask);
-    let mut cur = self.buckets.get(b).copied().unwrap_or(NONE);
+    let eb = Self::bucket_of(exact_hash, mask);
+    let mut cur = self.exact_buckets.get(eb).copied().unwrap_or(NONE);
     let mut found: Option<usize> = None;
     for _ in 0..self.nodes.len() {
       if cur == NONE {
@@ -280,11 +331,11 @@ impl CacheIndex {
       let Some(node) = self.nodes.get(idx) else {
         break;
       };
-      if node.hash == hash && node.key == key {
+      if node.exact_hash == exact_hash && node.rrset_hash == rrset_hash && node.key == key {
         found = Some(idx);
         break;
       }
-      cur = node.next;
+      cur = node.exact_next;
     }
     let Some(target_idx) = found else {
       return false;
@@ -293,27 +344,44 @@ impl CacheIndex {
       return false;
     };
 
-    // Unlink `target` from its bucket chain BEFORE popping the arena tail, so
-    // if the tail node was adjacent to `target` its `prev`/`next` links are
-    // already updated and never dangle at `target_idx`.
-    if target.prev != NONE {
-      if let Ok(prev_idx) = usize::try_from(target.prev)
+    // Unlink `target` from BOTH chains BEFORE popping the arena tail, so if the
+    // tail node was adjacent to `target` in either chain its links are already
+    // updated and never dangle at `target_idx`.
+    let rb = Self::bucket_of(target.rrset_hash, mask);
+    if target.rrset_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(target.rrset_prev)
         && let Some(prev_node) = self.nodes.get_mut(prev_idx)
       {
-        prev_node.next = target.next;
+        prev_node.rrset_next = target.rrset_next;
       }
-    } else if let Some(head) = self.buckets.get_mut(b) {
-      *head = target.next;
+    } else if let Some(head) = self.rrset_buckets.get_mut(rb) {
+      *head = target.rrset_next;
     }
-    if target.next != NONE
-      && let Ok(next_idx) = usize::try_from(target.next)
+    if target.rrset_next != NONE
+      && let Ok(next_idx) = usize::try_from(target.rrset_next)
       && let Some(next_node) = self.nodes.get_mut(next_idx)
     {
-      next_node.prev = target.prev;
+      next_node.rrset_prev = target.rrset_prev;
+    }
+
+    if target.exact_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(target.exact_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.exact_next = target.exact_next;
+      }
+    } else if let Some(head) = self.exact_buckets.get_mut(eb) {
+      *head = target.exact_next;
+    }
+    if target.exact_next != NONE
+      && let Ok(next_idx) = usize::try_from(target.exact_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.exact_prev = target.exact_prev;
     }
 
     // Compact `nodes` in O(1) by moving the tail node into `target_idx` and
-    // rewriting its immediate neighbors' links.
+    // rewriting its immediate neighbors in both chains.
     let Some(moved) = self.nodes.pop() else {
       return true;
     };
@@ -326,34 +394,54 @@ impl CacheIndex {
     if let Some(slot) = self.nodes.get_mut(target_idx) {
       *slot = moved;
     }
-    if moved.prev != NONE {
-      if let Ok(prev_idx) = usize::try_from(moved.prev)
+    if moved.rrset_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(moved.rrset_prev)
         && let Some(prev_node) = self.nodes.get_mut(prev_idx)
       {
-        prev_node.next = new_idx;
+        prev_node.rrset_next = new_idx;
       }
     } else {
-      let moved_b = Self::bucket_of(moved.hash, mask);
-      if let Some(head) = self.buckets.get_mut(moved_b) {
+      let moved_rb = Self::bucket_of(moved.rrset_hash, mask);
+      if let Some(head) = self.rrset_buckets.get_mut(moved_rb) {
         *head = new_idx;
       }
     }
-    if moved.next != NONE
-      && let Ok(next_idx) = usize::try_from(moved.next)
+    if moved.rrset_next != NONE
+      && let Ok(next_idx) = usize::try_from(moved.rrset_next)
       && let Some(next_node) = self.nodes.get_mut(next_idx)
     {
-      next_node.prev = new_idx;
+      next_node.rrset_prev = new_idx;
+    }
+
+    if moved.exact_prev != NONE {
+      if let Ok(prev_idx) = usize::try_from(moved.exact_prev)
+        && let Some(prev_node) = self.nodes.get_mut(prev_idx)
+      {
+        prev_node.exact_next = new_idx;
+      }
+    } else {
+      let moved_eb = Self::bucket_of(moved.exact_hash, mask);
+      if let Some(head) = self.exact_buckets.get_mut(moved_eb) {
+        *head = new_idx;
+      }
+    }
+    if moved.exact_next != NONE
+      && let Ok(next_idx) = usize::try_from(moved.exact_next)
+      && let Some(next_node) = self.nodes.get_mut(next_idx)
+    {
+      next_node.exact_prev = new_idx;
     }
     true
   }
 
   fn clear(&mut self) {
-    self.buckets.fill(NONE);
+    self.rrset_buckets.fill(NONE);
+    self.exact_buckets.fill(NONE);
     self.nodes.clear();
   }
 
   /// Removes every node for which `keep(key)` is `false` and re-links surviving
-  /// nodes in `O(cap + len)` time without allocating.
+  /// nodes into both bucket tables in `O(cap + len)` time without allocating.
   fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
     if self.nodes.is_empty() {
       return;
@@ -362,44 +450,65 @@ impl CacheIndex {
     self.rebuild_buckets();
   }
 
-  fn find_key(&self, hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
-    let cap = self.buckets.len();
+  fn find_exact(&self, exact_hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    let cap = self.exact_buckets.len();
     if cap == 0 || self.nodes.is_empty() {
       return None;
     }
     let mask = cap.wrapping_sub(1);
     let mut cur = self
-      .buckets
-      .get(Self::bucket_of(hash, mask))
+      .exact_buckets
+      .get(Self::bucket_of(exact_hash, mask))
       .copied()
       .unwrap_or(NONE);
     for _ in 0..self.nodes.len() {
       if cur == NONE {
         return None;
       }
-      let Ok(idx) = usize::try_from(cur) else {
-        return None;
-      };
-      let Some(node) = self.nodes.get(idx) else {
-        return None;
-      };
-      if node.hash == hash && pred(node.key) {
+      let idx = usize::try_from(cur).ok()?;
+      let node = self.nodes.get(idx)?;
+      if node.exact_hash == exact_hash && pred(node.key) {
         return Some(node.key);
       }
-      cur = node.next;
+      cur = node.exact_next;
     }
     None
   }
 
-  fn for_each_key(&self, hash: u64, mut f: impl FnMut(usize)) {
-    let cap = self.buckets.len();
+  fn find_rrset(&self, rrset_hash: u64, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    let cap = self.rrset_buckets.len();
+    if cap == 0 || self.nodes.is_empty() {
+      return None;
+    }
+    let mask = cap.wrapping_sub(1);
+    let mut cur = self
+      .rrset_buckets
+      .get(Self::bucket_of(rrset_hash, mask))
+      .copied()
+      .unwrap_or(NONE);
+    for _ in 0..self.nodes.len() {
+      if cur == NONE {
+        return None;
+      }
+      let idx = usize::try_from(cur).ok()?;
+      let node = self.nodes.get(idx)?;
+      if node.rrset_hash == rrset_hash && pred(node.key) {
+        return Some(node.key);
+      }
+      cur = node.rrset_next;
+    }
+    None
+  }
+
+  fn for_each_rrset(&self, rrset_hash: u64, mut f: impl FnMut(usize)) {
+    let cap = self.rrset_buckets.len();
     if cap == 0 || self.nodes.is_empty() {
       return;
     }
     let mask = cap.wrapping_sub(1);
     let mut cur = self
-      .buckets
-      .get(Self::bucket_of(hash, mask))
+      .rrset_buckets
+      .get(Self::bucket_of(rrset_hash, mask))
       .copied()
       .unwrap_or(NONE);
     for _ in 0..self.nodes.len() {
@@ -412,17 +521,21 @@ impl CacheIndex {
       let Some(node) = self.nodes.get(idx) else {
         return;
       };
-      if node.hash == hash {
+      if node.rrset_hash == rrset_hash {
         f(node.key);
       }
-      cur = node.next;
+      cur = node.rrset_next;
     }
   }
 }
 
 enum LookupOutcome<I> {
   Done(Option<usize>),
-  Insert { hash: u64, expires_at: I },
+  Insert {
+    rrset_hash: u64,
+    exact_hash: u64,
+    expires_at: I,
+  },
 }
 
 /// Passive record cache.
@@ -577,10 +690,14 @@ where
       cache_flush,
     ) {
       LookupOutcome::Done(res) => Ok(res),
-      LookupOutcome::Insert { hash, expires_at } => {
+      LookupOutcome::Insert {
+        rrset_hash,
+        exact_hash,
+        expires_at,
+      } => {
         let name_ref = &name;
         let rdata_ref = &rdata;
-        self.insert_fresh(hash, rtype, expires_at, || {
+        self.insert_fresh(rrset_hash, exact_hash, rtype, expires_at, || {
           CacheEntry::new(
             name_ref.clone(),
             rtype,
@@ -623,7 +740,11 @@ where
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
     match self.lookup_or_update(name, rtype, rclass, rdata, ttl, now, cache_flush) {
       LookupOutcome::Done(res) => Ok(res),
-      LookupOutcome::Insert { hash, expires_at } => self.insert_fresh(hash, rtype, expires_at, || {
+      LookupOutcome::Insert {
+        rrset_hash,
+        exact_hash,
+        expires_at,
+      } => self.insert_fresh(rrset_hash, exact_hash, rtype, expires_at, || {
         CacheEntry::new(
           Name::from_canonical_str(name),
           rtype,
@@ -647,7 +768,8 @@ where
     now: I,
     cache_flush: bool,
   ) -> LookupOutcome<I> {
-    let hash = hash_key(name, rtype, rclass);
+    let rrset_hash = hash_rrset(name, rtype, rclass);
+    let exact_hash = hash_exact(rrset_hash, rdata);
 
     // TTL=0 → goodbye (RFC 6762 §10.1). Do NOT delete immediately: shorten the
     // matching entry to expire in ONE SECOND. Only ever SHORTENS — never extends
@@ -655,7 +777,7 @@ where
     if ttl == Duration::ZERO {
       if let Some(deadline) = now.checked_add_duration(Duration::from_secs(1)) {
         let entries = &self.entries;
-        let victim = self.index.find_key(hash, |key| {
+        let victim = self.index.find_exact(exact_hash, |key| {
           entries.get(key).is_some_and(|entry| {
             entry.rtype() == rtype
               && entry.rclass() == rclass
@@ -681,7 +803,7 @@ where
       self.scratch_keys.clear();
       let entries = &self.entries;
       let scratch = &mut self.scratch_keys;
-      self.index.for_each_key(hash, |key| {
+      self.index.for_each_rrset(rrset_hash, |key| {
         let Some(entry) = entries.get(key) else {
           return;
         };
@@ -717,9 +839,10 @@ where
 
     let expires_at = now.checked_add_duration(ttl).unwrap_or(now);
 
-    // Deduplicate: refresh the expiration of an existing matching entry.
+    // Deduplicate in O(1) via exact-identity hash: refresh an existing matching
+    // entry without scanning sibling RRset members.
     let entries = &self.entries;
-    let update_key = self.index.find_key(hash, |key| {
+    let update_key = self.index.find_exact(exact_hash, |key| {
       entries.get(key).is_some_and(|entry| {
         entry.rtype() == rtype
           && entry.rclass() == rclass
@@ -751,18 +874,25 @@ where
       return LookupOutcome::Done(Some(key));
     }
 
-    LookupOutcome::Insert { hash, expires_at }
+    LookupOutcome::Insert {
+      rrset_hash,
+      exact_hash,
+      expires_at,
+    }
   }
 
   fn insert_fresh(
     &mut self,
-    hash: u64,
+    rrset_hash: u64,
+    exact_hash: u64,
     rtype: ResourceType,
     expires_at: I,
     make_entry: impl FnMut() -> CacheEntry<I>,
   ) -> Result<Option<usize>, P::Error> {
     let _ = rtype;
-    let result = self.bounded_insert(hash, expires_at, make_entry).map(Some);
+    let result = self
+      .bounded_insert(rrset_hash, exact_hash, expires_at, make_entry)
+      .map(Some);
     if result.is_ok() {
       trace!(
         target: "mdns_proto::cache",
@@ -801,8 +931,9 @@ where
     }
     if let Some((vk, _)) = victim {
       if let Some(removed) = self.entries.try_remove(vk) {
-        let h = hash_key(removed.name().as_str(), removed.rtype(), removed.rclass());
-        self.index.remove(h, vk);
+        let rh = hash_rrset(removed.name().as_str(), removed.rtype(), removed.rclass());
+        let eh = hash_exact(rh, removed.rdata_slice());
+        self.index.remove(rh, eh, vk);
       }
       self.min_expiry = second_exp;
       self.min_expiry_dirty = false;
@@ -837,7 +968,8 @@ where
   /// 4. Record the new key in the secondary index and update `min_expiry`.
   fn bounded_insert(
     &mut self,
-    hash: u64,
+    rrset_hash: u64,
+    exact_hash: u64,
     expires_at: I,
     mut make_entry: impl FnMut() -> CacheEntry<I>,
   ) -> Result<usize, P::Error> {
@@ -851,7 +983,7 @@ where
         self.entries.insert(make_entry())?
       }
     };
-    self.index.insert(hash, key);
+    self.index.insert(rrset_hash, exact_hash, key);
     self.note_min_expiry_lower_bound(expires_at);
     Ok(key)
   }
@@ -882,8 +1014,9 @@ where
       if let Some(entry) = self.entries.try_remove(key) {
         removed = removed.saturating_add(1);
         if !clearing_all && !bulk_retain {
-          let h = hash_key(entry.name().as_str(), entry.rtype(), entry.rclass());
-          self.index.remove(h, key);
+          let rh = hash_rrset(entry.name().as_str(), entry.rtype(), entry.rclass());
+          let eh = hash_exact(rh, entry.rdata_slice());
+          self.index.remove(rh, eh, key);
         }
       }
     }
@@ -937,10 +1070,10 @@ where
   pub fn contains(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> bool {
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
-    let hash = hash_key(name.as_str(), rtype, rclass);
+    let rrset_hash = hash_rrset(name.as_str(), rtype, rclass);
     self
       .index
-      .find_key(hash, |key| {
+      .find_rrset(rrset_hash, |key| {
         self.entries.get(key).is_some_and(|e| {
           e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
         })
@@ -957,9 +1090,9 @@ where
   pub fn count_matching(&self, name: &Name, rtype: ResourceType, rclass: ResourceClass) -> usize {
     let rtype = ResourceType::from_u16(rtype.to_u16());
     let rclass = MdnsClass::from_raw(rclass.to_u16()).class();
-    let hash = hash_key(name.as_str(), rtype, rclass);
+    let rrset_hash = hash_rrset(name.as_str(), rtype, rclass);
     let mut count = 0usize;
-    self.index.for_each_key(hash, |key| {
+    self.index.for_each_rrset(rrset_hash, |key| {
       if self.entries.get(key).is_some_and(|e| {
         e.rtype() == rtype && e.rclass() == rclass && e.name().as_str() == name.as_str()
       }) {

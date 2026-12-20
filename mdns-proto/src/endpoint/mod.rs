@@ -780,11 +780,10 @@ pub struct Endpoint<I, R, C, SR, QS, EV, AN, EvQ, TQ, EvS> {
   /// when a fresh allocation per tick is least welcome.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   rename_scratch: std::vec::Vec<Name>,
-  /// Per-packet `(name_range, rtype, rclass)` cache-flush dedup scratch, reused
-  /// across `Endpoint::handle` calls so steady-state datagrams allocate nothing.
-  flushed_scratch: std::vec::Vec<(usize, usize, ResourceType, ResourceClass)>,
-  /// Contiguous canonical-name byte arena backing `flushed_scratch` ranges.
-  flushed_names: std::vec::Vec<u8>,
+  /// Per-packet `(name, rtype, rclass)` cache-flush dedup tracker with `O(1)`
+  /// hash-bucketed lookup, steady-state capacity reuse, and bounded post-packet
+  /// retention caps.
+  flushed: receive::FlushTracker,
   /// In-progress withdrawal items, keyed by an opaque [`WithdrawalToken`].  Each
   /// entry is ONE name's TTL=0 goodbye lifecycle; a route-attached item keeps its
   /// route in `self.services` alive until the goodbye sequence completes (so the
@@ -882,8 +881,7 @@ where
       dispatched: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       rename_scratch: std::vec::Vec::new(),
-      flushed_scratch: std::vec::Vec::new(),
-      flushed_names: std::vec::Vec::new(),
+      flushed: receive::FlushTracker::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       withdrawals: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
