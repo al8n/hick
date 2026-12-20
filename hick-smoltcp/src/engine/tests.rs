@@ -743,7 +743,7 @@ fn datagram_kind(bytes: &[u8]) -> Option<bool> {
   let reader = MessageReader::try_parse(bytes).ok()?;
   let mut saw_answer = false;
   let mut saw_zero_ttl = false;
-  for rec in reader.answers().flatten() {
+  for rec in reader.answers() {
     saw_answer = true;
     if rec.ttl() == 0 {
       saw_zero_ttl = true;
@@ -1493,7 +1493,7 @@ fn build_conflict_srv_response(instance_str: &str) -> Vec<u8> {
   use mdns_proto::wire::{Header, MessageBuilder};
   let mut buf = [0u8; 512];
   let mut header = Header::new();
-  header.flags_mut().set_response();
+  header.flags_mut().set_response(true);
   let mut b = MessageBuilder::<'_, 32>::try_new(&mut buf, header).unwrap();
   let name = Name::try_from_str(instance_str).unwrap();
   let target = Name::try_from_str("rival-host.local.").unwrap();
@@ -1517,7 +1517,7 @@ fn build_conflict_a_response(host_str: &str, addr: [u8; 4]) -> Vec<u8> {
   use mdns_proto::wire::{Header, MessageBuilder};
   let mut buf = [0u8; 512];
   let mut header = Header::new();
-  header.flags_mut().set_response();
+  header.flags_mut().set_response(true);
   let mut b = MessageBuilder::<'_, 32>::try_new(&mut buf, header).unwrap();
   let name = Name::try_from_str(host_str).unwrap();
   b.push_a_answer(&name, 120, Ipv4Addr::from(addr), true)

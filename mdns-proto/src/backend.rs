@@ -9,7 +9,8 @@
 //!   `critical-section` impl — for cores without native atomic CAS (Cortex-M0+).
 //!
 //! No `Bytes`-specific zero-copy slicing is used anywhere, so `Arc<[u8]>` is a
-//! drop-in. `RdataBuf` is built from an owned byte buffer via [`rdata_from_vec`].
+//! drop-in. `RdataBuf` is built from an owned byte buffer via [`rdata_from_vec`]
+//! or copied from a stack slice via [`rdata_from_slice`].
 
 // `alloc`/`std` take precedence over `no-atomic` (matching name.rs's NameInner),
 // so `--all-features` (which turns on both) resolves to a single, consistent
@@ -22,6 +23,11 @@ mod imp {
   /// Seal an owned byte buffer into a cheap-clone `RdataBuf`.
   pub(crate) fn rdata_from_vec(v: std::vec::Vec<u8>) -> RdataBuf {
     RdataBuf::from(v)
+  }
+
+  /// Copy a byte slice directly into a cheap-clone `RdataBuf` in one allocation.
+  pub(crate) fn rdata_from_slice(s: &[u8]) -> RdataBuf {
+    RdataBuf::copy_from_slice(s)
   }
 }
 
@@ -38,8 +44,13 @@ mod imp {
     // directly.
     RdataBuf::from(v)
   }
+
+  /// Copy a byte slice directly into a cheap-clone `RdataBuf` in one allocation.
+  pub(crate) fn rdata_from_slice(s: &[u8]) -> RdataBuf {
+    RdataBuf::from(s)
+  }
 }
 
 cfg_heap! {
-  pub(crate) use imp::{RdataBuf, Shared, rdata_from_vec};
+  pub(crate) use imp::{RdataBuf, Shared, rdata_from_slice, rdata_from_vec};
 }

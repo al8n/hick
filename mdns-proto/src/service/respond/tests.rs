@@ -38,7 +38,7 @@ fn identity_of(rtype: ResourceType, rdata: &[u8]) -> Result<std::vec::Vec<u8>, P
   let msg = record_bytes(rtype, rdata);
   let (rec, _next) = Ref::try_parse(&msg, 0).unwrap();
   assert_eq!(rec.rtype(), rtype);
-  rec.canonical_rdata_folded().map(|b| b.to_vec())
+  crate::wire::canonical_rdata_folded(&rec).map(|b| b.to_vec())
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn write_announce_filtered_reports_emitted_groups() {
   let (_, e) = super::write_announce_filtered(&r, &mut buf, |rt, _| {
     matches!(
       rt,
-      crate::wire::ResourceType::A | crate::wire::ResourceType::AAAA
+      crate::wire::ResourceType::A | crate::wire::ResourceType::Aaaa
     )
   })
   .unwrap();
@@ -105,7 +105,7 @@ fn write_announce_filtered_reports_emitted_groups() {
 fn canonical_aaaa_is_16_bytes() {
   use core::net::Ipv6Addr;
   let addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-  let out = identity_of(ResourceType::AAAA, &addr.octets()).unwrap();
+  let out = identity_of(ResourceType::Aaaa, &addr.octets()).unwrap();
   assert_eq!(out.len(), 16);
   assert_eq!(out, &addr.octets());
 }
@@ -231,17 +231,14 @@ fn write_probe_includes_authority_records_and_unicast_bit() {
   );
 
   // Verify the question uses the unicast-response bit (RFC §5.4).
-  let q = msg.questions().next().unwrap().unwrap();
+  let q = msg.questions().next().unwrap();
   assert!(
-    q.unicast_response_requested(),
+    q.mdns_class().high_bit(),
     "probe question must have the unicast-response bit set"
   );
 
   // Verify authority contains at least one SRV record.
-  let has_srv = msg.authority().any(|r| {
-    r.map(|rec| rec.rtype() == ResourceType::Srv)
-      .unwrap_or(false)
-  });
+  let has_srv = msg.authority().any(|rec| rec.rtype() == ResourceType::Srv);
   assert!(
     has_srv,
     "probe authority section must contain an SRV record"
@@ -311,25 +308,26 @@ fn write_announce_emits_instance_nsec_negative_response() {
     "exactly one NSEC — instance only, no host NSEC"
   );
 
-  let r = msg.additional().next().unwrap().unwrap();
+  let r = msg.additional().next().unwrap();
   assert_eq!(r.rtype(), ResourceType::Nsec);
   assert_eq!(
-    dotted(r.name()),
+    dotted(&r.name()),
     "myprinter._ipp._tcp.local",
     "the sole NSEC is owned by the instance name, never the host"
   );
   let Rdata::Nsec(nsec) = r.rdata_view().unwrap() else {
     panic!("additional must parse as NSEC");
   };
-  assert!(
-    nsec.next_name().equals_ignoring_case(r.name()),
+  assert_eq!(
+    nsec.next_domain().eq_ignore_ascii_case(&r.name()),
+    Ok(true),
     "§6.1: NSEC next-name equals the owner"
   );
   assert!(
-    r.cache_flush(),
+    r.mdns_class().high_bit(),
     "instance SRV/TXT are unique → cache-flush set"
   );
-  let bm = nsec.type_bitmap_slice();
+  let bm = nsec.type_bitmap().as_bytes();
   assert!(bitmap_has(bm, 33), "instance NSEC asserts SRV (33)");
   assert!(bitmap_has(bm, 16), "instance NSEC asserts TXT (16)");
   assert!(!bitmap_has(bm, 1), "instance NSEC must NOT assert A");
@@ -338,7 +336,7 @@ fn write_announce_emits_instance_nsec_negative_response() {
   // no NSEC may be owned by the (shared) host name.
   for add in msg.additional() {
     assert_ne!(
-      dotted(add.unwrap().name()),
+      dotted(&add.name()),
       "printer.local",
       "must not emit a host-name NSEC from partial per-service state"
     );
@@ -368,23 +366,23 @@ fn write_announce_filtered_emits_instance_nsec_only() {
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
   assert_eq!(msg.header().additional_count(), 1, "instance NSEC only");
 
-  let r = msg.additional().next().unwrap().unwrap();
+  let r = msg.additional().next().unwrap();
   assert_eq!(
-    dotted(r.name()),
+    dotted(&r.name()),
     "p._ipp._tcp.local",
     "owner is the instance"
   );
   let Rdata::Nsec(nsec) = r.rdata_view().unwrap() else {
     panic!("additional must be NSEC");
   };
-  let bm = nsec.type_bitmap_slice();
+  let bm = nsec.type_bitmap().as_bytes();
   assert!(
     bitmap_has(bm, 33) && bitmap_has(bm, 16),
     "asserts SRV + TXT"
   );
   for add in msg.additional() {
     assert_ne!(
-      dotted(add.unwrap().name()),
+      dotted(&add.name()),
       "h.local",
       "no host NSEC even for a dual-stack host"
     );
@@ -442,9 +440,7 @@ fn nsec_omitted_when_it_does_not_fit_but_answers_still_send() {
     "every positive answer must still be present"
   );
   assert!(
-    msg
-      .answers()
-      .any(|r| r.map(|x| x.rtype() == ResourceType::Srv).unwrap_or(false)),
+    msg.answers().any(|x| x.rtype() == ResourceType::Srv),
     "positive SRV answer must survive even when NSEC is dropped"
   );
 }
@@ -506,7 +502,7 @@ fn instance_rtype_exposure_mirrors_the_canonical_forms() {
   );
   for rtype in [
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
     ResourceType::Ptr,
     ResourceType::Srv,
     ResourceType::Txt,
@@ -546,7 +542,7 @@ fn instance_rtype_exposure_mirrors_the_canonical_forms() {
 fn transmitted_forms_never_widen_the_canonical_ones() {
   let rtypes = [
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
     ResourceType::Ptr,
     ResourceType::Srv,
     ResourceType::Txt,
@@ -683,7 +679,7 @@ where
       Err(e) => {
         saw_err = true;
         assert!(
-          e.is_buffer_too_small(),
+          matches!(e, crate::error::EncodeError::BufferTooSmall(_)),
           "truncated to {size}B must fail as BufferTooSmall, got {e:?}"
         );
       }
@@ -714,9 +710,10 @@ fn write_probe_propagates_encode_error_at_every_boundary() {
   // A 12-byte buffer holds the header but not even the question → error.
   let mut tiny = [0u8; 12];
   assert!(
-    super::write_probe(&recs, &mut tiny)
-      .unwrap_err()
-      .is_buffer_too_small(),
+    matches!(
+      super::write_probe(&recs, &mut tiny),
+      Err(crate::error::EncodeError::BufferTooSmall(_))
+    ),
     "header-only buffer must overflow the probe question"
   );
   assert_truncation_safe_at_every_boundary(n_full, |buf| super::write_probe(&recs, buf));
@@ -796,9 +793,11 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
     true,
     true,
     true,
-    true,
+    &super::EmittedSubtypes::All,
     a.iter().copied(),
     aaaa.iter().copied(),
+    true,
+    true,
   )
   .unwrap();
   assert_truncation_safe_at_every_boundary(n_full, |buf| {
@@ -808,9 +807,11 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
       true,
       true,
       true,
-      true,
+      &super::EmittedSubtypes::All,
       a.iter().copied(),
       aaaa.iter().copied(),
+      true,
+      true,
     )
   });
 }
@@ -871,8 +872,8 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
 
   let msg = MessageReader::try_parse(buf.get(..n).unwrap()).unwrap();
   let mut checked = 0usize;
-  for rr in msg.answers().flatten() {
-    let identity = rr.canonical_rdata_folded().unwrap();
+  for rr in msg.answers() {
+    let identity = crate::wire::canonical_rdata_folded(&rr).unwrap();
     assert!(
       offered
         .iter()
@@ -921,7 +922,7 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     ResourceType::Txt,
     ResourceType::Nsec,
     ResourceType::A,
-    ResourceType::AAAA,
+    ResourceType::Aaaa,
   ];
   const SECTIONS: [RecordSection; 3] = [
     RecordSection::Answer,
@@ -944,21 +945,19 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     let msg = MessageReader::try_parse(pkt).unwrap();
     let mut seen = 0usize;
     let sections: [(RecordSection, std::vec::Vec<_>); 3] = [
-      (RecordSection::Answer, msg.answers().flatten().collect()),
-      (RecordSection::Authority, msg.authority().flatten().collect()),
-      (
-        RecordSection::Additional,
-        msg.additional().flatten().collect(),
-      ),
+      (RecordSection::Answer, msg.answers().collect()),
+      (RecordSection::Authority, msg.authority().collect()),
+      (RecordSection::Additional, msg.additional().collect()),
     ];
     for (section, records) in &sections {
       for rr in records {
+        let cf = rr.mdns_class().high_bit();
         if !SCREENED.contains(&rr.rtype()) {
           // The shared service-type and §7.1 subtype PTRs, which go out without
           // the cache-flush bit and which the screen never answers for — no
           // owner it tests is a shared name.
           assert!(
-            !rr.cache_flush(),
+            !cf,
             "{:?} is outside the screen's rrtypes yet carries the cache-flush \
              bit, so it is a unique record the envelope does not describe",
             rr.rtype()
@@ -966,12 +965,12 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
           continue;
         }
         assert!(
-          transmitted_envelope(rr.rtype(), *section, rr.cache_flush()),
+          transmitted_envelope(rr.rtype(), *section, cf),
           "the encoder put a {:?} in {section:?} with cache_flush={}, and \
            `transmitted_envelope` does not recognise it — the relinquished \
            screen would stop disowning this endpoint's own echo",
           rr.rtype(),
-          rr.cache_flush()
+          cf
         );
         // …and the envelope is not vacuously wide: the OTHER two sections must
         // be rejected for this rrtype, or the qualifier buys nothing.
@@ -980,7 +979,7 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
             continue;
           }
           assert!(
-            !transmitted_envelope(rr.rtype(), other, rr.cache_flush()),
+            !transmitted_envelope(rr.rtype(), other, cf),
             "a {:?} is accepted in {other:?} as well as {section:?}, but this \
              crate writes it in one section only",
             rr.rtype()
@@ -1008,9 +1007,13 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
   let n = super::write_probe(&recs, &mut buf).unwrap();
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
   let mut proposed = 0usize;
-  for rr in msg.authority().flatten() {
+  for rr in msg.authority() {
     assert!(
-      !transmitted_envelope(rr.rtype(), RecordSection::Authority, rr.cache_flush()),
+      !transmitted_envelope(
+        rr.rtype(),
+        RecordSection::Authority,
+        rr.mdns_class().high_bit()
+      ),
       "a probe's proposed {:?} is inside the envelope, but a probe latches no \
        exposure — the screen would answer for a record it was never told about",
       rr.rtype()
@@ -1098,17 +1101,16 @@ fn nsec_count_after_checking_denials(msg: &[u8]) -> usize {
   let reader = crate::wire::MessageReader::try_parse(msg).unwrap();
   let asserted: std::vec::Vec<(std::string::String, u16)> = reader
     .answers()
-    .flatten()
     .map(|rr| (owner_key(&rr), rr.rtype().to_u16()))
     .collect();
   let mut seen = 0usize;
-  for rr in reader.additional().flatten() {
+  for rr in reader.additional() {
     if rr.rtype() != ResourceType::Nsec {
       continue;
     }
     seen += 1;
     let owner = owner_key(&rr);
-    let folded = rr.canonical_rdata_folded().unwrap();
+    let folded = crate::wire::canonical_rdata_folded(&rr).unwrap();
     let present = nsec_present_types(&folded);
     for (answer_owner, rtype) in &asserted {
       if *answer_owner != owner {
@@ -1189,8 +1191,7 @@ fn encode_service_nsec(
   let reader = crate::wire::MessageReader::try_parse(&msg[..n]).unwrap();
   let forms = reader
     .additional()
-    .flatten()
-    .map(|rr| rr.canonical_rdata_folded().unwrap().to_vec())
+    .map(|rr| crate::wire::canonical_rdata_folded(&rr).unwrap().to_vec())
     .collect();
   (wrote, forms)
 }
@@ -1234,10 +1235,10 @@ fn whatever_the_encoder_writes_is_recognised_as_ours() {
 /// on the wire and what did not.
 #[test]
 fn the_emitted_bitmap_names_the_address_families_this_record_set_publishes() {
-  let srv = ResourceType::Srv.to_u16();
-  let txt = ResourceType::Txt.to_u16();
-  let a = ResourceType::A.to_u16();
-  let aaaa = ResourceType::AAAA.to_u16();
+  let srv = ResourceType::Srv;
+  let txt = ResourceType::Txt;
+  let a = ResourceType::A;
+  let aaaa = ResourceType::Aaaa;
   assert_eq!(
     super::emitted_nsec_types(&dual_stack_records()),
     std::vec![srv, txt],
@@ -1272,11 +1273,7 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
     for msg in [announce_bytes(&recs), filtered_bytes(&recs)] {
       let reader = crate::wire::MessageReader::try_parse(&msg).unwrap();
       let mut checked = 0usize;
-      for rr in reader
-        .answers()
-        .flatten()
-        .chain(reader.additional().flatten())
-      {
+      for rr in reader.answers().chain(reader.additional()) {
         // The RFC 6763 §7.1 SUBTYPE PTRs are the documented exception: they are
         // never offered as §7.1 candidates, so the rule does not answer for them.
         if rr.rtype() == ResourceType::Ptr
@@ -1300,4 +1297,623 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
       );
     }
   }
+}
+
+#[test]
+fn legacy_unicast_response_emits_uncompressed_srv_target() {
+  use crate::wire::{
+    CompressionMode, DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, MessageReader, Rdata,
+    ResourceClass, ResourceType,
+  };
+
+  let mut probe_buf = [0u8; 64];
+  let b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut probe_buf, Header::new())
+      .unwrap()
+      .with_compression_mode(CompressionMode::Unicast);
+  assert_eq!(b.compression_mode(), CompressionMode::Unicast);
+
+  let recs = dual_stack_records();
+  let qname = crate::Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let mut buf = [0u8; 1500];
+  let (n, _) = super::write_legacy_response(
+    &recs,
+    0x4242,
+    &qname,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  let srv_rr = reader
+    .answers()
+    .find(|r| r.rtype() == ResourceType::Srv)
+    .expect("legacy reply must include SRV answer");
+  let Rdata::Srv(srv) = srv_rr.rdata_view().unwrap() else {
+    panic!("expected SRV rdata");
+  };
+  assert!(
+    srv.target().as_uncompressed_wire().is_some(),
+    "RFC 6762 §6.7/§18.14 legacy unicast SRV target must be uncompressed"
+  );
+
+  // Contrast with multicast announce: SRV target compresses `.local.` suffix.
+  let mcast = announce_bytes(&recs);
+  let m_reader = MessageReader::try_parse(&mcast).unwrap();
+  let m_srv_rr = m_reader
+    .answers()
+    .find(|r| r.rtype() == ResourceType::Srv)
+    .expect("multicast announce must include SRV answer");
+  let Rdata::Srv(m_srv) = m_srv_rr.rdata_view().unwrap() else {
+    panic!("expected multicast SRV rdata");
+  };
+  assert!(
+    m_srv.target().as_uncompressed_wire().is_none(),
+    "multicast mDNS SRV target should remain compressed under RFC 6762 §18.14"
+  );
+}
+
+#[test]
+fn legacy_unicast_response_caps_at_512_rolls_back_rrsets_and_sets_tc() {
+  use crate::wire::{MessageReader, ResourceClass, ResourceType};
+  use core::net::{Ipv4Addr, Ipv6Addr};
+
+  let mut recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("x._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 2));
+  recs.add_aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+  recs.add_txt_segment(std::vec![b'a'; 255]);
+  recs.add_txt_segment(std::vec![b'b'; 151]);
+
+  let mut buf = [0u8; 1500];
+  for (qname_str, qtype) in [
+    ("_ipp._tcp.local.", ResourceType::Ptr),
+    ("x._ipp._tcp.local.", ResourceType::Srv),
+    ("x._ipp._tcp.local.", ResourceType::Txt),
+    ("h.local.", ResourceType::A),
+    ("h.local.", ResourceType::Aaaa),
+  ] {
+    let qname = crate::Name::try_from_str(qname_str).unwrap();
+    let (n, emitted) = super::write_legacy_response(
+      &recs,
+      0x7777,
+      &qname,
+      qtype,
+      ResourceClass::In,
+      &mut buf,
+    )
+    .unwrap();
+    assert!(
+      n <= super::LEGACY_UNICAST_MAX_UDP_BYTES,
+      "legacy reply for {qtype} exceeded 512 bytes: {n}"
+    );
+    let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+    assert!(
+      !reader.header().flags().is_truncated(),
+      "complete required answer for {qtype} must leave TC=0 when only supplementary records overflow"
+    );
+    let mut ptr_count = 0usize;
+    let mut srv_count = 0usize;
+    let mut txt_count = 0usize;
+    let mut a_count = 0usize;
+    let mut aaaa_count = 0usize;
+    for rr in reader.answers() {
+      match rr.rtype() {
+        ResourceType::Ptr => ptr_count += 1,
+        ResourceType::Srv => srv_count += 1,
+        ResourceType::Txt => txt_count += 1,
+        ResourceType::A => a_count += 1,
+        ResourceType::Aaaa => aaaa_count += 1,
+        other => panic!("unexpected record type in legacy reply: {other:?}"),
+      }
+    }
+    assert_eq!(emitted.ptr(), ptr_count == 1);
+    assert_eq!(emitted.srv(), srv_count == 1);
+    assert_eq!(emitted.txt(), txt_count == 1);
+    assert_eq!(emitted.a_slice().len(), a_count);
+    assert!(
+      a_count == 0 || a_count == 2,
+      "A RRset must be emitted atomically (0 or 2), got {a_count}"
+    );
+    assert_eq!(emitted.aaaa_slice().len(), aaaa_count);
+    // The directly queried RRset must be prioritized first and survive inside 512B.
+    match qtype {
+      ResourceType::Ptr => assert_eq!(ptr_count, 1),
+      ResourceType::Srv => assert_eq!(srv_count, 1),
+      ResourceType::Txt => assert_eq!(txt_count, 1),
+      ResourceType::A => assert_eq!(a_count, 2),
+      ResourceType::Aaaa => assert_eq!(aaaa_count, 1),
+      _ => {}
+    }
+  }
+
+  // `write_legacy_meta_response` sets TC=1 when only header + question fit.
+  let meta = crate::Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut tight = [0u8; 50];
+  let n_meta = super::write_legacy_meta_response(
+    &recs,
+    0x8888,
+    &meta,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut tight,
+  )
+  .unwrap();
+  let meta_reader = MessageReader::try_parse(&tight[..n_meta]).unwrap();
+  assert!(meta_reader.header().flags().is_truncated());
+  assert_eq!(meta_reader.header().answer_count(), 0);
+}
+
+#[test]
+fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
+  use crate::wire::{MessageReader, ResourceClass, ResourceType};
+  use core::net::Ipv4Addr;
+
+  // (1) Subtype browse query with 8 distinct 63-byte subtype labels: the
+  // queried subtype PTR must survive 512-byte truncation in its own RRset
+  // checkpoint, and goodbye encoding for `emitted` must retract ONLY the
+  // emitted subtype owners.
+  let mut sub_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  sub_recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  for idx in 0u8..8 {
+    let mut label = std::string::String::with_capacity(63);
+    label.push('_');
+    label.push(char::from(b'a' + idx));
+    for _ in 0..61 {
+      label.push(char::from(b'0' + idx));
+    }
+    sub_recs.add_subtype(&label).unwrap();
+  }
+  let target_sub = sub_recs.subtype_names()[7].clone();
+  let mut buf = [0u8; 1500];
+  let (n, emitted) = super::write_legacy_response(
+    &sub_recs,
+    0x1111,
+    &target_sub,
+    ResourceType::Ptr,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let reader = MessageReader::try_parse(&buf[..n]).unwrap();
+  assert!(
+    !reader.header().flags().is_truncated(),
+    "complete queried subtype PTR must leave TC=0 when only supplementary subtypes overflow"
+  );
+  let mut wire_sub_ptrs = std::vec::Vec::new();
+  for rr in reader.answers() {
+    if rr.rtype() == ResourceType::Ptr
+      && !crate::endpoint::names_match_record(sub_recs.service_type(), &rr)
+    {
+      let owner = crate::Name::from_wire_labels(rr.name().labels()).unwrap();
+      wire_sub_ptrs.push(owner);
+    }
+  }
+  assert!(
+    wire_sub_ptrs.iter().any(|s| s.same_owner(&target_sub)),
+    "the queried subtype PTR must survive 512-byte truncation"
+  );
+  assert!(
+    wire_sub_ptrs.len() < 8,
+    "not all 8 63-byte subtypes can fit in 512B; got {}",
+    wire_sub_ptrs.len()
+  );
+  let super::EmittedSubtypes::Subset(tracked) = emitted.emitted_subtypes() else {
+    panic!(
+      "expected EmittedSubtypes::Subset, got {:?}",
+      emitted.emitted_subtypes()
+    );
+  };
+  assert_eq!(tracked.len(), wire_sub_ptrs.len());
+  for s in &wire_sub_ptrs {
+    assert!(tracked.iter().any(|t| t.same_owner(s)));
+  }
+
+  // Goodbye written from `emitted.emitted_subtypes()` retracts ONLY the exact
+  // subtype PTRs that were actually emitted.
+  let mut gb_buf = [0u8; 1500];
+  let gb_len = super::write_goodbye(
+    &sub_recs,
+    &mut gb_buf,
+    false,
+    false,
+    false,
+    emitted.emitted_subtypes(),
+    core::iter::empty(),
+    core::iter::empty(),
+    true,
+    true,
+  )
+  .unwrap();
+  let gb_reader = MessageReader::try_parse(&gb_buf[..gb_len]).unwrap();
+  let gb_owners: std::vec::Vec<_> = gb_reader
+    .answers()
+    .map(|r| crate::Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(gb_owners.len(), tracked.len());
+  for s in tracked {
+    assert!(gb_owners.iter().any(|g| g.same_owner(s)));
+  }
+
+  // (2) Host ANY query (`h.local. ANY`) with large TXT (200 + 220 bytes):
+  // the queried host's A record must be prioritized before TXT so the reply
+  // answers the host instead of exhausting 512B on unrelated TXT data.
+  let mut any_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  any_recs.add_a(Ipv4Addr::new(192, 0, 2, 20));
+  any_recs.add_txt_segment(std::vec![b'x'; 200]);
+  any_recs.add_txt_segment(std::vec![b'y'; 220]);
+
+  let host_q = any_recs.host().clone();
+  let (n_host, emitted_host) = super::write_legacy_response(
+    &any_recs,
+    0x2222,
+    &host_q,
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_host <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let host_reader = MessageReader::try_parse(&buf[..n_host]).unwrap();
+  assert!(
+    !host_reader.header().flags().is_truncated(),
+    "complete host ANY answer must leave TC=0 when only supplementary TXT overflows"
+  );
+  assert!(
+    host_reader
+      .answers()
+      .any(|r| r.rtype() == ResourceType::A && crate::endpoint::names_match_record(&host_q, &r)),
+    "host ANY query must include the host A record ahead of oversized TXT"
+  );
+  assert_eq!(emitted_host.a_slice(), &[Ipv4Addr::new(192, 0, 2, 20)]);
+
+  // (3) Instance ANY query (`p._ipp._tcp.local. ANY`) with large TXT: SRV and
+  // TXT at the queried instance are prioritized ahead of supplementary PTRs.
+  let inst_q = any_recs.instance().clone();
+  let (n_inst, emitted_inst) = super::write_legacy_response(
+    &any_recs,
+    0x3333,
+    &inst_q,
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_inst <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let inst_reader = MessageReader::try_parse(&buf[..n_inst]).unwrap();
+  assert!(
+    !inst_reader.header().flags().is_truncated(),
+    "complete instance ANY answer (SRV + TXT) must leave TC=0 when only supplementary records overflow"
+  );
+  assert!(
+    inst_reader.answers().any(|r| r.rtype() == ResourceType::Srv),
+    "instance ANY query must include SRV"
+  );
+  assert!(emitted_inst.srv());
+
+  // (4) Overlapping host and subtype browse name (`host == _x._sub._http._tcp.local.`):
+  // an A query at that name with 26 IPv4 addresses (416B) must prioritize the
+  // direct A RRset ahead of supplementary PTR/SRV/TXT so all 26 A records fit
+  // inside 512 bytes.
+  let overlap_owner = crate::Name::try_from_str("_x._sub._http._tcp.local.").unwrap();
+  let mut overlap_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_http._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._http._tcp.local.").unwrap(),
+    overlap_owner.clone(),
+    80,
+    120,
+  );
+  overlap_recs.add_subtype("_x").unwrap();
+  for i in 1u8..=26 {
+    overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, i));
+  }
+  let (n_ov, emitted_ov) = super::write_legacy_response(
+    &overlap_recs,
+    0x4444,
+    &overlap_owner,
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_ov <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let ov_reader = MessageReader::try_parse(&buf[..n_ov]).unwrap();
+  let ov_a_count = ov_reader
+    .answers()
+    .filter(|r| r.rtype() == ResourceType::A)
+    .count();
+  assert_eq!(
+    ov_a_count, 26,
+    "overlapping host/subtype A query must emit all 26 direct A records inside 512B"
+  );
+  assert_eq!(emitted_ov.a_slice().len(), 26);
+
+  // (5) Overlapping host and service-type owner (`host == _http._tcp.local.`):
+  // an A query at `_http._tcp.local.` must prioritize A ahead of PTR.
+  let stype_owner = crate::Name::try_from_str("_http._tcp.local.").unwrap();
+  let mut stype_overlap = crate::records::ServiceRecords::new(
+    stype_owner.clone(),
+    crate::Name::try_from_str("p._http._tcp.local.").unwrap(),
+    stype_owner.clone(),
+    80,
+    120,
+  );
+  for i in 1u8..=26 {
+    stype_overlap.add_a(Ipv4Addr::new(198, 51, 100, i));
+  }
+  let (n_st, emitted_st) = super::write_legacy_response(
+    &stype_overlap,
+    0x5555,
+    &stype_owner,
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_st <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let st_reader = MessageReader::try_parse(&buf[..n_st]).unwrap();
+  assert_eq!(
+    st_reader
+      .answers()
+      .filter(|r| r.rtype() == ResourceType::A)
+      .count(),
+    26
+  );
+  assert_eq!(emitted_st.a_slice().len(), 26);
+
+  // (6) RFC 2181 §9 / RFC 6762 §18.5 TC semantics with oversized TXT
+  // (2 x 255 bytes = 512 bytes of TXT RDATA alone, so TXT never fits in 512B):
+  // - Direct IN A query: complete A fits, supplementary TXT rolls back -> TC=0.
+  // - Direct IN TXT query: required TXT fails to fit -> TC=1.
+  // - Direct instance ANY query: SRV fits, required TXT fails to fit -> TC=1.
+  let mut big_txt_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("big._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  big_txt_recs.add_a(Ipv4Addr::new(192, 0, 2, 55));
+  big_txt_recs.add_txt_segment(std::vec![b'a'; 255]);
+  big_txt_recs.add_txt_segment(std::vec![b'b'; 255]);
+
+  let (n_a, emitted_a) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6661,
+    big_txt_recs.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_a = MessageReader::try_parse(&buf[..n_a]).unwrap();
+  assert!(
+    !r_a.header().flags().is_truncated(),
+    "complete IN A answer must leave TC=0 when oversized supplementary TXT rolls back"
+  );
+  assert_eq!(emitted_a.a_slice(), &[Ipv4Addr::new(192, 0, 2, 55)]);
+  assert!(!emitted_a.txt());
+
+  let (n_txt, emitted_txt) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6662,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_txt = MessageReader::try_parse(&buf[..n_txt]).unwrap();
+  assert!(
+    r_txt.header().flags().is_truncated(),
+    "direct IN TXT query whose required TXT overflows 512B must set TC=1"
+  );
+  assert!(!emitted_txt.txt());
+
+  let (n_any, emitted_any) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6663,
+    big_txt_recs.instance(),
+    ResourceType::Any,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_any = MessageReader::try_parse(&buf[..n_any]).unwrap();
+  assert!(
+    r_any.header().flags().is_truncated(),
+    "direct instance ANY query whose required TXT overflows 512B must set TC=1"
+  );
+  assert!(emitted_any.srv());
+  assert!(!emitted_any.txt());
+
+  // (7) Non-IN class (CH = 3) for the same oversized-TXT service emits zero IN
+  // answers and leaves TC=0, while QCLASS=ANY still classifies the IN TXT as
+  // required and sets TC=1.
+  let ch_class = ResourceClass::from_u16(3);
+  let (n_ch, emitted_ch) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6664,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ch_class,
+    &mut buf,
+  )
+  .unwrap();
+  let r_ch = MessageReader::try_parse(&buf[..n_ch]).unwrap();
+  assert!(
+    !r_ch.header().flags().is_truncated(),
+    "CH/TXT query must not set TC=1 when an IN TXT record overflows"
+  );
+  assert_eq!(r_ch.header().answer_count(), 0);
+  assert!(emitted_ch.is_empty());
+
+  let (n_any_class, emitted_any_class) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6665,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ResourceClass::Any,
+    &mut buf,
+  )
+  .unwrap();
+  let r_any_class = MessageReader::try_parse(&buf[..n_any_class]).unwrap();
+  assert!(
+    r_any_class.header().flags().is_truncated(),
+    "ANY/TXT query must set TC=1 when the required IN TXT record overflows"
+  );
+  assert!(!emitted_any_class.txt());
+
+  // Meta legacy response also ignores non-IN classes (CH).
+  let meta = crate::Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let n_meta_ch = super::write_legacy_meta_response(
+    &big_txt_recs,
+    0x6666,
+    &meta,
+    ResourceType::Ptr,
+    ch_class,
+    &mut buf,
+  )
+  .unwrap();
+  let r_meta_ch = MessageReader::try_parse(&buf[..n_meta_ch]).unwrap();
+  assert!(!r_meta_ch.header().flags().is_truncated());
+  assert_eq!(r_meta_ch.header().answer_count(), 0);
+
+  // (8) Duplicate scoped AAAA addresses (17 distinct + 1 duplicate with a
+  // second interface scope): the 17 distinct compressed AAAA answers fit in
+  // 504 bytes (<= 512), whereas emitting the duplicate would hit 532 bytes and
+  // roll back the whole RRset. Also verify duplicate A and subtype dedup while
+  // keeping original scoped entries intact on ServiceRecords.
+  let mut dedup_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("host.local.").unwrap(),
+    631,
+    120,
+  );
+  let dup_v6 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+  dedup_recs.add_aaaa_scoped(dup_v6, 1);
+  for i in 2u16..=17 {
+    dedup_recs.add_aaaa_scoped(core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i), 1);
+  }
+  dedup_recs.add_aaaa_scoped(dup_v6, 2);
+  assert_eq!(dedup_recs.aaaa_addrs_slice().len(), 18);
+  assert_eq!(dedup_recs.aaaa_scopes_slice().len(), 18);
+
+  let (n_aaaa, emitted_aaaa) = super::write_legacy_response(
+    &dedup_recs,
+    0x7771,
+    dedup_recs.host(),
+    ResourceType::Aaaa,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert_eq!(n_aaaa, 504);
+  let r_aaaa = MessageReader::try_parse(&buf[..n_aaaa]).unwrap();
+  assert!(
+    !r_aaaa.header().flags().is_truncated(),
+    "17 distinct compressed AAAA answers must fit in 504 bytes with TC=0 despite scoped duplicate"
+  );
+  let wire_aaaa = r_aaaa
+    .answers()
+    .filter(|r| r.rtype() == ResourceType::Aaaa)
+    .count();
+  assert_eq!(wire_aaaa, 17);
+  assert_eq!(emitted_aaaa.aaaa_slice().len(), 17);
+  assert_eq!(dedup_recs.aaaa_scopes_slice().len(), 18);
+
+  // Duplicate A and duplicate case-variant subtypes deduplicate on the wire.
+  let mut small_dup = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("host.local.").unwrap(),
+    631,
+    120,
+  );
+  let ip_dup = Ipv4Addr::new(192, 0, 2, 1);
+  small_dup.add_a(ip_dup);
+  small_dup.add_a(ip_dup);
+  small_dup.add_subtype("_printer").unwrap();
+  small_dup.add_subtype("_PRINTER").unwrap();
+  let (n_small, emitted_small) = super::write_legacy_response(
+    &small_dup,
+    0x7772,
+    small_dup.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_small = MessageReader::try_parse(&buf[..n_small]).unwrap();
+  assert_eq!(
+    r_small
+      .answers()
+      .filter(|r| r.rtype() == ResourceType::A)
+      .count(),
+    1
+  );
+  assert_eq!(emitted_small.a_slice(), &[ip_dup]);
+  let sub_count = r_small
+    .answers()
+    .filter(|r| {
+      r.rtype() == ResourceType::Ptr
+        && !crate::endpoint::names_match_record(small_dup.service_type(), r)
+    })
+    .count();
+  assert_eq!(sub_count, 1);
+
+  // (9) Many distinct configured subtypes (256): an unrelated host A query
+  // emits the complete A answer with TC=0 and tracks only the bounded distinct
+  // supplementary subtype subset without scanning quadratically.
+  let mut many_subs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  many_subs.add_a(Ipv4Addr::new(192, 0, 2, 77));
+  for i in 0u16..256 {
+    let label = std::format!("_s{i}");
+    many_subs.add_subtype(&label).unwrap();
+  }
+  let (n_many, emitted_many) = super::write_legacy_response(
+    &many_subs,
+    0x7773,
+    many_subs.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_many <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let r_many = MessageReader::try_parse(&buf[..n_many]).unwrap();
+  assert!(!r_many.header().flags().is_truncated());
+  assert_eq!(emitted_many.a_slice(), &[Ipv4Addr::new(192, 0, 2, 77)]);
+  assert!(matches!(
+    emitted_many.emitted_subtypes(),
+    super::EmittedSubtypes::Subset(v) if !v.is_empty() && v.len() < 256
+  ));
 }

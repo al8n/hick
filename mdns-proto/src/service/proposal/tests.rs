@@ -1,7 +1,7 @@
 //! Unit tests for the §8.2 fold and for the peer-side bytes it compares.
 //!
-//! They live here because nothing outside this module chooses an [`RdataForm`]
-//! for §8.2 — that seal is the point of the module — so the `AS_SENT` rendering
+//! They live here because nothing outside this module chooses a [`CanonicalRdataForm`]
+//! for §8.2 — that seal is the point of the module — so the `MDNS_AS_SENT` rendering
 //! of a peer record is only reachable from in here. The behaviour a caller CAN
 //! reach is tested through `Service` in `service::tests`.
 
@@ -10,9 +10,9 @@ use super::*;
 /// Build a one-record message and hand back the parsed record's tiebreak bytes.
 fn tiebreak_bytes_of(msg: &[u8]) -> std::vec::Vec<u8> {
   let reader = crate::wire::MessageReader::try_parse(msg).unwrap();
-  let rec = reader.additional().flatten().next().unwrap();
+  let rec = reader.additional().next().unwrap();
   let mut out = std::vec::Vec::new();
-  rec.write_canonical_rdata(RdataForm::AS_SENT, &mut out).unwrap();
+  write_canonical_rdata(&rec, CanonicalRdataForm::MDNS_AS_SENT, &mut out).unwrap();
   out
 }
 
@@ -132,10 +132,9 @@ fn comparability_of_unparsed_rdata_is_a_per_type_question() {
   fn bytes_of(rtype: u16, rdata: &[u8], extra_questions: usize) -> Result<std::vec::Vec<u8>, ()> {
     let msg = message(rtype, rdata, extra_questions);
     let reader = crate::wire::MessageReader::try_parse(&msg).unwrap();
-    let rec = reader.additional().flatten().next().ok_or(())?;
+    let rec = reader.additional().next().ok_or(())?;
     let mut out = std::vec::Vec::new();
-    rec
-      .write_canonical_rdata(RdataForm::AS_SENT, &mut out)
+    write_canonical_rdata(&rec, CanonicalRdataForm::MDNS_AS_SENT, &mut out)
       .map(|()| out)
       .map_err(|_| ())
   }
@@ -209,19 +208,55 @@ fn comparability_of_unparsed_rdata_is_a_per_type_question() {
   // (5) THE OTHER HALF OF (1), and the one an earlier revision got backwards.
   // SIG(24), NXT(30), NAPTR(35) and A6(38) are ABSENT from RFC 6762 §18.14, and
   // §18.14 closes its list: "names that appear within the rdata of any type not
-  // listed above MUST NOT be compressed". Absence is therefore a positive fact —
-  // these never carry a pointer, so their bytes are self-contained and compare
-  // verbatim like any other unlisted type. Reading absence as "eligible with a
-  // layout we cannot locate" made this crate abandon comparisons that every
-  // conforming peer completes, which is (1)'s duplicate-ownership outcome
-  // reached by declining instead of by refusing.
-  for rtype in [24u16, 30, 35, 38] {
-    assert_eq!(
-      bytes_of(rtype, &[0x00, 0x0A, 0x00, 0x0A, 0x00], 0),
-      Ok(std::vec![0x00, 0x0A, 0x00, 0x0A, 0x00]),
-      "rtype {rtype} is absent from §18.14, so its rdata compares verbatim"
-    );
-  }
+  // listed above MUST NOT be compressed". Uncompressed valid records compare
+  // verbatim (preserving embedded-name case), while illegal compression pointers
+  // inside SIG, NXT, or NAPTR RDATA are rejected rather than decompressed.
+  let mut sig_valid = std::vec![0u8; 18];
+  sig_valid.extend_from_slice(b"\x03Sig\x05local\x00\xAB\xCD");
+  assert_eq!(
+    bytes_of(24, &sig_valid, 0),
+    Ok(sig_valid),
+    "uncompressed SIG(24) is absent from §18.14 and compares verbatim"
+  );
+  let mut sig_compressed = std::vec![0u8; 18];
+  sig_compressed.extend_from_slice(&[0xC0, 0x0C, 0xAB, 0xCD]);
+  assert_eq!(
+    bytes_of(24, &sig_compressed, 0),
+    Err(()),
+    "SIG(24) with an illegal compression pointer is rejected under §18.14"
+  );
+
+  let nxt_valid = b"\x03Nxt\x05local\x00\x40\x01".to_vec();
+  assert_eq!(
+    bytes_of(30, &nxt_valid, 0),
+    Ok(nxt_valid),
+    "uncompressed NXT(30) is absent from §18.14 and compares verbatim"
+  );
+  assert_eq!(
+    bytes_of(30, &[0xC0, 0x0C, 0x40, 0x01], 0),
+    Err(()),
+    "NXT(30) with an illegal compression pointer is rejected under §18.14"
+  );
+
+  let mut naptr_valid = std::vec![0x00, 0x0A, 0x00, 0x0A, 0x01, b'S', 0x00, 0x00];
+  naptr_valid.extend_from_slice(b"\x05Naptr\x05local\x00");
+  assert_eq!(
+    bytes_of(35, &naptr_valid, 0),
+    Ok(naptr_valid),
+    "uncompressed NAPTR(35) is absent from §18.14 and compares verbatim"
+  );
+  let naptr_compressed = [0x00, 0x0A, 0x00, 0x0A, 0x01, b'S', 0x00, 0x00, 0xC0, 0x0C];
+  assert_eq!(
+    bytes_of(35, &naptr_compressed, 0),
+    Err(()),
+    "NAPTR(35) with an illegal compression pointer is rejected under §18.14"
+  );
+
+  assert_eq!(
+    bytes_of(38, &[0x00, 0x0A, 0x00, 0x0A, 0x00], 0),
+    Ok(std::vec![0x00, 0x0A, 0x00, 0x0A, 0x00]),
+    "A6(38) is absent from §18.14 and compares verbatim"
+  );
 }
 
 /// §8.2.1's length rule, at the level the fold implements it: equal on every
@@ -664,13 +699,15 @@ fn anything_undecodable_yields_no_verdict() {
   bad_question.extend_from_slice(&(0x8000u16 | 1).to_be_bytes());
   tying_pair(&mut bad_question);
 
-  let cases: [(&str, &std::vec::Vec<u8>, Verdict); 5] = [
+  // An UNPARSEABLE authority record is rejected upfront by `MessageReader::try_parse`
+  // before `adjudicate` can even run.
+  assert!(
+    crate::wire::MessageReader::try_parse(&bad_authority).is_err(),
+    "truncated authority record must fail upfront during message framing"
+  );
+
+  let cases: [(&str, &std::vec::Vec<u8>, Verdict); 4] = [
     ("control: a readable tying proposal IS adjudicated", &control, Verdict::WeHold),
-    (
-      "an authority section that stops parsing partway",
-      &bad_authority,
-      Verdict::Abandoned(Abandon::UnparseableAuthority),
-    ),
     (
       "a record whose owner name will not decode",
       &bad_owner,

@@ -4,6 +4,7 @@ resolver = "3"
 
 [workspace.dependencies]
 bytes = { version = "1", default-features = false }
+dns-proto = { git = "https://github.com/al8n/phare", rev = "bf0be5bec473ca71c0afb3ab5c7c0fbd86f9f6d7", default-features = false }
 hick = { version = "0.3", path = "hick", default-features = false }
 hick-trace = { version = "0.2", path = "hick-trace", default-features = false }
 mdns-proto = { version = "0.4", path = "mdns-proto", default-features = false }

@@ -69,7 +69,7 @@ fn header_try_parse_is_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over [`Flags`] mutators and [`Header::write`].
+  /// Shim over [`Flags`] mutators and [`Header::write_into`].
   fn shim_header_write_and_flags(
     id: u16,
     bits: u16,
@@ -80,17 +80,17 @@ no_panic_shim! {
     out: &mut [u8],
   ) -> bool {
     let mut flags = Flags::from_u16(bits)
-      .with_response()
+      .with_response(true)
       .with_opcode(Opcode::Query)
-      .with_authoritative()
-      .with_truncated()
+      .with_authoritative(true)
+      .with_truncated(true)
       .with_response_code(ResponseCode::NoError);
     flags
-      .clear_truncated()
-      .clear_authoritative()
-      .clear_response()
-      .set_response()
-      .set_authoritative()
+      .set_truncated(false)
+      .set_authoritative(false)
+      .set_response(false)
+      .set_response(true)
+      .set_authoritative(true)
       .set_opcode(Opcode::Query)
       .set_response_code(ResponseCode::NoError);
     let mut hdr = Header::new()
@@ -100,8 +100,8 @@ no_panic_shim! {
       .with_answer_count(an)
       .with_authority_count(ns)
       .with_additional_count(ar);
-    hdr.flags_mut().set_truncated();
-    hdr.write(out).is_ok()
+    hdr.flags_mut().set_truncated(true);
+    hdr.write_into(out).is_ok()
   }
 }
 
@@ -166,7 +166,7 @@ fn name_parse_and_labels_are_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over [`NameRef::equals_ignoring_case`].
+  /// Shim over [`NameRef::eq_ignore_ascii_case`].
   fn shim_name_equals_ignoring_case(buf: &[u8], off_a: usize, off_b: usize) -> bool {
     let Ok((a, _)) = NameRef::try_parse(buf, off_a) else {
       return false;
@@ -174,7 +174,7 @@ no_panic_shim! {
     let Ok((b, _)) = NameRef::try_parse(buf, off_b) else {
       return false;
     };
-    a.equals_ignoring_case(&b)
+    a.eq_ignore_ascii_case(&b).unwrap_or(false)
   }
 }
 
@@ -200,7 +200,8 @@ no_panic_shim! {
   fn shim_question_try_parse(buf: &[u8], offset: usize) -> bool {
     match QuestionRef::try_parse(buf, offset) {
       Ok((q, _next)) => {
-        let _ = (q.qtype(), q.qclass(), q.unicast_response_requested());
+        let mc = q.mdns_class();
+        let _ = (q.qtype(), mc.class(), mc.high_bit());
         true
       }
       Err(_) => false,
@@ -233,21 +234,18 @@ no_panic_shim! {
     };
     let detail = match rdata {
       Rdata::A(a) => usize::from(a.addr().octets()[0]),
-      Rdata::AAAA(a) => usize::from(a.addr().octets()[0]),
+      Rdata::Aaaa(a) => usize::from(a.addr().octets()[0]),
       Rdata::Ptr(p) => usize::from(p.target().start()),
       Rdata::Cname(c) => usize::from(c.target().start()),
       Rdata::Srv(s) => usize::from(s.port()),
       Rdata::Txt(t) => {
         let mut count = 0usize;
         for seg in t.segments() {
-          match seg {
-            Ok(bytes) => count = count.saturating_add(bytes.len()),
-            Err(_) => return 0,
-          }
+          count = count.saturating_add(seg.len());
         }
         count
       }
-      Rdata::Nsec(n) => n.type_bitmap_slice().len(),
+      Rdata::Nsec(n) => n.type_bitmap().as_bytes().len(),
       Rdata::Other(raw) => raw.len(),
       _ => 0,
     };
@@ -267,14 +265,14 @@ fn record_parse_and_rdata_view_are_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over [`Txt::segments`].
+  /// Shim over [`Txt::try_parse`] and [`Txt::segments`].
   fn shim_txt_segments(rdata: &[u8]) -> usize {
+    let Ok(txt) = Txt::try_parse(rdata) else {
+      return 0;
+    };
     let mut total = 0usize;
-    for seg in Txt::from_rdata(rdata).segments() {
-      match seg {
-        Ok(bytes) => total = total.saturating_add(bytes.len()),
-        Err(_) => return 0,
-      }
+    for seg in txt.segments() {
+      total = total.saturating_add(seg.len());
     }
     total
   }
@@ -298,29 +296,21 @@ no_panic_shim! {
       return 0;
     };
     let mut items = 0usize;
-    for q in reader.questions() {
-      if q.is_ok() {
+    for _q in reader.questions() {
+      items = items.saturating_add(1);
+    }
+    for rec in reader.answers() {
+      if rec.rdata_view().is_ok() {
         items = items.saturating_add(1);
       }
     }
-    for r in reader.answers() {
-      if let Ok(rec) = r
-        && rec.rdata_view().is_ok()
-      {
+    for rec in reader.authority() {
+      if rec.rdata_view().is_ok() {
         items = items.saturating_add(1);
       }
     }
-    for r in reader.authority() {
-      if let Ok(rec) = r
-        && rec.rdata_view().is_ok()
-      {
-        items = items.saturating_add(1);
-      }
-    }
-    for r in reader.additional() {
-      if let Ok(rec) = r
-        && rec.rdata_view().is_ok()
-      {
+    for rec in reader.additional() {
+      if rec.rdata_view().is_ok() {
         items = items.saturating_add(1);
       }
     }
@@ -332,7 +322,7 @@ no_panic_shim! {
 fn message_reader_all_sections_are_panic_free() {
   let mut buf = [0u8; 512];
   let len = {
-    let hdr = Header::new().with_flags(Flags::new().with_response().with_authoritative());
+    let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut buf, hdr).expect("builder");
     b.push_question_str(
@@ -346,7 +336,7 @@ fn message_reader_all_sections_are_panic_free() {
       .expect("answer");
     b.push_a_authority_str("host.local.", 120, Ipv4Addr::new(192, 0, 2, 1))
       .expect("authority");
-    b.push_nsec_additional_str("host.local.", 120, &[1], true)
+    b.push_nsec_additional_str("host.local.", 120, &[ResourceType::A], true)
       .expect("additional");
     b.finish().expect("finish")
   };
@@ -426,7 +416,7 @@ no_panic_shim! {
     cache_flush: bool,
     out: &mut [u8],
   ) -> usize {
-    let hdr = Header::new().with_flags(Flags::new().with_response().with_authoritative());
+    let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
     let Ok(mut b) = MessageBuilder::<DEFAULT_COMPRESSION_TABLE>::try_new(out, hdr) else {
       return 0;
     };
@@ -476,24 +466,26 @@ fn builder_srv_and_txt_are_panic_free() {
 }
 
 no_panic_shim! {
-  /// Shim over bare `MessageBuilder` NSEC encoding with checkpoint/restore rollback.
+  /// Shim over bare `MessageBuilder` NSEC encoding with checkpoint/rollback.
   fn shim_builder_nsec_and_checkpoint(
     name: &str,
     ttl: u32,
-    present_types: &[u16],
+    present_types: &[ResourceType],
     cache_flush: bool,
     out: &mut [u8],
   ) -> usize {
-    let hdr = Header::new().with_flags(Flags::new().with_response().with_authoritative());
+    let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
     let Ok(mut b) = MessageBuilder::<DEFAULT_COMPRESSION_TABLE>::try_new(out, hdr) else {
       return 0;
     };
-    let cp = b.checkpoint();
-    if b
+    let mut cp = b.checkpoint();
+    if cp
       .push_nsec_additional_str(name, ttl, present_types, cache_flush)
-      .is_err()
+      .is_ok()
     {
-      b.restore(cp);
+      cp.commit();
+    } else {
+      cp.rollback();
     }
     b.finish().unwrap_or(0)
   }
@@ -502,7 +494,12 @@ no_panic_shim! {
 #[test]
 fn builder_nsec_and_checkpoint_are_panic_free() {
   let mut buf = [0u8; 256];
-  let types = [1u16, 16, 28, 33];
+  let types = [
+    ResourceType::A,
+    ResourceType::Txt,
+    ResourceType::Aaaa,
+    ResourceType::Srv,
+  ];
   assert!(
     shim_builder_nsec_and_checkpoint(
       black_box("host.local."),

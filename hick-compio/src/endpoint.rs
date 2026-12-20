@@ -20,7 +20,7 @@ use hick_udp::{
 };
 use mdns_proto::{
   Name, QuerySpec, ServiceSpec,
-  wire::{A, AAAA, ResourceType},
+  wire::{A, Aaaa, ResourceType},
 };
 
 use crate::{
@@ -298,7 +298,7 @@ impl Endpoint {
       .start_query(QuerySpec::new(host.clone(), ResourceType::A).with_timeout(remaining()))
       .await?;
     let qaaaa = self
-      .start_query(QuerySpec::new(host, ResourceType::AAAA).with_timeout(remaining()))
+      .start_query(QuerySpec::new(host, ResourceType::Aaaa).with_timeout(remaining()))
       .await?;
     let mut ipv4: Vec<Ipv4Addr> = Vec::new();
     let mut ipv6: Vec<Ipv6Addr> = Vec::new();
@@ -315,12 +315,12 @@ impl Endpoint {
       match result {
         Some(QueryEvent::Answer(ans)) => match &queries[idx].1 {
           Step::A(_) if ans.rtype() == ResourceType::A => {
-            if let Ok(r) = A::try_from_rdata(ans.rdata_slice()) {
+            if let Ok(r) = A::try_parse(ans.rdata_slice()) {
               push_capped(&mut ipv4, r.addr());
             }
           }
-          Step::AAAA(_) if ans.rtype() == ResourceType::AAAA => {
-            if let Ok(r) = AAAA::try_from_rdata(ans.rdata_slice()) {
+          Step::AAAA(_) if ans.rtype() == ResourceType::Aaaa => {
+            if let Ok(r) = Aaaa::try_parse(ans.rdata_slice()) {
               push_capped(&mut ipv6, r.addr());
             }
           }

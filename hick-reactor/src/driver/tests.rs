@@ -2170,7 +2170,7 @@ async fn dropped_reply_reclaiming_register_keeps_old_name_goodbye() {
     let target = Name::try_from_str("rival-host.local.").unwrap();
     let mut cbuf = [0u8; 512];
     let mut header = Header::new();
-    header.flags_mut().set_response();
+    header.flags_mut().set_response(true);
     let mut b = MessageBuilder::<'_, 32>::try_new(&mut cbuf, header).unwrap();
     b.push_srv_answer(&old_inst, 120, 0, 0, 9999, &target, true)
       .unwrap();
@@ -2322,7 +2322,7 @@ async fn proto_emitted_host_conflict_retires_and_gcs_the_service() {
   let conflict = {
     let mut cbuf = [0u8; 512];
     let mut header = Header::new();
-    header.flags_mut().set_response();
+    header.flags_mut().set_response(true);
     let mut b = MessageBuilder::<'_, 32>::try_new(&mut cbuf, header).unwrap();
     b.push_a_answer(&host, 120, Ipv4Addr::new(10, 0, 0, 99), true)
       .unwrap();
@@ -3181,7 +3181,7 @@ async fn a_surviving_rename_retracts_its_old_name_on_both_families() {
     let target = Name::try_from_str("rival-host.local.").unwrap();
     let mut cbuf = [0u8; 512];
     let mut header = Header::new();
-    header.flags_mut().set_response();
+    header.flags_mut().set_response(true);
     let mut b = MessageBuilder::<'_, 32>::try_new(&mut cbuf, header).unwrap();
     b.push_srv_answer(&old_inst, 120, 0, 0, 9999, &target, true)
       .unwrap();
@@ -3392,7 +3392,7 @@ async fn a_surviving_rename_supersedes_the_credits_recorded_before_it() {
     let target = Name::try_from_str("rival-host.local.").unwrap();
     let mut cbuf = [0u8; 512];
     let mut header = Header::new();
-    header.flags_mut().set_response();
+    header.flags_mut().set_response(true);
     let mut b = MessageBuilder::<'_, 32>::try_new(&mut cbuf, header).unwrap();
     b.push_srv_answer(&old_inst, 120, 0, 0, 9999, &target, true)
       .unwrap();

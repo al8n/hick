@@ -6,13 +6,13 @@
 //! §8.2's comparison only resolves a name if BOTH hosts compute the same
 //! function over the same two lists. That makes the two serializers a matched
 //! PAIR — [`our_proposal`] for the bytes we transmit, and
-//! [`RdataForm::AS_SENT`](crate::wire::RdataForm::AS_SENT) applied to the peer's
+//! [`CanonicalRdataForm::MDNS_AS_SENT`](crate::wire::CanonicalRdataForm::MDNS_AS_SENT) applied to the peer's
 //! record for the bytes the peer transmitted — and a pair is only correct
 //! together.
 //!
 //! The peer's side is no longer a serializer of this module's own. There is ONE
-//! rdata decoder in this crate — `wire::Ref::write_canonical_rdata` — and the
-//! §8.2 form is one of its three [`RdataForm`](crate::wire::RdataForm) settings.
+//! rdata decoder in this crate — `wire::write_canonical_rdata` — and the
+//! §8.2 form is one of its [`CanonicalRdataForm`](crate::wire::CanonicalRdataForm) settings.
 //! That is deliberate: the identity form ("are these two records the same
 //! record", used by §7.1 known-answer suppression and the §9 screen) normalises
 //! where §8.2 must not, and when the two were separate functions they also
@@ -25,7 +25,11 @@
 //! module exports is a finished [`Verdict`]. A caller cannot reach past the
 //! verdict and pick a form.
 
-use crate::{records::ServiceRecords, service::respond, wire::RdataForm};
+use crate::{
+  records::ServiceRecords,
+  service::respond,
+  wire::{CanonicalRdataForm, write_canonical_rdata},
+};
 
 /// RFC 6762 §8.2.1's answer for ONE peer proposal.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -47,10 +51,6 @@ pub(crate) enum Verdict {
 /// than logged here so the trace keeps the service's handle and source address.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Abandon {
-  /// The Authority Section stopped parsing partway. §8.2 requires it to "contain
-  /// *all* the records and proposed rdata being probed for uniqueness", and a
-  /// list we could read only part of is not that list.
-  UnparseableAuthority,
   /// A record's OWNER name would not decode. Name matching answers `false` both
   /// for "a different name" and for "a name I could not read", so this is
   /// checked before scope: the unreadable record may have been the one at our
@@ -58,7 +58,7 @@ pub(crate) enum Abandon {
   UndecodableOwnerName,
   /// An in-scope record's rdata would not decode — a bad RDLENGTH, a TXT length
   /// octet that overruns, or an embedded name that will not decompress. ONE
-  /// reason, because there is one decoder: `wire::Ref::write_canonical_rdata`
+  /// reason, because there is one decoder: `wire::write_canonical_rdata`
   /// parses and decompresses in a single pass, so "would not parse" and "has no
   /// comparison bytes" are no longer separable answers — which is the point,
   /// since a record that is undecodable here must be undecodable everywhere.
@@ -128,7 +128,6 @@ fn fold(
   // datagram, so it is read at most once instead of once per authority record.
   let mut scope = crate::endpoint::ProposalScope::new(|| pp.questions(), ours_records.instance());
   for r in pp.authority() {
-    let r = r.map_err(|_| Abandon::UnparseableAuthority)?;
     // OWNER NAME FIRST, before any filter that could read a decode failure as an
     // answer. `names_match_record` returns false BOTH for "a different name" and
     // for "a name that would not decode" — and `Ref` parsing accepts a
@@ -139,7 +138,7 @@ fn fold(
     // is fully decoded first and any error abandons the whole proposal —
     // including on records owned by names that are not ours, because whose name
     // it is, is exactly what could not be read.
-    if !crate::endpoint::name_fully_decodes(r.name()) {
+    if !crate::endpoint::name_fully_decodes(&r.name()) {
       return Err(Abandon::UndecodableOwnerName);
     }
     // Scope: EXACTLY the endpoint's admission rule, used rather than restated.
@@ -173,7 +172,7 @@ fn fold(
         // would silently shorten the very list being compared.
         let mut elem = std::vec::Vec::new();
         elem.extend_from_slice(&r.rtype().to_u16().to_be_bytes());
-        r.write_canonical_rdata(RdataForm::AS_SENT, &mut elem)
+        write_canonical_rdata(&r, CanonicalRdataForm::MDNS_AS_SENT, &mut elem)
           .map_err(|_| Abandon::UndecodableRdata)?;
         fold.offer(elem);
       }
@@ -203,7 +202,7 @@ fn fold(
 /// actually sent. So this side deliberately LOWERCASES the SRV target and
 /// renders an empty TXT as a single zero-length string — not because §8.2 wants
 /// normalisation (it does not — see
-/// [`RdataForm::AS_SENT`](crate::wire::RdataForm::AS_SENT), the peer side, which
+/// [`CanonicalRdataForm::MDNS_AS_SENT`](crate::wire::CanonicalRdataForm::MDNS_AS_SENT), the peer side, which
 /// normalises nothing) but because that is precisely what
 /// [`crate::wire::MessageBuilder`] emits for us: `write_name` lowercases, and
 /// `push_txt_authority` writes one zero-length string for an empty TXT.
@@ -213,7 +212,7 @@ fn fold(
 /// otherwise an unrelated builder detail. If transmission stops lowercasing,
 /// THIS must stop lowercasing in the same change, or our comparison bytes and
 /// our wire bytes diverge and the tiebreak stops being symmetric with every peer.
-fn our_proposal(our: &ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> {
+pub(super) fn our_proposal(our: &ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> {
   let mut set: std::vec::Vec<std::vec::Vec<u8>> = std::vec::Vec::new();
   // SRV — priority(2 BE) + weight(2 BE) + port(2 BE) + wire-form target name.
   {
@@ -270,7 +269,7 @@ fn our_proposal(our: &ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> {
     }
     for a in our.aaaa_addrs_slice() {
       let mut buf = std::vec::Vec::new();
-      buf.extend_from_slice(&crate::wire::ResourceType::AAAA.to_u16().to_be_bytes());
+      buf.extend_from_slice(&crate::wire::ResourceType::Aaaa.to_u16().to_be_bytes());
       buf.extend_from_slice(&a.octets());
       set.push(buf);
     }
@@ -392,7 +391,7 @@ impl ProposalFold {
 /// bytes against enumerated literals.
 ///
 /// The seal this module exists for is against PRODUCTION code: outside here,
-/// nothing chooses an [`RdataForm`] for §8.2, so nothing can pick the
+/// nothing chooses a [`CanonicalRdataForm`] for §8.2, so nothing can pick the
 /// normalising one by mistake — the failure that silently broke the tiebreak
 /// twice. A `#[cfg(test)]` accessor does not weaken that; it is unreachable from
 /// any shipped path. It exists because the byte-level fixtures in
@@ -409,7 +408,7 @@ pub(crate) fn tiebreak_bytes_for_fixture(
   out: &mut std::vec::Vec<u8>,
 ) -> Result<(), crate::error::ParseError> {
   out.clear();
-  record.write_canonical_rdata(RdataForm::AS_SENT, out)
+  write_canonical_rdata(record, CanonicalRdataForm::MDNS_AS_SENT, out)
 }
 
 #[cfg(test)]

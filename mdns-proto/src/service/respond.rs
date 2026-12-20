@@ -19,7 +19,7 @@ use crate::{
 /// canonical used for §8.2 tiebreak, §9 conflict comparison, and KAS-hint
 /// matching stays byte-symmetric with what a peer actually receives (a peer's
 /// compliant empty TXT — a single 0x00 — canonicalizes to the same bytes under
-/// [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED)).
+/// [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED)).
 // `'a` reads as single-use, but it cannot be elided at our 1.91 MSRV:
 // anonymous lifetimes in `impl Trait` are unstable before they stabilized
 // (rustc E0658), so the lifetime must stay named.
@@ -61,7 +61,7 @@ pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] = [
 ];
 
 /// The canonical rdata forms `records` puts at its INSTANCE name for `rtype`, in
-/// the SAME byte format [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED)
+/// the SAME byte format [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED)
 /// produces for a peer record — so a §9 conflict check can tell identical
 /// (consistent) rdata from a real conflict. SRV → priority+weight+port (BE) +
 /// lowercased wire-form host; TXT → length-prefixed segments; NSEC → see
@@ -215,15 +215,10 @@ fn push_service_nsec<const COMP_N: usize>(
   records: &ServiceRecords,
 ) -> bool {
   let types = emitted_nsec_types(records);
-  let checkpoint = b.checkpoint();
-  if b
-    .push_nsec_additional(records.instance(), records.ttl_secs(), &types, true)
-    .is_err()
-  {
-    b.restore(checkpoint);
-    return false;
-  }
-  true
+  b.try_with_checkpoint(|scope| {
+    scope.push_nsec_additional(records.instance(), records.ttl_secs(), &types, true)
+  })
+  .is_ok()
 }
 
 /// The types a service instance name owns IN ITS OWN RIGHT: `{SRV, TXT}`
@@ -234,8 +229,8 @@ fn push_service_nsec<const COMP_N: usize>(
 /// answer to "what is at that name" — ask [`instance_rrset_types`] for what this
 /// record set puts there, and [`emitted_nsec_types`] for how far that may be
 /// asserted.
-pub(crate) const INSTANCE_NSEC_TYPES: [u16; 2] =
-  [ResourceType::Srv.to_u16(), ResourceType::Txt.to_u16()];
+pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
+  [ResourceType::Srv, ResourceType::Txt];
 
 /// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — this record set's
 /// view of that name, which is not the same thing as the name's contents; see
@@ -251,14 +246,14 @@ pub(crate) const INSTANCE_NSEC_TYPES: [u16; 2] =
 /// through [`our_nsec_identities`]. While they were separate, the emitted NSEC
 /// asserted `{SRV, TXT}` at a name the same datagram was putting addresses at —
 /// a §6.1 negative answer denying records its own announcement carried.
-fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
-  let mut types: std::vec::Vec<u16> = INSTANCE_NSEC_TYPES.to_vec();
+fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
+  let mut types: std::vec::Vec<ResourceType> = INSTANCE_NSEC_TYPES.to_vec();
   if records.instance().same_owner(records.host()) {
     if !records.a_addrs_slice().is_empty() {
-      types.push(ResourceType::A.to_u16());
+      types.push(ResourceType::A);
     }
     if !records.aaaa_addrs_slice().is_empty() {
-      types.push(ResourceType::AAAA.to_u16());
+      types.push(ResourceType::Aaaa);
     }
   }
   types
@@ -317,45 +312,12 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
 /// Of the two bitmaps available at a shared name, this is also the narrower
 /// denial: `{SRV, TXT, A}` denies one address family where `{SRV, TXT}` denied
 /// both.
-pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<u16> {
+pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
   instance_rrset_types(records)
 }
 
-/// The RFC 4034 §4.1.2 type-bitmap bytes for `present_types`, appended to `out`.
-///
-/// MIRRORS [`crate::wire::MessageBuilder::push_nsec_additional`], which cannot
-/// be reused: it writes through a fixed-size cursor with no allocator, because
-/// it must work on the bare-metal targets. The duplication is pinned by a test
-/// that builds a real NSEC with the builder, parses it back, and requires the
-/// two encodings to be byte-identical — so a change to either side that is not
-/// made to both fails rather than silently un-recognising our own record.
-fn write_nsec_type_bitmap(present_types: &[u16], out: &mut std::vec::Vec<u8>) {
-  let mut bitmap = [0u8; 32];
-  let mut max_byte: Option<usize> = None;
-  for &t in present_types {
-    if t >= 256 {
-      continue;
-    }
-    let byte_idx = usize::from(t >> 3);
-    #[allow(clippy::cast_possible_truncation)]
-    let mask = 0x80u8 >> (t & 0x07);
-    if let Some(slot) = bitmap.get_mut(byte_idx) {
-      *slot |= mask;
-      max_byte = Some(max_byte.map_or(byte_idx, |m| m.max(byte_idx)));
-    }
-  }
-  let Some(max_byte) = max_byte else {
-    return;
-  };
-  let blen = max_byte.saturating_add(1);
-  out.push(0); // window block number 0
-  #[allow(clippy::cast_possible_truncation)]
-  out.push(blen as u8);
-  out.extend(bitmap.iter().take(blen));
-}
-
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the
-/// identity form [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED) yields
+/// identity form [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) yields
 /// for a peer's record: `next_name` — the owner name itself (§6.1) — in
 /// case-folded wire form, then the RFC 4034 §4.1.2 type bitmap.
 ///
@@ -397,10 +359,13 @@ pub(crate) fn our_nsec_identities(records: &ServiceRecords) -> std::vec::Vec<std
 
 /// The instance-NSEC identity for one type bitmap: `next_name` — the owner name
 /// itself (§6.1) — in case-folded wire form, then the RFC 4034 §4.1.2 bitmap.
-fn nsec_identity(records: &ServiceRecords, types: &[u16]) -> std::vec::Vec<u8> {
+fn nsec_identity(records: &ServiceRecords, types: &[ResourceType]) -> std::vec::Vec<u8> {
   let mut out = std::vec::Vec::new();
   super::proposal::write_canonical_wire_name(records.instance().as_str(), &mut out);
-  write_nsec_type_bitmap(types, &mut out);
+  let mut bm_buf = [0u8; 64];
+  if let Ok(n) = crate::wire::TypeBitmap::encode_into(types, &mut bm_buf) {
+    out.extend_from_slice(bm_buf.get(..n).unwrap_or(&[]));
+  }
   out
 }
 
@@ -547,7 +512,7 @@ pub(crate) const fn transmitted_envelope(
 ) -> bool {
   match rtype {
     // The unique instance and host records, every one of them an answer.
-    ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::AAAA => {
+    ResourceType::Srv | ResourceType::Txt | ResourceType::A | ResourceType::Aaaa => {
       matches!(section, RecordSection::Answer) && cache_flush
     }
     // The §6.1 negative response, and the only thing this crate ever writes
@@ -603,7 +568,7 @@ pub(crate) fn emitted_owner_name(
   match rtype {
     ResourceType::Ptr => Some(records.service_type()),
     ResourceType::Srv | ResourceType::Txt | ResourceType::Nsec => Some(records.instance()),
-    ResourceType::A | ResourceType::AAAA => Some(records.host()),
+    ResourceType::A | ResourceType::Aaaa => Some(records.host()),
     _ => None,
   }
 }
@@ -619,8 +584,8 @@ pub(crate) fn write_announce(
 ) -> Result<(usize, bool), EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   // PTR: service-type → instance (RFC 6763 §4.1, required for DNS-SD browsers)
@@ -675,19 +640,27 @@ pub(crate) fn write_meta_response(
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   b.push_ptr_answer(meta_name, records.ttl_secs(), records.service_type())?;
   b.finish()
 }
 
+/// RFC 1035 §4.2.1: maximum UDP DNS payload size for conventional non-EDNS
+/// legacy unicast replies (RFC 6762 §6.7).
+pub(crate) const LEGACY_UNICAST_MAX_UDP_BYTES: usize = 512;
+
 /// Write a legacy unicast RFC 6763 §9 meta reply: echoes the query ID +
 /// meta question, then the single shared meta-PTR `<meta> -> service_type` at
 /// the §6.7-capped TTL with the cache-flush bit cleared. A non-mDNS resolver is
 /// not on the multicast group, so its service-type enumeration must be answered
 /// by a unicast echo — this is the §9 analogue of [`write_legacy_response`].
+///
+/// Caps output at [`LEGACY_UNICAST_MAX_UDP_BYTES`] (512 bytes, RFC 1035 §4.2.1);
+/// if the meta-PTR does not fit after the echoed question, rolls it back and
+/// sets `TC=1`.
 pub(crate) fn write_legacy_meta_response(
   records: &ServiceRecords,
   query_id: u16,
@@ -696,15 +669,30 @@ pub(crate) fn write_legacy_meta_response(
   qclass: ResourceClass,
   out: &mut [u8],
 ) -> Result<usize, EncodeError> {
+  let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
+  let out = out.get_mut(..cap).unwrap_or_default();
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
   b.push_question(meta_name, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
-  b.push_ptr_answer(meta_name, ttl, records.service_type())?;
+  if matches!(qclass, ResourceClass::In | ResourceClass::Any)
+    && matches!(qtype, ResourceType::Ptr | ResourceType::Any)
+  {
+    match b
+      .try_with_checkpoint(|scope| scope.push_ptr_answer(meta_name, ttl, records.service_type()))
+    {
+      Ok(()) => {}
+      Err(EncodeError::BufferTooSmall(_)) => {
+        b.header_mut().flags_mut().set_truncated(true);
+      }
+      Err(e) => return Err(e),
+    }
+  }
   b.finish()
 }
 
@@ -718,10 +706,13 @@ pub(crate) const LEGACY_UNICAST_MAX_TTL_SECS: u32 = 10;
 ///
 /// Unlike a multicast response it: (a) echoes the original query ID, (b) repeats
 /// the question (so a conventional DNS resolver can match the reply), (c) caps
-/// record TTLs at [`LEGACY_UNICAST_MAX_TTL_SECS`], and (d) clears the cache-flush
-/// bit (the resolver doesn't implement §10.2 semantics). The full record set is
-/// included; the resolver selects the records matching its question and ignores
-/// the rest.
+/// record TTLs at [`LEGACY_UNICAST_MAX_TTL_SECS`], (d) clears the cache-flush
+/// bit (the resolver doesn't implement §10.2 semantics), (e) uses standard
+/// unicast DNS compression (`CompressionMode::Unicast`, leaving `SRV` targets
+/// uncompressed per RFC 3597 §4 and RFC 6762 §18.14), and (f) caps the UDP
+/// payload at [`LEGACY_UNICAST_MAX_UDP_BYTES`] (512 bytes, RFC 1035 §4.2.1),
+/// rolling back any complete RRset that does not fit, setting `TC=1`, and
+/// reporting only the records actually emitted.
 pub(crate) fn write_legacy_response(
   records: &ServiceRecords,
   query_id: u16,
@@ -730,53 +721,174 @@ pub(crate) fn write_legacy_response(
   qclass: ResourceClass,
   out: &mut [u8],
 ) -> Result<(usize, EmittedRecords), EncodeError> {
+  let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
+  let out = out.get_mut(..cap).unwrap_or_default();
   let header = Header::new().with_id(query_id).with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
-  // Echo the question (no QU bit in a response).
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
+  // Echo the question (no QU bit in a response). If the buffer cannot even hold
+  // the header plus echoed question, fail upfront rather than sending a torn packet.
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
-  b.push_ptr_answer(records.service_type(), ttl, records.instance())?;
-  // RFC 6763 §7.1 subtype PTRs (shared) — part of the full echoed record set.
-  for sub in records.subtype_names() {
-    b.push_ptr_answer(sub, ttl, records.instance())?;
+
+  let class_matches_in = matches!(qclass, ResourceClass::In | ResourceClass::Any);
+  let mut emitted = EmittedRecords::default();
+  if !class_matches_in {
+    return Ok((b.finish()?, emitted));
   }
-  b.push_srv_answer(
-    records.instance(),
-    ttl,
-    records.priority(),
-    records.weight(),
-    records.port(),
-    records.host(),
-    false,
-  )?;
-  b.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)?;
-  for a in records.a_addrs_slice() {
-    b.push_a_answer(records.host(), ttl, *a, false)?;
-  }
-  for a in records.aaaa_addrs_slice() {
-    b.push_aaaa_answer(records.host(), ttl, *a, false)?;
-  }
-  // A §6.7 legacy reply is NOT KAS-filtered — it echoes the full positive-TTL
-  // record set, so it advertises every instance record and every host address.
-  // Report exactly that so the caller latches goodbye ownership matching what
-  // went on the wire. Deriving it from the echoed QUESTION name instead splits
-  // the set into instance-XOR-host and under- or over-withdraws on a later
-  // goodbye.
-  let emitted = EmittedRecords {
-    ptr: true,
-    srv: true,
-    txt: true,
-    a: records.a_addrs_slice().to_vec(),
-    aaaa: records.aaaa_addrs_slice().to_vec(),
-    subtypes: !records.subtype_names().is_empty(),
-    // A legacy reply carries no §6.1 NSEC: it is answered to one off-group
-    // resolver that asked a specific question, not multicast to the group.
-    nsec: false,
+
+  let is_direct = |owner: &crate::Name, rtype: ResourceType| -> bool {
+    class_matches_in && owner.same_owner(qname) && (qtype == ResourceType::Any || qtype == rtype)
   };
+
+  let subtypes = records.subtype_names();
+  let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
+  let mut truncated = false;
+
+  // Two-pass emission: pass 0 (`want_direct = true`) emits every RRset directly
+  // matching both `qname` and `qtype` (even when a host name overlaps a subtype
+  // or service-type owner); pass 1 (`want_direct = false`) emits the remaining
+  // supplementary RRsets. Each RRset uses an independent transactional
+  // checkpoint so overflow rolls back cleanly to only complete RRsets.
+  // Per RFC 2181 §9 and RFC 6762 §18.5, set `TC=1` ONLY when a required
+  // (directly matching) RRset fails to fit; supplementary-only overflows roll
+  // back while leaving `TC=0`.
+  for want_direct in [true, false] {
+    if is_direct(records.service_type(), ResourceType::Ptr) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_ptr_answer(records.service_type(), ttl, records.instance())
+      }) {
+        Ok(()) => emitted.ptr = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
+        Err(e) => return Err(e),
+      }
+    }
+
+    if want_direct {
+      // Directly queried subtype PTRs belong ahead of supplementary records.
+      // Deduplicate against `emitted_subtypes` (bounded by the 512-byte cap).
+      for sub in subtypes {
+        if !is_direct(sub, ResourceType::Ptr)
+          || emitted_subtypes.iter().any(|seen| seen.same_owner(sub))
+        {
+          continue;
+        }
+        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+          Ok(()) => emitted_subtypes.push(sub.clone()),
+          Err(EncodeError::BufferTooSmall(_)) => {
+            truncated = true;
+            break;
+          }
+          Err(e) => return Err(e),
+        }
+      }
+    }
+
+    if is_direct(records.instance(), ResourceType::Srv) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_srv_answer(
+          records.instance(),
+          ttl,
+          records.priority(),
+          records.weight(),
+          records.port(),
+          records.host(),
+          false,
+        )
+      }) {
+        Ok(()) => emitted.srv = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
+        Err(e) => return Err(e),
+      }
+    }
+
+    if is_direct(records.instance(), ResourceType::Txt) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)
+      }) {
+        Ok(()) => emitted.txt = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
+        Err(e) => return Err(e),
+      }
+    }
+
+    let a_addrs = records.a_addrs_slice();
+    if !a_addrs.is_empty() && is_direct(records.host(), ResourceType::A) == want_direct {
+      // Emit the complete distinct A RRset atomically (RFC 2181 §9),
+      // deduplicating repeated addresses against the 512B-bounded committed set.
+      let mut committed_a: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
+      match b.try_with_checkpoint(|scope| {
+        for a in a_addrs {
+          if committed_a.contains(a) {
+            continue;
+          }
+          scope.push_a_answer(records.host(), ttl, *a, false)?;
+          committed_a.push(*a);
+        }
+        Ok(())
+      }) {
+        Ok(()) => emitted.a = committed_a,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
+        Err(e) => return Err(e),
+      }
+    }
+
+    let aaaa_addrs = records.aaaa_addrs_slice();
+    if !aaaa_addrs.is_empty() && is_direct(records.host(), ResourceType::Aaaa) == want_direct {
+      // Emit the complete distinct AAAA RRset atomically (RFC 2181 §9),
+      // deduplicating repeated addresses (e.g. same link-local across multiple
+      // interface scopes) against the 512B-bounded committed set while
+      // preserving original scoped entries on `ServiceRecords`.
+      let mut committed_aaaa: std::vec::Vec<Ipv6Addr> = std::vec::Vec::new();
+      match b.try_with_checkpoint(|scope| {
+        for a in aaaa_addrs {
+          if committed_aaaa.contains(a) {
+            continue;
+          }
+          scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
+          committed_aaaa.push(*a);
+        }
+        Ok(())
+      }) {
+        Ok(()) => emitted.aaaa = committed_aaaa,
+        Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
+        Err(e) => return Err(e),
+      }
+    }
+
+    if !want_direct {
+      // Supplementary subtype PTRs come after core resolution records so many
+      // unrelated subtypes cannot starve SRV/TXT/A/AAAA under the 512-byte cap.
+      for sub in subtypes {
+        if is_direct(sub, ResourceType::Ptr)
+          || emitted_subtypes.iter().any(|seen| seen.same_owner(sub))
+        {
+          continue;
+        }
+        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+          Ok(()) => emitted_subtypes.push(sub.clone()),
+          Err(EncodeError::BufferTooSmall(_)) => {}
+          Err(e) => return Err(e),
+        }
+      }
+    }
+  }
+
+  emitted.subtypes = if emitted_subtypes.is_empty() {
+    EmittedSubtypes::None
+  } else if emitted_subtypes.len() == subtypes.len() {
+    EmittedSubtypes::All
+  } else {
+    EmittedSubtypes::Subset(emitted_subtypes)
+  };
+
+  if truncated {
+    b.header_mut().flags_mut().set_truncated(true);
+  }
   Ok((b.finish()?, emitted))
 }
 
@@ -796,9 +908,11 @@ pub(crate) fn write_legacy_response(
 ///   service still advertises would wrongly evict it from peer caches.
 ///   All A/AAAA use `records.host()` as the owner name.
 ///
-/// The unique records keep the cache-flush bit, so per §10.2 a TTL of zero
-/// schedules deletion one second out rather than instantly — robust against a
-/// stale re-announce that races the goodbye.
+/// TTL=0 triggers RFC 6762 §10.1 one-second deletion for each listed record.
+/// For host A/AAAA, `flush_a` / `flush_aaaa` clear the RFC 6762 §10.2
+/// cache-flush bit whenever a live same-host sibling retains another address of
+/// that RRtype on the target family, so a partial host goodbye never evicts the
+/// sibling's surviving address.
 // Per-record include flags + the host-address withdraw lists are all distinct
 // inputs an unregister/rename goodbye must select independently;
 // grouping them would just shuffle the same data into a one-use struct.
@@ -809,14 +923,16 @@ pub(crate) fn write_goodbye(
   include_ptr: bool,
   include_srv: bool,
   include_txt: bool,
-  include_subtypes: bool,
+  subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
+  flush_a: bool,
+  flush_aaaa: bool,
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
   push_goodbye_records(
@@ -825,9 +941,11 @@ pub(crate) fn write_goodbye(
     include_ptr,
     include_srv,
     include_txt,
-    include_subtypes,
+    subtypes,
     a_addrs,
     aaaa_addrs,
+    flush_a,
+    flush_aaaa,
   )?;
   b.finish()
 }
@@ -843,9 +961,11 @@ fn push_goodbye_records<const COMP_N: usize>(
   include_ptr: bool,
   include_srv: bool,
   include_txt: bool,
-  include_subtypes: bool,
+  subtypes: &EmittedSubtypes,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
+  flush_a: bool,
+  flush_aaaa: bool,
 ) -> Result<(), EncodeError> {
   // the instance-owned PTR/SRV/TXT are withdrawn INDEPENDENTLY — §7.1
   // known-answer suppression can put only a subset of them on the wire, and a
@@ -871,18 +991,89 @@ fn push_goodbye_records<const COMP_N: usize>(
   }
   // RFC 6763 §7.1 subtype PTRs are instance-associated (target = instance), so
   // they are withdrawn with the instance records (TTL 0, shared → no flush bit).
-  if include_subtypes {
-    for sub in records.subtype_names() {
-      b.push_ptr_answer(sub, 0, records.instance())?;
+  // Deduplicate by owner name so repeated configured subtypes under `All`
+  // encode identically to a deduplicated `Subset` and fit in a 512B buffer.
+  let sub_slice: &[crate::Name] = match subtypes {
+    EmittedSubtypes::None => &[],
+    EmittedSubtypes::All => records.subtype_names(),
+    EmittedSubtypes::Subset(names) => names.as_slice(),
+  };
+  let mut emitted_subtypes: std::vec::Vec<&crate::Name> = std::vec::Vec::new();
+  for sub in sub_slice {
+    if emitted_subtypes.iter().any(|seen| seen.same_owner(sub)) {
+      continue;
     }
+    b.push_ptr_answer(sub, 0, records.instance())?;
+    emitted_subtypes.push(sub);
   }
   for a in a_addrs {
-    b.push_a_answer(records.host(), 0, a, true)?;
+    b.push_a_answer(records.host(), 0, a, flush_a)?;
   }
   for a in aaaa_addrs {
-    b.push_aaaa_answer(records.host(), 0, a, true)?;
+    b.push_aaaa_answer(records.host(), 0, a, flush_aaaa)?;
   }
   Ok(())
+}
+
+/// Which RFC 6763 §7.1 subtype PTRs were actually emitted.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EmittedSubtypes {
+  /// No subtype PTRs were emitted.
+  #[default]
+  None,
+  /// Every subtype configured on `ServiceRecords` was emitted.
+  All,
+  /// Only these specific subtype owner names were emitted (for example, a
+  /// 512-byte truncated legacy unicast reply).
+  Subset(std::vec::Vec<crate::Name>),
+}
+
+impl EmittedSubtypes {
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    matches!(self, Self::None)
+  }
+
+  #[inline]
+  pub(crate) const fn any(&self) -> bool {
+    !self.is_empty()
+  }
+
+  pub(crate) fn merge(&mut self, other: &Self) {
+    match (&mut *self, other) {
+      (Self::All, _) | (_, Self::None) => {}
+      (_, Self::All) => *self = Self::All,
+      (Self::None, Self::Subset(names)) => {
+        if !names.is_empty() {
+          *self = Self::Subset(names.clone());
+        }
+      }
+      (Self::Subset(existing), Self::Subset(names)) => {
+        for name in names {
+          if !existing.iter().any(|cur| cur.same_owner(name)) {
+            existing.push(name.clone());
+          }
+        }
+      }
+    }
+  }
+
+  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) {
+    match self {
+      Self::None => {}
+      Self::All => {
+        if !all_survives {
+          *self = Self::None;
+        }
+      }
+      Self::Subset(names) => {
+        names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
+        if names.is_empty() {
+          *self = Self::None;
+        }
+      }
+    }
+  }
 }
 
 /// Which CONCRETE records a filtered/legacy response actually put on the wire
@@ -904,10 +1095,9 @@ pub(crate) struct EmittedRecords {
   a: std::vec::Vec<Ipv4Addr>,
   /// The host AAAA addresses actually emitted.
   aaaa: std::vec::Vec<Ipv6Addr>,
-  /// The RFC 6763 §7.1 subtype PTRs were emitted. These are shared, not
-  /// KAS-filtered, so they are emitted all-or-nothing together with the
-  /// instance — a single bit suffices (no per-subtype tracking).
-  subtypes: bool,
+  /// Which RFC 6763 §7.1 subtype PTRs were emitted (none, all configured, or an
+  /// exact subset of subtype owner names).
+  subtypes: EmittedSubtypes,
   /// The RFC 6762 §6.1 instance NSEC rode in the Additional section.
   ///
   /// Tracked rather than derived, because the three encoders differ: an
@@ -935,7 +1125,7 @@ impl EmittedRecords {
     !self.ptr
       && !self.srv
       && !self.txt
-      && !self.subtypes
+      && self.subtypes.is_empty()
       && self.a.is_empty()
       && self.aaaa.is_empty()
   }
@@ -973,6 +1163,35 @@ impl EmittedRecords {
     subtypes: bool,
     nsec: bool,
   ) -> Self {
+    Self::with_emitted_subtypes(
+      ptr,
+      srv,
+      txt,
+      a,
+      aaaa,
+      if subtypes {
+        EmittedSubtypes::All
+      } else {
+        EmittedSubtypes::None
+      },
+      nsec,
+    )
+  }
+
+  /// Construct from an explicit record set carrying exact subtype ownership.
+  pub(crate) fn with_emitted_subtypes(
+    ptr: bool,
+    srv: bool,
+    txt: bool,
+    a: std::vec::Vec<Ipv4Addr>,
+    aaaa: std::vec::Vec<Ipv6Addr>,
+    subtypes: EmittedSubtypes,
+    nsec: bool,
+  ) -> Self {
+    let subtypes = match subtypes {
+      EmittedSubtypes::Subset(v) if v.is_empty() => EmittedSubtypes::None,
+      other => other,
+    };
     Self {
       ptr,
       srv,
@@ -997,28 +1216,8 @@ impl EmittedRecords {
     self.ptr |= other.ptr;
     self.srv |= other.srv;
     self.txt |= other.txt;
-    self.subtypes |= other.subtypes;
+    self.subtypes.merge(&other.subtypes);
     self.nsec |= other.nsec;
-  }
-
-  /// OR another report's HOST ADDRESSES into this one.
-  ///
-  /// The companion of [`Self::merge_instance`], split from it because the one
-  /// caller that merges instance records — the RFC 6763 §9 rename handoff — must
-  /// NOT merge addresses (the host name is invariant across an instance rename).
-  /// The endpoint's goodbye encoder merges both: it is folding the two halves of
-  /// a per-family exposure back into the one datagram a round emits.
-  pub(crate) fn merge_addrs(&mut self, other: &Self) {
-    for ip in &other.a {
-      if !self.a.contains(ip) {
-        self.a.push(*ip);
-      }
-    }
-    for ip in &other.aaaa {
-      if !self.aaaa.contains(ip) {
-        self.aaaa.push(*ip);
-      }
-    }
   }
 
   /// Narrow this report to the SHARED PTRs a caller says are still owed a
@@ -1037,10 +1236,17 @@ impl EmittedRecords {
   ///
   /// The §6.1 NSEC goes with the superseded records: a goodbye never emits one,
   /// so keeping it could only ever hold an item open with nothing to send.
-  pub(crate) fn keep_only_shared_ptrs(&mut self, type_ptr: bool, subtypes: bool) {
+  pub(crate) fn keep_only_shared_ptrs(
+    &mut self,
+    type_ptr: bool,
+    subtypes_left: bool,
+    superseded_subtypes: &[crate::Name],
+  ) {
+    let mut kept_subtypes = core::mem::take(&mut self.subtypes);
+    kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
     *self = Self {
       ptr: self.ptr && type_ptr,
-      subtypes: self.subtypes && subtypes,
+      subtypes: kept_subtypes,
       ..Self::default()
     };
   }
@@ -1063,10 +1269,16 @@ impl EmittedRecords {
     self.txt
   }
 
-  /// Whether the RFC 6763 §7.1 subtype PTRs were emitted.
+  /// Whether any RFC 6763 §7.1 subtype PTRs were emitted.
   #[inline(always)]
   pub(crate) const fn subtypes(&self) -> bool {
-    self.subtypes
+    self.subtypes.any()
+  }
+
+  /// Exact set of emitted RFC 6763 §7.1 subtype PTR owners.
+  #[inline(always)]
+  pub(crate) const fn emitted_subtypes(&self) -> &EmittedSubtypes {
+    &self.subtypes
   }
 
   /// Whether the RFC 6762 §6.1 instance NSEC was emitted. See the field.
@@ -1104,8 +1316,8 @@ where
 {
   let header = crate::wire::Header::new().with_flags(
     crate::wire::Flags::new()
-      .with_response()
-      .with_authoritative(),
+      .with_response(true)
+      .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
 
@@ -1131,11 +1343,10 @@ where
   }
 
   // RFC 6763 §7.1 subtype PTRs: <sub>._sub.<type> → instance. Shared records,
-  // NOT KAS-filtered (a small fixed set; the simplicity of all-or-nothing
-  // ownership outweighs suppressing the occasional already-held subtype PTR).
+  // NOT KAS-filtered.
   for sub in records.subtype_names() {
     b.push_ptr_answer(sub, records.ttl_secs(), records.instance())?;
-    emitted.subtypes = true;
+    emitted.subtypes = EmittedSubtypes::All;
   }
 
   // SRV — canonical: priority (2 BE) + weight (2 BE) + port (2 BE) +
@@ -1181,21 +1392,28 @@ where
     }
   }
 
-  // A records (one per address) — canonical: 4 raw octets.
-  for a in records.a_addrs_slice() {
-    let rdata = a.octets();
-    if !hint_matches(ResourceType::A, &rdata) {
-      // A — unique record: set cache-flush bit.
+  // A records (unique RRset — RFC 6762 §10.2): suppress ONLY when every A
+  // address in the RRset is covered by a known-answer hint; otherwise emit the
+  // complete A RRset with cache-flush set so partial suppression never causes
+  // peers to expire surviving addresses.
+  let a_addrs = records.a_addrs_slice();
+  if !a_addrs.is_empty() && !a_addrs.iter().all(|a| hint_matches(ResourceType::A, &a.octets())) {
+    for a in a_addrs {
       b.push_a_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.a.push(*a);
     }
   }
 
-  // AAAA records — canonical: 16 raw octets.
-  for a in records.aaaa_addrs_slice() {
-    let rdata = a.octets();
-    if !hint_matches(ResourceType::AAAA, &rdata) {
-      // AAAA — unique record: set cache-flush bit.
+  // AAAA records (unique RRset — RFC 6762 §10.2): suppress ONLY when every
+  // AAAA address in the RRset is covered by a known-answer hint; otherwise emit
+  // the complete AAAA RRset with cache-flush set.
+  let aaaa_addrs = records.aaaa_addrs_slice();
+  if !aaaa_addrs.is_empty()
+    && !aaaa_addrs
+      .iter()
+      .all(|a| hint_matches(ResourceType::Aaaa, &a.octets()))
+  {
+    for a in aaaa_addrs {
       b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.aaaa.push(*a);
     }

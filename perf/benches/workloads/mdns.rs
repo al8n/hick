@@ -75,36 +75,34 @@ fn parse_one(packet: &[u8]) -> usize {
   let reader = MessageReader::try_parse(packet).expect("fixture message parses");
   let mut acc = usize::from(reader.header().answer_count());
   for q in reader.questions() {
-    let q = q.expect("question parses");
-    acc = acc.saturating_add(walk_name(q.qname()));
+    acc = acc.saturating_add(walk_name(&q.qname()));
   }
   for rec in reader
     .answers()
     .chain(reader.authority())
     .chain(reader.additional())
   {
-    let rec = rec.expect("record parses");
-    acc = acc.saturating_add(walk_name(rec.name()));
+    acc = acc.saturating_add(walk_name(&rec.name()));
     match rec.rdata_view().expect("rdata decodes") {
-      Rdata::Ptr(p) => acc = acc.saturating_add(walk_name(p.target())),
-      Rdata::Cname(c) => acc = acc.saturating_add(walk_name(c.target())),
+      Rdata::Ptr(p) => acc = acc.saturating_add(walk_name(&p.target())),
+      Rdata::Cname(c) => acc = acc.saturating_add(walk_name(&c.target())),
       Rdata::Srv(s) => {
         acc = acc
           .saturating_add(usize::from(s.port()))
-          .saturating_add(walk_name(s.target()));
+          .saturating_add(walk_name(&s.target()));
       }
       Rdata::Txt(t) => {
         for seg in t.segments() {
-          acc = acc.saturating_add(seg.expect("txt segment parses").len());
+          acc = acc.saturating_add(seg.len());
         }
       }
       Rdata::Nsec(n) => {
         acc = acc
-          .saturating_add(walk_name(n.next_name()))
-          .saturating_add(n.type_bitmap_slice().len());
+          .saturating_add(walk_name(&n.next_domain()))
+          .saturating_add(n.type_bitmap().as_bytes().len());
       }
       Rdata::A(a) => acc = acc.saturating_add(usize::from(a.addr().octets()[0])),
-      Rdata::AAAA(a) => acc = acc.saturating_add(usize::from(a.addr().octets()[0])),
+      Rdata::Aaaa(a) => acc = acc.saturating_add(usize::from(a.addr().octets()[0])),
       Rdata::Other(raw) => acc = acc.saturating_add(raw.len()),
       _ => {}
     }
@@ -129,7 +127,7 @@ pub fn parse_response(n: usize, region: &mut Region<'_>) {
 }
 
 fn encode_one(out: &mut [u8]) -> usize {
-  let hdr = Header::new().with_flags(Flags::new().with_response().with_authoritative());
+  let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(out, hdr).expect("builder fits");
   b.push_ptr_answer_str(
@@ -170,10 +168,20 @@ fn encode_one(out: &mut [u8]) -> usize {
     true,
   )
   .expect("aaaa");
-  b.push_nsec_additional_str("goldeninst._hickgold._tcp.local.", 120, &[16, 33], true)
-    .expect("nsec inst");
-  b.push_nsec_additional_str("goldenhost.local.", 120, &[1, 28], true)
-    .expect("nsec host");
+  b.push_nsec_additional_str(
+    "goldeninst._hickgold._tcp.local.",
+    120,
+    &[ResourceType::Txt, ResourceType::Srv],
+    true,
+  )
+  .expect("nsec inst");
+  b.push_nsec_additional_str(
+    "goldenhost.local.",
+    120,
+    &[ResourceType::A, ResourceType::Aaaa],
+    true,
+  )
+  .expect("nsec host");
   b.finish().expect("finish")
 }
 

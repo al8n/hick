@@ -309,7 +309,7 @@ fn r37r17_caller_is_self_suppresses_dispatch() {
 
   let mut buf = [0u8; 512];
   let n = {
-    let header = Header::new().with_flags(Flags::new().with_response());
+    let header = Header::new().with_flags(Flags::new().with_response(true));
     let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
     let target = Name::try_from_str("host.local.").unwrap();
     b.push_srv_answer(&qname, 120, 0, 0, 8080, &target, true)
@@ -376,7 +376,7 @@ fn r37r27_response_from_non_5353_source_port_is_ignored() {
 
   let mut buf = [0u8; 512];
   let n = {
-    let header = Header::new().with_flags(Flags::new().with_response());
+    let header = Header::new().with_flags(Flags::new().with_response(true));
     let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
     let target = Name::try_from_str("host.local.").unwrap();
     b.push_srv_answer(&qname, 120, 0, 0, 8080, &target, true)
@@ -510,7 +510,7 @@ fn r37r13_src_equals_local_ip_is_not_self() {
 
   let mut buf = [0u8; 512];
   let n = {
-    let header = Header::new().with_flags(Flags::new().with_response());
+    let header = Header::new().with_flags(Flags::new().with_response(true));
     let mut b: MessageBuilder<'_, 0> = MessageBuilder::try_new(&mut buf, header).unwrap();
     let target = Name::try_from_str("host.local.").unwrap();
     b.push_srv_answer(&qname, 120, 0, 0, 8080, &target, true)

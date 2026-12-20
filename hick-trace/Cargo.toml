@@ -2,7 +2,7 @@
 name = "hick-trace"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 description = "Tracing-or-noop diagnostic macro shim and backend-agnostic stats/metrics primitives for the hick mDNS stack."
 repository = "https://github.com/al8n/hick"

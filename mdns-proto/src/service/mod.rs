@@ -141,9 +141,9 @@ cfg_heap! {
 cfg_heap! {
   #[allow(unused_imports)]
   pub(crate) use respond::{
-    EmittedRecords, INSTANCE_CANONICAL_RTYPES, RecordSection, canonical_rdata_forms,
-    instance_rtype_exposed, multicast_dst, transmitted_envelope, transmitted_rdata_forms,
-    write_goodbye,
+    EmittedRecords, EmittedSubtypes, INSTANCE_CANONICAL_RTYPES, RecordSection,
+    canonical_rdata_forms, instance_rtype_exposed, multicast_dst, transmitted_envelope,
+    transmitted_rdata_forms, write_goodbye,
   };
 }
 #[allow(unused_imports)]
@@ -557,12 +557,15 @@ cfg_heap! {
     srv: [bool; 2],
     /// Which families the instance TXT has been advertised on. Reset on rename.
     txt: [bool; 2],
-    /// Which families the RFC 6763 §7.1 subtype PTRs (`<sub>._sub.<type>` →
-    /// instance) have been advertised on. Instance-associated (target =
-    /// instance), so RESET on rename and withdrawn with the instance records.
-    /// All-or-nothing per send — subtype PTRs are not KAS-filtered, so they are
-    /// always emitted together.
-    subtypes: [bool; 2],
+    /// Which families every configured RFC 6763 §7.1 subtype PTR has been
+    /// advertised on. Instance-associated (target = instance), so reset on
+    /// rename and withdrawn with the instance records.
+    subtypes_all: [bool; 2],
+    /// Individual subtype PTR owners advertised on a subset of families (for
+    /// example, by a 512-byte truncated legacy unicast reply). Reset on rename.
+    subtypes_each: std::vec::Vec<crate::Name>,
+    /// Which families carried `subtypes_each[i]`, index for index.
+    subtypes_each_on: std::vec::Vec<[bool; 2]>,
     /// Host A addresses advertised FROM US, tracked per address — the UNION over
     /// families, which is what [`Service::advertised_a_addrs`] reports for the
     /// endpoint's sibling-address retention (a union question: an address ANY
@@ -604,7 +607,22 @@ cfg_heap! {
       or_on(&mut self.ptr, e.ptr(), on);
       or_on(&mut self.srv, e.srv(), on);
       or_on(&mut self.txt, e.txt(), on);
-      or_on(&mut self.subtypes, e.subtypes(), on);
+      match e.emitted_subtypes() {
+        respond::EmittedSubtypes::None => {}
+        respond::EmittedSubtypes::All => or_on(&mut self.subtypes_all, true, on),
+        respond::EmittedSubtypes::Subset(names) => {
+          if any_family(on) {
+            for name in names {
+              Self::latch_name(
+                &mut self.subtypes_each,
+                &mut self.subtypes_each_on,
+                name,
+                on,
+              );
+            }
+          }
+        }
+      }
       or_on(&mut self.nsec, e.nsec(), on);
       self.record_host_emitted(e, on);
     }
@@ -648,6 +666,23 @@ cfg_heap! {
       addrs.push(ip);
       masks.push(on);
     }
+    /// Push or update one subtype owner name and its family mask, keeping the
+    /// two vectors index for index.
+    fn latch_name(
+      names: &mut std::vec::Vec<crate::Name>,
+      masks: &mut std::vec::Vec<[bool; 2]>,
+      name: &crate::Name,
+      on: [bool; 2],
+    ) {
+      if let Some(i) = names.iter().position(|x| x.same_owner(name)) {
+        if let Some(mask) = masks.get_mut(i) {
+          or_on(mask, true, on);
+        }
+        return;
+      }
+      names.push(name.clone());
+      masks.push(on);
+    }
     /// Drop INSTANCE ownership (PTR/SRV/TXT) on a conflict rename; host A/AAAA
     /// ownership persists (the host name does not change on an instance rename).
     #[inline]
@@ -655,7 +690,9 @@ cfg_heap! {
       self.ptr = [false; 2];
       self.srv = [false; 2];
       self.txt = [false; 2];
-      self.subtypes = [false; 2];
+      self.subtypes_all = [false; 2];
+      self.subtypes_each.clear();
+      self.subtypes_each_on.clear();
       // The §6.1 NSEC is owned by the instance name, so it goes with them: the
       // NEW name has put no NSEC on the wire, and the OLD name's is carried away
       // by the rename handoff.
@@ -665,8 +702,11 @@ cfg_heap! {
     /// advertised, on any family.
     #[inline]
     fn any_instance(&self) -> bool {
-      any_family(self.ptr) || any_family(self.srv) || any_family(self.txt)
-        || any_family(self.subtypes)
+      any_family(self.ptr)
+        || any_family(self.srv)
+        || any_family(self.txt)
+        || any_family(self.subtypes_all)
+        || !self.subtypes_each.is_empty()
     }
     /// Whether ANY host-owned address (A/AAAA) has been advertised, on any family.
     #[inline]
@@ -684,13 +724,28 @@ cfg_heap! {
     /// only ever taken apart through
     /// [`Family::pick_ref`](crate::transmit::Family::pick_ref).
     fn project(&self, family: crate::transmit::Family) -> respond::EmittedRecords {
-      respond::EmittedRecords::new(
+      let subtypes = if family.pick(self.subtypes_all) {
+        respond::EmittedSubtypes::All
+      } else {
+        let mut subset = std::vec::Vec::new();
+        for (name, mask) in self.subtypes_each.iter().zip(self.subtypes_each_on.iter()) {
+          if family.pick(*mask) {
+            subset.push(name.clone());
+          }
+        }
+        if subset.is_empty() {
+          respond::EmittedSubtypes::None
+        } else {
+          respond::EmittedSubtypes::Subset(subset)
+        }
+      };
+      respond::EmittedRecords::with_emitted_subtypes(
         family.pick(self.ptr),
         family.pick(self.srv),
         family.pick(self.txt),
         family_addrs(&self.a, &self.a_on, family),
         family_addrs(&self.aaaa, &self.aaaa_on, family),
-        family.pick(self.subtypes),
+        subtypes,
         family.pick(self.nsec),
       )
     }
@@ -1688,6 +1743,36 @@ where
     &self.goodbye.all.aaaa
   }
 
+  /// Confirmed-advertised host IPv4 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_a_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv4Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .a
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.a_on.iter().copied())
+  }
+
+  /// Confirmed-advertised host IPv6 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_aaaa_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv6Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .aaaa
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.aaaa_on.iter().copied())
+  }
+
   /// Report what each address family's transport did with the datagram most
   /// recently produced by [`Self::poll_transmit`] (the confirm-on-send
   /// chokepoint), and take back the two conclusions the core draws from it.
@@ -2205,13 +2290,13 @@ where
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached
             // §10.1 goodbye instead.
-            let instance = respond::EmittedRecords::new(
+            let instance = respond::EmittedRecords::with_emitted_subtypes(
               emitted.ptr(),
               emitted.srv(),
               emitted.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              emitted.subtypes(),
+              emitted.emitted_subtypes().clone(),
               // The §6.1 NSEC is owned by the OLD instance name too, so it
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),
@@ -2767,7 +2852,7 @@ where
   }
 
   /// OUR canonical rdata for `rtype`, in the SAME byte format
-  /// [`RdataForm::FOLDED`](crate::wire::RdataForm::FOLDED) produces for a peer
+  /// [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) produces for a peer
   /// record, so a §9 conflict check can tell identical (consistent) rdata from a
   /// real conflict. SRV → priority+weight+port (BE) + lowercased wire-form host;
   /// TXT → length-prefixed segments; NSEC → see [`respond::our_nsec_identities`].
@@ -2893,7 +2978,7 @@ where
           PeerRdata::from_identical(ours.contains(&a.addr()))
         }
       }
-      Ok(crate::wire::Rdata::AAAA(a)) => {
+      Ok(crate::wire::Rdata::Aaaa(a)) => {
         let ours = self.records.aaaa_addrs_slice();
         if ours.is_empty() {
           PeerRdata::UnownedRrtype
@@ -2945,7 +3030,7 @@ where
     // paths held separate serializers, an undecodable NS at this name abandoned
     // the §8.2 comparison but reached here as ordinary DIFFERING rdata, and
     // differing rdata at a name we are probing is an §8.1 defeat.
-    let Ok(peer_canonical) = record.canonical_rdata_folded() else {
+    let Ok(peer_canonical) = crate::wire::canonical_rdata_folded(record) else {
       return PeerRdata::Invalid;
     };
     let ours = self.our_canonical_records_for(rtype);
@@ -4055,7 +4140,7 @@ where
         // reason about; drop it rather than revert on it. The identical-rdata check
         // is the precondition above `match (self.state, event)`, so every arm
         // gets it.
-        if pc.record().canonical_rdata_folded().is_err() {
+        if crate::wire::canonical_rdata_folded(pc.record()).is_err() {
           return;
         }
         // COUNTED HERE, above §9's own rate limit. §8.1 counts conflicts that
@@ -4131,22 +4216,32 @@ where
         }
       }
       (ServiceState::Established | ServiceState::Announcing(_), ServiceEvent::Question(sq)) => {
+        let qclass = sq.question().mdns_class().class();
+        if !matches!(
+          qclass,
+          crate::wire::ResourceClass::In | crate::wire::ResourceClass::Any
+        ) {
+          return;
+        }
         let src = sq.src();
+        let qname = sq.question().qname();
+        let qtype = sq.question().qtype();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
-        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>`. The reply
-        // advertises no instance records and latches no goodbye ownership, so it
-        // is fully independent of the normal response cycle below (§9).
-        // A 5353 querier is on the multicast group → schedule a jittered
-        // MULTICAST reply; a legacy (non-5353) resolver is NOT on the group, so
-        // it gets a UNICAST meta echo instead.
-        if crate::endpoint::is_meta_query_name(sq.question().qname()) {
+        // PTR `_services._dns-sd._udp.<domain>. -> <service_type>` only when
+        // QTYPE asks for PTR or ANY. A non-PTR/non-ANY question for the meta
+        // name falls through to ordinary owner matching so an overlapping
+        // owner is answered normally and non-owners remain silent.
+        if crate::endpoint::is_meta_query_name(&qname)
+          && matches!(
+            qtype,
+            crate::wire::ResourceType::Ptr | crate::wire::ResourceType::Any
+          )
+        {
           if src.port() != crate::constants::MDNS_PORT {
             if self.pending_legacy.len() < MAX_LEGACY_RESPONSES
               && let Ok(meta) = crate::Name::try_from_str(crate::endpoint::DNS_SD_META_QUERY_NAME)
             {
               let query_id = sq.query_id();
-              let qtype = sq.question().qtype();
-              let qclass = sq.question().qclass();
               let dup = self
                 .pending_legacy
                 .iter()
@@ -4191,6 +4286,25 @@ where
           }
           return;
         }
+        // Only answer questions targeting an owner name this service actually
+        // publishes (also ensures non-PTR/non-ANY meta-name queries remain
+        // silent for non-owners).
+        let matched_owner = if crate::endpoint::names_match(self.records.service_type(), &qname) {
+          Some(self.records.service_type())
+        } else if crate::endpoint::names_match(self.records.instance(), &qname) {
+          Some(self.records.instance())
+        } else if crate::endpoint::names_match(self.records.host(), &qname) {
+          Some(self.records.host())
+        } else {
+          self
+            .records
+            .subtype_names()
+            .iter()
+            .find(|s| crate::endpoint::names_match(s, &qname))
+        };
+        let Some(matched_owner) = matched_owner else {
+          return;
+        };
         // RFC 6762 §6.7 legacy unicast. A querier whose source port
         // is not 5353 is a non-mDNS resolver — NOT joined to the multicast
         // group, so a multicast response never reaches it. Queue a direct,
@@ -4199,52 +4313,27 @@ where
         // cycle below, and one entry per distinct querier.
         if src.port() != crate::constants::MDNS_PORT {
           if self.pending_legacy.len() < MAX_LEGACY_RESPONSES {
-            let qname = sq.question().qname();
-            // Echo our matching name: case-insensitively equal to the
-            // querier's qname, but byte-correct since it is our own
-            // validated Name (avoids lossy NameRef→Name reconstruction).
-            let echo = if crate::endpoint::names_match(self.records.service_type(), qname) {
-              Some(self.records.service_type().clone())
-            } else if crate::endpoint::names_match(self.records.instance(), qname) {
-              Some(self.records.instance().clone())
-            } else if crate::endpoint::names_match(self.records.host(), qname) {
-              Some(self.records.host().clone())
-            } else {
-              // a legacy subtype browse (`<sub>._sub.<type>`). Echo the
-              // matched subtype name — write_legacy_response emits the subtype
-              // PTR as part of the full record set, so the resolver gets it.
-              self
-                .records
-                .subtype_names()
-                .iter()
-                .find(|s| crate::endpoint::names_match(s, qname))
-                .cloned()
-            };
-            if let Some(name) = echo {
-              let qtype = sq.question().qtype();
-              let qclass = sq.question().qclass();
-              let query_id = sq.query_id();
-              // dedup on the FULL request key, not just `dst` — a
-              // resolver reuses one socket for distinct transactions (A+AAAA,
-              // different query IDs), and each must get its own ID-echoing
-              // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
-              let dup = self.pending_legacy.iter().any(|l| {
-                l.dst == src
-                  && l.query_id == query_id
-                  && l.qtype == qtype
-                  && l.qclass == qclass
-                  && l.name == name
+            let query_id = sq.query_id();
+            // dedup on the FULL request key, not just `dst` — a
+            // resolver reuses one socket for distinct transactions (A+AAAA,
+            // different query IDs), and each must get its own ID-echoing
+            // reply. Only a verbatim duplicate (e.g. a retransmit) coalesces.
+            let dup = self.pending_legacy.iter().any(|l| {
+              l.dst == src
+                && l.query_id == query_id
+                && l.qtype == qtype
+                && l.qclass == qclass
+                && l.name == *matched_owner
+            });
+            if !dup {
+              self.pending_legacy.push(LegacyResp {
+                dst: src,
+                query_id,
+                name: matched_owner.clone(),
+                qtype,
+                qclass,
+                is_meta: false,
               });
-              if !dup {
-                self.pending_legacy.push(LegacyResp {
-                  dst: src,
-                  query_id,
-                  name,
-                  qtype,
-                  qclass,
-                  is_meta: false,
-                });
-              }
             }
           }
           return;
@@ -4284,21 +4373,19 @@ where
         }
       }
       (_, ServiceEvent::KnownAnswer(ka)) => {
-        // (RFC 6763 §9 + §7.1): a known-answer whose OWNER is the DNS-SD
-        // service-type enumeration meta name can only ever suppress our meta
-        // reply — never one of our normal RRsets — so handle it here and return.
-        // Suppress only when our meta reply is pending, the source is a meta
-        // questioner from this cycle (questioner-source gate), the record is an IN
-        // PTR above the §7.1 half-TTL threshold, and its target is OUR service
-        // type. A meta-owned record that fails any check suppresses nothing.
-        if crate::endpoint::is_meta_query_name(ka.record().name()) {
+        // (RFC 6763 §9 + §7.1): a PTR known-answer whose OWNER is the DNS-SD
+        // service-type enumeration meta name suppresses only our meta reply.
+        // Non-PTR records (e.g. A/AAAA for an overlapping host at that owner)
+        // fall through to the ordinary §7.1 KAS handler below.
+        if crate::endpoint::is_meta_query_name(&ka.record().name())
+          && ka.record().rtype() == crate::wire::ResourceType::Ptr
+        {
           if self.meta_response_deadline.is_some()
             && self.meta_questioner_srcs.contains(&ka.src())
-            && ka.record().rclass().is_in()
-            && ka.record().rtype() == crate::wire::ResourceType::Ptr
+            && ka.record().mdns_class().class() == crate::wire::ResourceClass::In
             && ka.record().ttl().saturating_mul(2) >= self.records.ttl_secs()
             && let Ok(crate::wire::Rdata::Ptr(p)) = ka.record().rdata_view()
-            && crate::endpoint::names_match(self.records.service_type(), p.target())
+            && crate::endpoint::names_match(self.records.service_type(), &p.target())
           {
             // Date the hint, exactly as the ordinary §7.1 path dates a
             // `KasHint`: the arriving record's own TTL from the instant this
@@ -4343,8 +4430,8 @@ where
         // records, so a known-answer in a different class (e.g. CLASS=ANY or
         // CHAOS) is NOT the same RRset and MUST NOT suppress our IN response —
         // otherwise a querier could send a matching-rdata wrong-class answer to
-        // silence us (§7.1). `rclass()` already strips the cache-flush bit.
-        if !ka.record().rclass().is_in() {
+        // silence us (§7.1). `mdns_class().class()` strips the cache-flush bit.
+        if ka.record().mdns_class().class() != crate::wire::ResourceClass::In {
           return;
         }
 
@@ -4369,7 +4456,7 @@ where
         // Use canonical rdata bytes so the hash matches what write_announce_filtered
         // produces, regardless of wire-level name compression in the incoming packet.
         // Drop the hint on any decode error rather than storing an incorrect hash.
-        let canonical = match ka.record().canonical_rdata_folded() {
+        let canonical = match crate::wire::canonical_rdata_folded(ka.record()) {
           Ok(c) => c,
           Err(_) => return, // malformed rdata / pointer cycle — drop the hint
         };
@@ -4709,13 +4796,13 @@ where
           // still owes them a §10.1 retraction; only `multicast` decides whether
           // an echo of them can exist.
           let instance_only = |e: &respond::EmittedRecords| {
-            respond::EmittedRecords::new(
+            respond::EmittedRecords::with_emitted_subtypes(
               e.ptr(),
               e.srv(),
               e.txt(),
               std::vec::Vec::new(),
               std::vec::Vec::new(),
-              e.subtypes(),
+              e.emitted_subtypes().clone(),
               e.nsec(),
             )
           };
@@ -5282,10 +5369,10 @@ where
     // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
     // which is where an announcement's emitted set is built.
     let mut announce_nsec = false;
-    // Per-response KAS suppression count (incremented inside the filter closure
-    // via shared Cell, then bumped into stats after encoding).
+    // Per-response KAS suppression count (derived from records actually
+    // omitted by `write_announce_filtered`, then bumped into stats).
     #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    let kas_suppressed = core::cell::Cell::new(0u64);
+    let mut kas_suppressed = 0u64;
     let n = match kind {
       PendingTransmitKind::Probe => {
         let n = respond::write_probe(&self.records, buf).map_err(|_| {
@@ -5372,15 +5459,10 @@ where
             // `respond::emitted_owner_name`, which is what admitted it. So
             // matching the rtype here IS matching the owner, and there is no
             // second classification left to disagree with the first.
-            let suppressed = hints.iter().any(|slot| match slot {
+            hints.iter().any(|slot| match slot {
               Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
               None => false,
-            });
-            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-            if suppressed {
-              kas_suppressed.set(kas_suppressed.get().saturating_add(1));
-            }
-            suppressed
+            })
           })
           .map_err(|_| {
             warn!(
@@ -5393,6 +5475,21 @@ where
               buf.len(),
             ))
           })?;
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        {
+          kas_suppressed = u64::from(!emitted.ptr())
+            .saturating_add(u64::from(!emitted.srv()))
+            .saturating_add(u64::from(!emitted.txt()));
+          if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
+            kas_suppressed = kas_suppressed
+              .saturating_add(u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX));
+          }
+          if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
+            kas_suppressed = kas_suppressed.saturating_add(
+              u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
+            );
+          }
+        }
         resp_emitted = emitted;
         debug!(
           target: "mdns_proto::service",
@@ -5447,7 +5544,7 @@ where
         if resp_emitted.is_empty() {
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
-            let suppressed = kas_suppressed.get();
+            let suppressed = kas_suppressed;
             if suppressed > 0 {
               s.answers_suppressed_kas(suppressed);
             }
@@ -5459,7 +5556,7 @@ where
         // so a socket failure does NOT inflate the counter.
         // responses_tx is also deferred there.
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        let partial_suppressed = kas_suppressed.get();
+        let partial_suppressed = kas_suppressed;
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.

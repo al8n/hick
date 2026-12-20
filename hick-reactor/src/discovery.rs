@@ -48,7 +48,7 @@ use futures::{
 };
 use mdns_proto::{
   Name, QuerySpec,
-  wire::{A, AAAA, NameRef, Ptr, ResourceType, Srv, Txt},
+  wire::{A, Aaaa, NameRef, Ptr, ResourceType, Srv, Txt},
 };
 use smol_str::SmolStr;
 
@@ -221,7 +221,7 @@ impl Start {
       Step::Srv(_) => ResourceType::Srv,
       Step::Txt(_) => ResourceType::Txt,
       Step::A(_) => ResourceType::A,
-      Step::AAAA(_) => ResourceType::AAAA,
+      Step::AAAA(_) => ResourceType::Aaaa,
       Step::Ptr => ResourceType::Ptr,
     }
   }
@@ -739,7 +739,7 @@ impl Endpoint {
       .start_query(QuerySpec::new(host.clone(), ResourceType::A).with_timeout(timeout))
       .await?;
     let aaaa = self
-      .start_query(QuerySpec::new(host, ResourceType::AAAA).with_timeout(timeout))
+      .start_query(QuerySpec::new(host, ResourceType::Aaaa).with_timeout(timeout))
       .await?;
     let mut streams = SelectAll::new();
     streams.push(tagged_stream(a, Step::A(host_key.clone())));
@@ -756,12 +756,12 @@ impl Endpoint {
       };
       match ans.rtype() {
         ResourceType::A => {
-          if let Ok(r) = A::try_from_rdata(ans.rdata_slice()) {
+          if let Ok(r) = A::try_parse(ans.rdata_slice()) {
             push_capped(&mut ipv4, r.addr());
           }
         }
-        ResourceType::AAAA => {
-          if let Ok(r) = AAAA::try_from_rdata(ans.rdata_slice()) {
+        ResourceType::Aaaa => {
+          if let Ok(r) = Aaaa::try_parse(ans.rdata_slice()) {
             push_capped(&mut ipv6, r.addr());
           }
         }
@@ -869,7 +869,7 @@ fn feed(resolver: &mut Resolver, tagged: Tagged) -> Vec<Start> {
       Vec::new()
     }
     Step::A(host_key) => {
-      if let Ok(r) = A::try_from_rdata(answer.rdata_slice())
+      if let Ok(r) = A::try_parse(answer.rdata_slice())
         && answer.rtype() == ResourceType::A
       {
         resolver.on_addr(&host_key, IpAddr::V4(r.addr()));
@@ -877,8 +877,8 @@ fn feed(resolver: &mut Resolver, tagged: Tagged) -> Vec<Start> {
       Vec::new()
     }
     Step::AAAA(host_key) => {
-      if let Ok(r) = AAAA::try_from_rdata(answer.rdata_slice())
-        && answer.rtype() == ResourceType::AAAA
+      if let Ok(r) = Aaaa::try_parse(answer.rdata_slice())
+        && answer.rtype() == ResourceType::Aaaa
       {
         resolver.on_addr(&host_key, IpAddr::V6(r.addr()));
       }
@@ -948,24 +948,23 @@ fn name_from_ref(nr: &NameRef<'_>) -> Option<Name> {
 
 /// Parse a PTR rdata slice (a decompressed wire-form name) into a [`Name`].
 fn parse_name(rdata: &[u8]) -> Option<Name> {
-  let ptr = Ptr::try_from_message(rdata, 0, rdata.len()).ok()?;
-  name_from_ref(ptr.target())
+  let ptr = Ptr::try_parse(rdata, 0, rdata.len()).ok()?;
+  name_from_ref(&ptr.target())
 }
 
 /// Parse an SRV rdata slice into `(target host, port)`.
 fn parse_srv(rdata: &[u8]) -> Option<(Name, u16)> {
-  let srv = Srv::try_from_message(rdata, 0, rdata.len()).ok()?;
-  let host = name_from_ref(srv.target())?;
+  let srv = Srv::try_parse(rdata, 0, rdata.len()).ok()?;
+  let host = name_from_ref(&srv.target())?;
   Some((host, srv.port()))
 }
 
-/// Parse a TXT rdata slice into its segments (dropping a malformed tail).
+/// Parse a TXT rdata slice into its segments (returning an empty list for a
+/// malformed record).
 fn parse_txt(rdata: &[u8]) -> Vec<Bytes> {
-  Txt::from_rdata(rdata)
-    .segments()
-    .map_while(Result::ok)
-    .map(Bytes::copy_from_slice)
-    .collect()
+  Txt::try_parse(rdata)
+    .map(|t| t.segments().map(Bytes::copy_from_slice).collect())
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
