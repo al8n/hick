@@ -2847,7 +2847,8 @@ where
 
   /// Drain a pending app-level update, if any.
   pub(crate) fn poll(&mut self) -> Option<ServiceUpdate> {
-    let upd = if let Some(entry) = self.pending_updates.iter().next().map(|(k, _)| k) {
+    let entry = self.pending_updates.iter().next().map(|(k, _)| k);
+    let upd = if let Some(entry) = entry {
       self.pending_updates.try_remove(entry)
     } else if self.pending_conflict {
       self.pending_conflict = false;
