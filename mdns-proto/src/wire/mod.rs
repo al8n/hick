@@ -27,7 +27,9 @@ pub use builder::{BuilderCheckpoint, BuilderScope, MessageBuilder};
 
 cfg_heap! {
   mod canonical;
-  pub(crate) use canonical::{canonical_rdata, canonical_rdata_folded, write_canonical_rdata};
+  pub(crate) use canonical::{
+    canonical_rdata, canonical_rdata_folded, with_canonical_rdata, write_canonical_rdata,
+  };
 }
 
 /// Splits a dotted DNS-SD name string into validated raw label slices without

@@ -142,7 +142,8 @@ cfg_heap! {
   #[allow(unused_imports)]
   pub(crate) use respond::{
     EmittedRecords, EmittedSubtypes, INSTANCE_CANONICAL_RTYPES, RecordSection,
-    canonical_rdata_forms, instance_rtype_exposed, multicast_dst, transmitted_envelope,
+    canonical_rdata_forms, instance_rtype_exposed, matches_transmitted_rdata_form, multicast_dst,
+    transmitted_envelope,
     transmitted_rdata_forms, write_goodbye,
   };
 }
@@ -2878,6 +2879,7 @@ where
   /// `&ServiceRecords`, because the endpoint asks the same question of record
   /// sets this endpoint has RELINQUISHED — sets no live `Service` holds. This is
   /// the `Service`-shaped door onto it, not a second copy.
+  #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   fn our_canonical_records_for(
     &self,
     rtype: crate::wire::ResourceType,
@@ -3012,7 +3014,7 @@ where
   /// matrix, whose arms drop it.
   ///
   /// No rtype pre-screen. Which types can be "ours" is
-  /// [`Service::our_canonical_records_for`]'s question, and it answers it by
+  /// [`respond::canonical_rdata_forms`]'s question, and it answers it by
   /// enumerating what this service actually emits at its instance name; a type
   /// it does not emit yields no forms at all, which no peer record equals. A
   /// screen here would be a second, independently-maintained copy of that list —
@@ -3030,16 +3032,19 @@ where
     // paths held separate serializers, an undecodable NS at this name abandoned
     // the §8.2 comparison but reached here as ordinary DIFFERING rdata, and
     // differing rdata at a name we are probing is an §8.1 defeat.
-    let Ok(peer_canonical) = crate::wire::canonical_rdata_folded(record) else {
+    let Ok(identical) = crate::wire::with_canonical_rdata(
+      record,
+      crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+      |peer_canonical| respond::matches_canonical_rdata_form(&self.records, rtype, peer_canonical),
+    ) else {
       return PeerRdata::Invalid;
     };
-    let ours = self.our_canonical_records_for(rtype);
     // NO FORMS means "we assert no record of this type at this name", which is
     // not the same as "we assert a zero-length one" — and a peer CAN send
     // zero-length rdata for an unknown type, whose identity bytes are also
     // empty. Without this, that record would compare equal to nothing at all and
     // be waved through as ours.
-    PeerRdata::from_identical(ours.iter().any(|form| form.as_slice() == &*peer_canonical))
+    PeerRdata::from_identical(identical)
   }
 
   /// THE one way this service re-enters RFC 6762 §8's startup steps.
@@ -4097,11 +4102,7 @@ where
         // this cell exists to run would never run — the record handled while
         // probing, where §8.1 admits every type, and silently dropped the moment
         // the service announced. See [`crate::event::ConflictRole`].
-        if pc.role().is_instance()
-          && self
-            .our_canonical_records_for(pc.record().rtype())
-            .is_empty()
-        {
+        if pc.role().is_instance() && !respond::has_instance_canonical_form(pc.record().rtype()) {
           return;
         }
         // THE HISTORY LABEL BUYS NOTHING HERE, and its absence is the decision.

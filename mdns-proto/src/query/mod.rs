@@ -488,52 +488,53 @@ where
           return;
         }
 
-        // store the rdata in canonical (decompressed)
-        // wire form. PTR/SRV/NSEC rdata carries a domain name that responders
-        // (and this crate's own builder) may compress with a back-pointer into
-        // the packet; copying the raw slice would leave a dangling pointer the
-        // caller cannot decode once the datagram is gone, and two encodings of
-        // the same logical record would not dedupe. A malformed name drops the
-        // answer rather than storing undecodable bytes.
-        let owned = match crate::wire::canonical_rdata(&record) {
-          Ok(v) => v,
-          Err(_) => return,
-        };
-        // the case-FOLDED identity key. Dedup/cap/coalescing compare
-        // this (DNS names are case-insensitive) so a responder can't flood the
-        // bounded answer set with case permutations of one record; `owned`
-        // keeps the original case for display.
-        let folded = match crate::wire::canonical_rdata_folded(&record) {
-          Ok(v) => v,
-          Err(_) => return,
-        };
-        // only keep a SEPARATE key buffer when folding actually
-        // changed the bytes (a mixed-case name). For A/AAAA/TXT/unknown rdata —
-        // and names already lowercase — the folded form equals `owned`, so we
-        // store None and avoid doubling memory under a large-rdata flood.
-        let rdata_key = if folded == owned { None } else { Some(folded) };
-        let key: &[u8] = rdata_key.as_deref().unwrap_or(owned.as_ref());
-
-        // Dedupe: skip if a matching (rtype, rclass, folded-rdata) already in.
-        for (_, existing) in self.answers.iter() {
-          if existing.rtype() == record.rtype()
-            && existing.rclass() == rclass
-            && existing.rdata_key() == key
-          {
-            crate::trace::trace!(
-              target: "mdns_proto::query",
-              handle = self.handle.raw(),
-              rtype = ?record.rtype(),
-              "query: answer deduped (already collected)"
-            );
-            return;
-          }
-        }
-
-        // A zero cap collects nothing.
-        if self.max_answers == 0 {
+        // Check deduplication against the case-folded identity form on the
+        // stack BEFORE allocating `owned` or `rdata_key`, so steady-state
+        // duplicate answers allocate zero bytes. A malformed embedded name
+        // drops the answer rather than storing undecodable bytes.
+        let mut insert_payload: Option<(RdataBuf, Option<RdataBuf>)> = None;
+        let check = crate::wire::with_canonical_rdata(
+          &record,
+          crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+          |folded| {
+            // Dedupe: skip if a matching (rtype, rclass, folded-rdata) already in.
+            for (_, existing) in self.answers.iter() {
+              if existing.rtype() == record.rtype()
+                && existing.rclass() == rclass
+                && existing.rdata_key() == folded
+              {
+                crate::trace::trace!(
+                  target: "mdns_proto::query",
+                  handle = self.handle.raw(),
+                  rtype = ?record.rtype(),
+                  "query: answer deduped (already collected)"
+                );
+                return;
+              }
+            }
+            // A zero cap collects nothing.
+            if self.max_answers == 0 {
+              return;
+            }
+            // Store the rdata in canonical (decompressed) wire form preserving
+            // original case for display; only keep a separate key buffer when
+            // folding actually changed the bytes (a mixed-case name).
+            if let Ok(owned) = crate::wire::canonical_rdata(&record) {
+              let rdata_key = if folded == owned.as_ref() {
+                None
+              } else {
+                Some(crate::backend::rdata_from_slice(folded))
+              };
+              insert_payload = Some((owned, rdata_key));
+            }
+          },
+        );
+        if check.is_err() {
           return;
         }
+        let Some((owned, rdata_key)) = insert_payload else {
+          return;
+        };
         // Make room before inserting. Evict the oldest (lowest-seq, true FIFO)
         // entry when at the logical `max_answers` cap OR when the
         // underlying pool has no vacant slot (a fixed-capacity pool

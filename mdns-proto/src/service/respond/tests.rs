@@ -1300,6 +1300,48 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
 }
 
 #[test]
+fn zero_alloc_canonical_matchers_agree_with_allocated_forms() {
+  let mut large_txt_records = dual_stack_records();
+  // Exceed CANONICAL_FORM_STACK_CAP (512 B) to exercise the heap fallback in `matches_txt_form`.
+  let seg = std::vec![b'x'; 200];
+  large_txt_records.add_txt_segment(seg.clone());
+  large_txt_records.add_txt_segment(seg.clone());
+  large_txt_records.add_txt_segment(seg);
+
+  for recs in [
+    dual_stack_records(),
+    same_name_records(),
+    same_name_v4_only_records(),
+    large_txt_records,
+  ] {
+    for rtype in [
+      ResourceType::Srv,
+      ResourceType::Txt,
+      ResourceType::Nsec,
+      ResourceType::A,
+      ResourceType::Aaaa,
+      ResourceType::Ptr,
+    ] {
+      let canonical = super::canonical_rdata_forms(&recs, rtype);
+      let transmitted = super::transmitted_rdata_forms(&recs, rtype);
+      assert_eq!(
+        super::has_instance_canonical_form(rtype),
+        !canonical.is_empty()
+      );
+      for form in &canonical {
+        assert!(super::matches_canonical_rdata_form(&recs, rtype, form));
+        assert_eq!(
+          super::matches_transmitted_rdata_form(&recs, rtype, form),
+          transmitted.contains(form)
+        );
+      }
+      assert!(!super::matches_canonical_rdata_form(&recs, rtype, &[0xff]));
+      assert!(!super::matches_transmitted_rdata_form(&recs, rtype, &[0xff]));
+    }
+  }
+}
+
+#[test]
 fn legacy_unicast_response_emits_uncompressed_srv_target() {
   use crate::wire::{
     CompressionMode, DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, MessageReader, Rdata,
@@ -1915,5 +1957,110 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
   assert!(matches!(
     emitted_many.emitted_subtypes(),
     super::EmittedSubtypes::Subset(v) if !v.is_empty() && v.len() < 256
+  ));
+}
+
+#[test]
+fn large_txt_canonical_borrows_wire_and_matches_without_spill() {
+  use crate::wire::CanonicalRdataForm;
+
+  let mut recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  let seg_a = std::vec![b'a'; 255];
+  let seg_b = std::vec![b'b'; 255];
+  let seg_c = b"z".to_vec();
+  recs.add_txt_segment(seg_a.clone());
+  // Segments exceeding 255 bytes are skipped by `write_canonical_txt`; verify
+  // incremental `matches_txt_form` skips them identically.
+  recs.add_txt_segment(std::vec![b'x'; 260]);
+  recs.add_txt_segment(seg_b.clone());
+  recs.add_txt_segment(seg_c.clone());
+
+  let mut wire_txt = std::vec::Vec::new();
+  wire_txt.push(255);
+  wire_txt.extend_from_slice(&seg_a);
+  wire_txt.push(255);
+  wire_txt.extend_from_slice(&seg_b);
+  wire_txt.push(1);
+  wire_txt.extend_from_slice(&seg_c);
+  assert_eq!(wire_txt.len(), 514);
+
+  // `with_canonical_rdata` borrows valid non-empty TXT directly from the
+  // record slice regardless of length (> 512B stack cap).
+  let msg = record_bytes(ResourceType::Txt, &wire_txt);
+  let (rec, _) = Ref::try_parse(&msg, 0).unwrap();
+  let borrowed_directly = crate::wire::with_canonical_rdata(
+    &rec,
+    CanonicalRdataForm::MDNS_FOLDED,
+    |canonical| {
+      assert_eq!(canonical, wire_txt.as_slice());
+      core::ptr::eq(canonical.as_ptr(), rec.rdata().as_ptr())
+    },
+  )
+  .unwrap();
+  assert!(
+    borrowed_directly,
+    "valid non-empty TXT > 512B must borrow record.rdata() directly"
+  );
+
+  // Incremental `matches_txt_form` matches exact bytes and rejects mutations.
+  assert!(super::matches_canonical_rdata_form(
+    &recs,
+    ResourceType::Txt,
+    &wire_txt
+  ));
+  assert!(super::matches_transmitted_rdata_form(
+    &recs,
+    ResourceType::Txt,
+    &wire_txt
+  ));
+  let mut mutated = wire_txt.clone();
+  mutated[513] = b'y';
+  assert!(!super::matches_canonical_rdata_form(
+    &recs,
+    ResourceType::Txt,
+    &mutated
+  ));
+  assert!(!super::matches_canonical_rdata_form(
+    &recs,
+    ResourceType::Txt,
+    &wire_txt[..513]
+  ));
+  let mut extended = wire_txt.clone();
+  extended.push(0);
+  assert!(!super::matches_canonical_rdata_form(
+    &recs,
+    ResourceType::Txt,
+    &extended
+  ));
+
+  // Malformed > 512B TXT still produces a ParseError.
+  let mut bad_txt = wire_txt;
+  bad_txt[512] = 10; // claims 10 bytes with only 1 remaining
+  assert!(identity_of(ResourceType::Txt, &bad_txt).is_err());
+
+  // Empty TXT (no valid segments) matches `[0x00]` only.
+  let mut empty_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("e._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  empty_recs.add_txt_segment(std::vec![b'x'; 260]);
+  assert!(super::matches_canonical_rdata_form(
+    &empty_recs,
+    ResourceType::Txt,
+    &[0u8]
+  ));
+  assert!(!super::matches_canonical_rdata_form(
+    &empty_recs,
+    ResourceType::Txt,
+    &[]
   ));
 }
