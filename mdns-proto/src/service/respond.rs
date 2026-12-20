@@ -716,17 +716,6 @@ pub(crate) fn write_legacy_response(
   qclass: ResourceClass,
   out: &mut [u8],
 ) -> Result<(usize, EmittedRecords), EncodeError> {
-  #[derive(Copy, Clone)]
-  enum LegacyGroup {
-    QueriedSubtype,
-    Ptr,
-    OtherSubtypes,
-    Srv,
-    Txt,
-    A,
-    Aaaa,
-  }
-
   let cap = out.len().min(LEGACY_UNICAST_MAX_UDP_BYTES);
   let out = out.get_mut(..cap).unwrap_or_default();
   let header = Header::new().with_id(query_id).with_flags(
@@ -741,168 +730,34 @@ pub(crate) fn write_legacy_response(
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
 
-  let queried_subtype = records
-    .subtype_names()
-    .iter()
-    .find(|sub| sub.same_owner(qname));
-  let asks_host = qname.same_owner(records.host());
-  let asks_instance = qname.same_owner(records.instance());
-
-  // Place RRsets matching BOTH the queried owner name and QTYPE first so
-  // 512-byte truncation preserves the direct answer ahead of supplementary
-  // records (including subtype PTR, host ANY, and instance ANY queries).
-  let order: [LegacyGroup; 7] = if queried_subtype.is_some() {
-    [
-      LegacyGroup::QueriedSubtype,
-      LegacyGroup::Srv,
-      LegacyGroup::Txt,
-      LegacyGroup::A,
-      LegacyGroup::Aaaa,
-      LegacyGroup::Ptr,
-      LegacyGroup::OtherSubtypes,
-    ]
-  } else if asks_host {
-    match qtype {
-      ResourceType::Aaaa => [
-        LegacyGroup::Aaaa,
-        LegacyGroup::A,
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      ResourceType::Srv if asks_instance => [
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      ResourceType::Txt if asks_instance => [
-        LegacyGroup::Txt,
-        LegacyGroup::Srv,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      _ => [
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-    }
-  } else if asks_instance {
-    match qtype {
-      ResourceType::Txt => [
-        LegacyGroup::Txt,
-        LegacyGroup::Srv,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      _ => [
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-    }
-  } else {
-    match qtype {
-      ResourceType::Srv => [
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      ResourceType::Txt => [
-        LegacyGroup::Txt,
-        LegacyGroup::Srv,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      ResourceType::A => [
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      ResourceType::Aaaa => [
-        LegacyGroup::Aaaa,
-        LegacyGroup::A,
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::Ptr,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-      _ => [
-        LegacyGroup::Ptr,
-        LegacyGroup::Srv,
-        LegacyGroup::Txt,
-        LegacyGroup::A,
-        LegacyGroup::Aaaa,
-        LegacyGroup::OtherSubtypes,
-        LegacyGroup::QueriedSubtype,
-      ],
-    }
+  let is_direct = |owner: &crate::Name, rtype: ResourceType| -> bool {
+    owner.same_owner(qname) && (qtype == ResourceType::Any || qtype == rtype)
   };
 
   let mut emitted = EmittedRecords::default();
   let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
   let mut truncated = false;
 
-  for group in order {
-    match group {
-      LegacyGroup::QueriedSubtype => {
-        let Some(sub) = queried_subtype else {
-          continue;
-        };
-        match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
-          Ok(()) => emitted_subtypes.push(sub.clone()),
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
-        }
+  // Two-pass emission: pass 0 emits every RRset directly matching both `qname`
+  // and `qtype` (even when a host name overlaps a subtype or service-type
+  // owner); pass 1 emits the remaining supplementary RRsets. Each RRset uses
+  // an independent transactional checkpoint so 512-byte truncation rolls back
+  // only complete RRsets and sets `TC=1`.
+  for want_direct in [true, false] {
+    if is_direct(records.service_type(), ResourceType::Ptr) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_ptr_answer(records.service_type(), ttl, records.instance())
+      }) {
+        Ok(()) => emitted.ptr = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(e) => return Err(e),
       }
-      LegacyGroup::Ptr => {
-        match b.try_with_checkpoint(|scope| {
-          scope.push_ptr_answer(records.service_type(), ttl, records.instance())
-        }) {
-          Ok(()) => emitted.ptr = true,
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
-        }
-      }
-      LegacyGroup::OtherSubtypes => {
-        // Each subtype browse name is its own owner RRset, so emit each under
-        // an independent checkpoint and track only the owners actually sent.
-        for sub in records.subtype_names() {
-          if queried_subtype.is_some_and(|q| q.same_owner(sub)) {
-            continue;
-          }
+    }
+
+    if want_direct {
+      // Directly queried subtype PTRs belong ahead of supplementary records.
+      for sub in records.subtype_names() {
+        if is_direct(sub, ResourceType::Ptr) {
           match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
             Ok(()) => emitted_subtypes.push(sub.clone()),
             Err(EncodeError::BufferTooSmall(_)) => truncated = true,
@@ -910,64 +765,76 @@ pub(crate) fn write_legacy_response(
           }
         }
       }
-      LegacyGroup::Srv => {
-        match b.try_with_checkpoint(|scope| {
-          scope.push_srv_answer(
-            records.instance(),
-            ttl,
-            records.priority(),
-            records.weight(),
-            records.port(),
-            records.host(),
-            false,
-          )
-        }) {
-          Ok(()) => emitted.srv = true,
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
-        }
+    }
+
+    if is_direct(records.instance(), ResourceType::Srv) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_srv_answer(
+          records.instance(),
+          ttl,
+          records.priority(),
+          records.weight(),
+          records.port(),
+          records.host(),
+          false,
+        )
+      }) {
+        Ok(()) => emitted.srv = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(e) => return Err(e),
       }
-      LegacyGroup::Txt => {
-        match b.try_with_checkpoint(|scope| {
-          scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)
-        }) {
-          Ok(()) => emitted.txt = true,
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
-        }
+    }
+
+    if is_direct(records.instance(), ResourceType::Txt) == want_direct {
+      match b.try_with_checkpoint(|scope| {
+        scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), false)
+      }) {
+        Ok(()) => emitted.txt = true,
+        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(e) => return Err(e),
       }
-      LegacyGroup::A => {
-        let addrs = records.a_addrs_slice();
-        if addrs.is_empty() {
-          continue;
+    }
+
+    let a_addrs = records.a_addrs_slice();
+    if !a_addrs.is_empty() && is_direct(records.host(), ResourceType::A) == want_direct {
+      // Emit the complete A RRset atomically (RFC 2181 §9).
+      match b.try_with_checkpoint(|scope| {
+        for a in a_addrs {
+          scope.push_a_answer(records.host(), ttl, *a, false)?;
         }
-        // Emit the complete A RRset atomically (RFC 2181 §9).
-        match b.try_with_checkpoint(|scope| {
-          for a in addrs {
-            scope.push_a_answer(records.host(), ttl, *a, false)?;
+        Ok(())
+      }) {
+        Ok(()) => emitted.a.extend_from_slice(a_addrs),
+        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(e) => return Err(e),
+      }
+    }
+
+    let aaaa_addrs = records.aaaa_addrs_slice();
+    if !aaaa_addrs.is_empty() && is_direct(records.host(), ResourceType::Aaaa) == want_direct {
+      // Emit the complete AAAA RRset atomically (RFC 2181 §9).
+      match b.try_with_checkpoint(|scope| {
+        for a in aaaa_addrs {
+          scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
+        }
+        Ok(())
+      }) {
+        Ok(()) => emitted.aaaa.extend_from_slice(aaaa_addrs),
+        Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+        Err(e) => return Err(e),
+      }
+    }
+
+    if !want_direct {
+      // Supplementary subtype PTRs come after core resolution records so many
+      // unrelated subtypes cannot starve SRV/TXT/A/AAAA under the 512-byte cap.
+      for sub in records.subtype_names() {
+        if !is_direct(sub, ResourceType::Ptr) {
+          match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
+            Ok(()) => emitted_subtypes.push(sub.clone()),
+            Err(EncodeError::BufferTooSmall(_)) => truncated = true,
+            Err(e) => return Err(e),
           }
-          Ok(())
-        }) {
-          Ok(()) => emitted.a.extend_from_slice(addrs),
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
-        }
-      }
-      LegacyGroup::Aaaa => {
-        let addrs = records.aaaa_addrs_slice();
-        if addrs.is_empty() {
-          continue;
-        }
-        // Emit the complete AAAA RRset atomically (RFC 2181 §9).
-        match b.try_with_checkpoint(|scope| {
-          for a in addrs {
-            scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
-          }
-          Ok(())
-        }) {
-          Ok(()) => emitted.aaaa.extend_from_slice(addrs),
-          Err(EncodeError::BufferTooSmall(_)) => truncated = true,
-          Err(e) => return Err(e),
         }
       }
     }
@@ -1303,26 +1170,6 @@ impl EmittedRecords {
     self.txt |= other.txt;
     self.subtypes.merge(&other.subtypes);
     self.nsec |= other.nsec;
-  }
-
-  /// OR another report's HOST ADDRESSES into this one.
-  ///
-  /// The companion of [`Self::merge_instance`], split from it because the one
-  /// caller that merges instance records — the RFC 6763 §9 rename handoff — must
-  /// NOT merge addresses (the host name is invariant across an instance rename).
-  /// The endpoint's goodbye encoder merges both: it is folding the two halves of
-  /// a per-family exposure back into the one datagram a round emits.
-  pub(crate) fn merge_addrs(&mut self, other: &Self) {
-    for ip in &other.a {
-      if !self.a.contains(ip) {
-        self.a.push(*ip);
-      }
-    }
-    for ip in &other.aaaa {
-      if !self.aaaa.contains(ip) {
-        self.aaaa.push(*ip);
-      }
-    }
   }
 
   /// Narrow this report to the SHARED PTRs a caller says are still owed a

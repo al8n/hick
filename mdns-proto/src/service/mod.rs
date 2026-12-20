@@ -141,9 +141,9 @@ cfg_heap! {
 cfg_heap! {
   #[allow(unused_imports)]
   pub(crate) use respond::{
-    EmittedRecords, INSTANCE_CANONICAL_RTYPES, RecordSection, canonical_rdata_forms,
-    instance_rtype_exposed, multicast_dst, transmitted_envelope, transmitted_rdata_forms,
-    write_goodbye,
+    EmittedRecords, EmittedSubtypes, INSTANCE_CANONICAL_RTYPES, RecordSection,
+    canonical_rdata_forms, instance_rtype_exposed, multicast_dst, transmitted_envelope,
+    transmitted_rdata_forms, write_goodbye,
   };
 }
 #[allow(unused_imports)]

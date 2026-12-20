@@ -636,7 +636,22 @@ where
       self
         .withdrawals
         .iter()
-        .map(|(_, w)| w.next_at.min(w.ceiling_at))
+        .map(|(_, w)| {
+          let [o4, o6] = w.owed;
+          let [n4, n6] = w.next_at;
+          let [f4, f6] = w.final_attempt;
+          let mut earliest: Option<I> = None;
+          for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
+            if owed > 0 && !done_final {
+              let cand = next.min(w.ceiling_at);
+              earliest = Some(match earliest {
+                Some(prev) if prev <= cand => prev,
+                _ => cand,
+              });
+            }
+          }
+          earliest.unwrap_or(w.ceiling_at)
+        })
         .min()
     }
 

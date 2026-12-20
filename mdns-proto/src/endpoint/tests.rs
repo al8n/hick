@@ -153,7 +153,7 @@ fn advance_after_encode_failure_is_a_noop_for_an_unknown_index() {
   let mut e = build_endpoint();
   let now = StdInstant::now();
   // No withdrawal item at this index → the lookup misses and it returns early.
-  e.advance_after_encode_failure(9999, now, false);
+  e.advance_after_encode_failure(9999, now, [true, true], [false, false]);
 }
 
 #[test]
@@ -15378,4 +15378,124 @@ fn qr1_response_questions_are_ignored_in_all_answering_mode() {
     e.cache.contains(&other, ResourceType::A, ResourceClass::In),
     "answers in the same QR=1 response must still be observed"
   );
+}
+
+#[test]
+fn dual_stack_differing_subtype_goodbyes_emit_tailored_per_family_payloads() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("old._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_subtype("_a").unwrap();
+  recs.add_subtype("_b").unwrap();
+  let sub_a = recs.subtype_names()[0].clone();
+  let sub_b = recs.subtype_names()[1].clone();
+
+  // IPv4 advertised ALL subtypes; IPv6 advertised ONLY `_a` (e.g. truncated
+  // legacy reply before IPv6 full announce succeeded).
+  let v4_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  let v6_owned = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a.clone()]),
+    false,
+  );
+  let owned = [v4_owned.clone(), v6_owned.clone()];
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs.clone(),
+      owned: owned.clone(),
+      multicast: owned,
+    },
+    t0,
+    false,
+  );
+
+  // Poll #1 at t0: tailored IPv4-only goodbye containing BOTH `_a` and `_b`.
+  let mut buf = [0u8; 1500];
+  let tx1 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v4 tailored goodbye must be emitted first");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  let o1: std::vec::Vec<_> = r1
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o1.len(), 2);
+  assert!(o1.iter().any(|n| n.same_owner(&sub_a)));
+  assert!(o1.iter().any(|n| n.same_owner(&sub_b)));
+
+  // Confirm IPv4 Sent (even if caller passes Sent for v6 too, v6 was NOT
+  // offered tx1 so v6 debt MUST remain untouched at 3!).
+  e.note_withdrawal_sends(
+    tx1.token(),
+    t0,
+    WithdrawalSend::Sent,
+    WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 3]));
+
+  // Poll #2 at the SAME t0: tailored IPv6-only goodbye containing ONLY `_a`
+  // (never over-withdrawing `_b` on IPv6!).
+  let tx2 = e
+    .poll_withdrawal_transmit(t0, &mut buf)
+    .expect("v6 tailored goodbye must immediately follow at t0");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let o2: std::vec::Vec<_> = r2
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o2.len(), 1);
+  assert!(o2[0].same_owner(&sub_a));
+
+  // Confirm IPv6 Sent -> v6 debt decrements 3 -> 2 while v4 stays at 2.
+  e.note_withdrawal_sends(
+    tx2.token(),
+    t0,
+    WithdrawalSend::Sent,
+    WithdrawalSend::Sent,
+  );
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 2]));
+  assert!(e.poll_withdrawal_transmit(t0, &mut buf).is_none());
+
+  // Reclaim-cancel: a replacement announcing `inst` with subtype `_a` retires
+  // IPv6's debt completely (`_a` superseded -> owed[v6] = 0) while IPv4 still
+  // owes `_b` alone.
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl_h = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  e.note_service_announced_for_test(repl_h, true, &[], &[]);
+  assert_eq!(e.detached_withdrawal_owed_for(&inst), Some([2, 0]));
+
+  let t1 = t0 + core::time::Duration::from_secs(1);
+  let tx3 = e
+    .poll_withdrawal_transmit(t1, &mut buf)
+    .expect("v4 must still retract remaining `_b`");
+  assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
+  let r3 = MessageReader::try_parse(&buf[..tx3.len()]).unwrap();
+  let o3: std::vec::Vec<_> = r3
+    .answers()
+    .map(|r| Name::from_wire_labels(r.name().labels()).unwrap())
+    .collect();
+  assert_eq!(o3.len(), 1);
+  assert!(o3[0].same_owner(&sub_b));
 }

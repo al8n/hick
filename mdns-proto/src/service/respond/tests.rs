@@ -1599,4 +1599,74 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     "instance ANY query must include SRV"
   );
   assert!(emitted_inst.srv());
+
+  // (4) Overlapping host and subtype browse name (`host == _x._sub._http._tcp.local.`):
+  // an A query at that name with 26 IPv4 addresses (416B) must prioritize the
+  // direct A RRset ahead of supplementary PTR/SRV/TXT so all 26 A records fit
+  // inside 512 bytes.
+  let overlap_owner = crate::Name::try_from_str("_x._sub._http._tcp.local.").unwrap();
+  let mut overlap_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_http._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._http._tcp.local.").unwrap(),
+    overlap_owner.clone(),
+    80,
+    120,
+  );
+  overlap_recs.add_subtype("_x").unwrap();
+  for i in 1u8..=26 {
+    overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, i));
+  }
+  let (n_ov, emitted_ov) = super::write_legacy_response(
+    &overlap_recs,
+    0x4444,
+    &overlap_owner,
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_ov <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let ov_reader = MessageReader::try_parse(&buf[..n_ov]).unwrap();
+  let ov_a_count = ov_reader
+    .answers()
+    .filter(|r| r.rtype() == ResourceType::A)
+    .count();
+  assert_eq!(
+    ov_a_count, 26,
+    "overlapping host/subtype A query must emit all 26 direct A records inside 512B"
+  );
+  assert_eq!(emitted_ov.a_slice().len(), 26);
+
+  // (5) Overlapping host and service-type owner (`host == _http._tcp.local.`):
+  // an A query at `_http._tcp.local.` must prioritize A ahead of PTR.
+  let stype_owner = crate::Name::try_from_str("_http._tcp.local.").unwrap();
+  let mut stype_overlap = crate::records::ServiceRecords::new(
+    stype_owner.clone(),
+    crate::Name::try_from_str("p._http._tcp.local.").unwrap(),
+    stype_owner.clone(),
+    80,
+    120,
+  );
+  for i in 1u8..=26 {
+    stype_overlap.add_a(Ipv4Addr::new(198, 51, 100, i));
+  }
+  let (n_st, emitted_st) = super::write_legacy_response(
+    &stype_overlap,
+    0x5555,
+    &stype_owner,
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert!(n_st <= super::LEGACY_UNICAST_MAX_UDP_BYTES);
+  let st_reader = MessageReader::try_parse(&buf[..n_st]).unwrap();
+  assert_eq!(
+    st_reader
+      .answers()
+      .filter(|r| r.rtype() == ResourceType::A)
+      .count(),
+    26
+  );
+  assert_eq!(emitted_st.a_slice().len(), 26);
 }

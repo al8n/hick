@@ -387,32 +387,30 @@ cfg_heap! {
     // Read and mutated by `note_withdrawal_result`.
     #[allow(dead_code)]
     owed: [u8; 2],
-    /// When the next send is due.  Set to `now` at construction so the first
-    /// send fires immediately.
-    // Read by `poll_withdrawal_transmit`.
+    /// When the next send is due per family (`[v4, v6]`). Set to `[now, now]`
+    /// at construction so the first send fires immediately.
+    // Read by `poll_withdrawal_transmit` and `next_withdrawal_deadline`.
     #[allow(dead_code)]
-    next_at: I,
+    next_at: [I; 2],
     /// Hard force-complete deadline.  The item is terminated at or after this
     /// instant regardless of debt (anti-pin guard).
     // Read by `drain_completed_withdrawals`.
     #[allow(dead_code)]
     ceiling_at: I,
-    /// `true` once a FINAL goodbye has been emitted AT/just-before the ceiling for
-    /// a still-owed item.  Without this, a family that becomes
-    /// reachable only in the `[last_attempt, ceiling]` window — because the last
-    /// backoff overshot `ceiling_at` — would never get a try: `poll_withdrawal_transmit`
-    /// only emits while `now < ceiling_at`, so the route would be force-completed
-    /// with debt still owed.  When an item is past its ceiling but still owes AND
-    /// has not yet been final-attempted, `poll_withdrawal_transmit` emits ONE last
-    /// goodbye and sets this flag; `drain_completed_withdrawals` then force-completes
-    /// a past-ceiling item only once this is set (or its debt already reached
-    /// `[0, 0]`).  The flag also guarantees termination: the past-ceiling branch
-    /// fires at most once per item, so the pump loop can never re-select the same
-    /// item for another final attempt.
+    /// Per-family flag set once a FINAL goodbye has been emitted AT/past the
+    /// ceiling for that family. When both owing families carry identical
+    /// payloads both flags flip together; when their payloads differ each
+    /// family receives its own tailored final goodbye before drain completes.
     // Read/written by `poll_withdrawal_transmit`; read by
     // `drain_completed_withdrawals`.
     #[allow(dead_code)]
-    final_attempt: bool,
+    final_attempt: [bool; 2],
+    /// Which families were offered the most recent `poll_withdrawal_transmit`
+    /// datagram for this item (`[v4, v6]`). Consumed by
+    /// `note_withdrawal_result` so a tailored single-family payload updates
+    /// only the family it was emitted for.
+    #[allow(dead_code)]
+    offered: [bool; 2],
     /// The route this item relates to. `Some(handle)` is a teardown item HOLDING
     /// the route (blocks name-reuse, freed + reported on completion, withdraws host
     /// addresses); `None` is a detached old-name item (no route, no host, completes
