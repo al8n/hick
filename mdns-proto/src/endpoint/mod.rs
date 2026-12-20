@@ -489,20 +489,19 @@ pub struct ServiceRoute<I, TQ, EvS> {
   /// question for any of these routes to this service so it can answer with the
   /// shared subtype PTR.
   subtypes: std::vec::Vec<Name>,
-  /// IPv4 host addresses this service has actually CONFIRMED-ADVERTISED on the
-  /// wire — the subset of `a_addrs` a peer truly holds in its cache.  EMPTY at
-  /// registration (a never-announced service has advertised nothing); the
-  /// driver mirrors the live `Service::advertised_a_addrs` set here via
-  /// [`Endpoint::note_service_transmit_outcome`] after each confirmed announce.  This
-  /// (NOT the configured `a_addrs`) is what `sibling_retained_addrs` honours so
-  /// a withdrawing service only retains addresses a LIVE same-host sibling
-  /// genuinely owns in peer caches.
+  /// IPv4 host addresses this service has actually CONFIRMED-ADVERTISED on each
+  /// transport family `[v4, v6]` — the per-family subset of `a_addrs` peers on
+  /// that family truly hold in cache. EMPTY at registration; mirrored from
+  /// `Service::advertised_a_by_family` inside
+  /// [`Endpoint::note_service_transmit_outcome`] so per-family sibling
+  /// retention never lets an IPv4-only sibling cancel an IPv6 address goodbye.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  advertised_a: std::vec::Vec<Ipv4Addr>,
-  /// IPv6 host addresses this service has actually CONFIRMED-ADVERTISED.  See
-  /// `advertised_a`; this is the AAAA counterpart, also EMPTY at registration.
+  advertised_a: [std::vec::Vec<Ipv4Addr>; 2],
+  /// IPv6 host addresses this service has actually CONFIRMED-ADVERTISED on each
+  /// transport family `[v4, v6]`. See `advertised_a`; also EMPTY at
+  /// registration.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  advertised_aaaa: std::vec::Vec<Ipv6Addr>,
+  advertised_aaaa: [std::vec::Vec<Ipv6Addr>; 2],
   /// `true` once [`Endpoint::begin_withdrawal`] has been called for this
   /// service.  The route is kept alive (name guard) until the goodbye sequence
   /// completes, so this is what tells a live service from one being torn down.
@@ -579,20 +578,21 @@ impl<I, TQ, EvS> ServiceRoute<I, TQ, EvS> {
   }
 
   cfg_heap! {
-    /// IPv4 host addresses this service has CONFIRMED-ADVERTISED on the wire.
-    /// Distinct from [`Self::a_addrs`] (the configured set used for self-/
-    /// loopback detection): this is the subset peers actually hold in cache, kept
-    /// current by [`Endpoint::note_service_transmit_outcome`] and consumed by
+    /// IPv4 host addresses this service has CONFIRMED-ADVERTISED per transport
+    /// family `[v4, v6]`. Distinct from [`Self::a_addrs`] (the configured set
+    /// used for self-/loopback detection): this is the per-family subset peers
+    /// actually hold in cache, kept current by
+    /// [`Endpoint::note_service_transmit_outcome`] and consumed by per-family
     /// sibling host-address retention during withdrawal.
     #[inline(always)]
-    pub(crate) fn advertised_a(&self) -> &[Ipv4Addr] {
+    pub(crate) fn advertised_a(&self) -> &[std::vec::Vec<Ipv4Addr>; 2] {
       &self.advertised_a
     }
 
-    /// IPv6 host addresses this service has CONFIRMED-ADVERTISED on the wire (the
-    /// AAAA counterpart of [`Self::advertised_a`]).
+    /// IPv6 host addresses this service has CONFIRMED-ADVERTISED per transport
+    /// family `[v4, v6]` (the AAAA counterpart of [`Self::advertised_a`]).
     #[inline(always)]
-    pub(crate) fn advertised_aaaa(&self) -> &[Ipv6Addr] {
+    pub(crate) fn advertised_aaaa(&self) -> &[std::vec::Vec<Ipv6Addr>; 2] {
       &self.advertised_aaaa
     }
   }

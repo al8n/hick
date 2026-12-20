@@ -345,25 +345,29 @@ where
               }
             })?;
 
-        // Sibling-retained host addresses, recomputed each round into an owned Vec
-        // (releasing the `self.services` borrow before we read the item + write
-        // `scratch`).  An address some OTHER same-host route still advertises must
-        // NOT be withdrawn.  ONLY a route-attached item withdraws host addresses; a
-        // detached item has empty host lists, so skip the (route-table) scan for it.
-        let retained = match route {
-          Some(handle) => self.sibling_retained_addrs(handle),
-          None => std::vec::Vec::new(),
+        // Sibling-retained host addresses, recomputed per transport family each
+        // round into owned Vecs (releasing the `self.services` borrow before we
+        // read the item + write `scratch`). An address some OTHER live
+        // same-host route confirmed-advertised on family F must NOT be
+        // withdrawn on family F, while remaining retractable on the other
+        // family if no sibling advertised it there. ONLY a route-attached item
+        // withdraws host addresses; a detached item has empty host lists.
+        let [retained_v4, retained_v6] = match route {
+          Some(handle) => self.sibling_retained_addrs_by_family(handle),
+          None => [std::vec::Vec::new(), std::vec::Vec::new()],
         };
 
         // Check per-family retractable content under a scoped borrow, zeroing
         // any due family whose entire remaining exposure is retained by a live
-        // sibling so nothing empty is ever emitted.
+        // same-family sibling so nothing empty is ever emitted.
         let (has_v4, has_v6, same_payload) = {
           let (_, w) = self.withdrawals.get(idx)?;
           let [ref owned_v4, ref owned_v6] = w.owned;
-          let hv4 = due_v4.is_some() && family_has_retractable(owned_v4, &retained);
-          let hv6 = due_v6.is_some() && family_has_retractable(owned_v6, &retained);
-          let same = hv4 && hv6 && same_goodbye_payload(&w.records, owned_v4, owned_v6, &retained);
+          let hv4 = due_v4.is_some() && family_has_retractable(owned_v4, &retained_v4);
+          let hv6 = due_v6.is_some() && family_has_retractable(owned_v6, &retained_v6);
+          let same = hv4
+            && hv6
+            && same_goodbye_payload(&w.records, owned_v4, &retained_v4, owned_v6, &retained_v6);
           (hv4, hv6, same)
         };
 
@@ -414,7 +418,11 @@ where
           let [off4, off6] = offer;
           let [ref owned_v4, ref owned_v6] = w.owned;
           let debt = FamilyDebt::new([if off4 { o4 } else { 0 }, if off6 { o6 } else { 0 }]);
-          let target = if off4 { owned_v4 } else { owned_v6 };
+          let (target, retained_for_target) = if off4 {
+            (owned_v4, &retained_v4)
+          } else {
+            (owned_v6, &retained_v6)
+          };
           let encoded = crate::service::write_goodbye(
             &w.records,
             scratch,
@@ -426,12 +434,12 @@ where
               .a_slice()
               .iter()
               .copied()
-              .filter(|ip| !retained.contains(&core::net::IpAddr::V4(*ip))),
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V4(*ip))),
             target
               .aaaa_slice()
               .iter()
               .copied()
-              .filter(|ip| !retained.contains(&core::net::IpAddr::V6(*ip))),
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip))),
           );
           (debt, encoded)
         };
@@ -529,10 +537,14 @@ where
         let Some((_, route)) = self.services.iter_mut().find(|(_, r)| r.handle() == handle) else {
           return;
         };
-        route.advertised_a.clear();
-        route.advertised_a.extend_from_slice(a);
-        route.advertised_aaaa.clear();
-        route.advertised_aaaa.extend_from_slice(aaaa);
+        for slot in &mut route.advertised_a {
+          slot.clear();
+          slot.extend_from_slice(a);
+        }
+        for slot in &mut route.advertised_aaaa {
+          slot.clear();
+          slot.extend_from_slice(aaaa);
+        }
         route.name().clone()
       };
       if fully_announced {
@@ -658,37 +670,44 @@ where
     ///     NOT the configured `a_addrs`/`aaaa_addrs` — a registered-but-never-
     ///     announced sibling has configured addresses but advertised none, so it
     ///     retains nothing.
-    pub(crate) fn sibling_retained_addrs(
+    pub(crate) fn sibling_retained_addrs_by_family(
       &self,
       handle: ServiceHandle,
-    ) -> std::vec::Vec<core::net::IpAddr> {
+    ) -> [std::vec::Vec<core::net::IpAddr>; 2] {
       let Some(host) = self
         .services
         .iter()
         .find_map(|(_, r)| (r.handle() == handle).then(|| r.host().clone()))
       else {
-        return std::vec::Vec::new();
+        return [std::vec::Vec::new(), std::vec::Vec::new()];
       };
-      let mut retained = std::vec::Vec::new();
+      let mut retained_v4 = std::vec::Vec::new();
+      let mut retained_v6 = std::vec::Vec::new();
       for (_, route) in self.services.iter() {
         if route.handle() != handle && !route.withdrawing && route.host().same_owner(&host) {
-          retained.extend(
-            route
-              .advertised_a()
-              .iter()
-              .copied()
-              .map(core::net::IpAddr::V4),
-          );
-          retained.extend(
-            route
-              .advertised_aaaa()
-              .iter()
-              .copied()
-              .map(core::net::IpAddr::V6),
-          );
+          let [a_v4, a_v6] = route.advertised_a();
+          retained_v4.extend(a_v4.iter().copied().map(core::net::IpAddr::V4));
+          retained_v6.extend(a_v6.iter().copied().map(core::net::IpAddr::V4));
+          let [aaaa_v4, aaaa_v6] = route.advertised_aaaa();
+          retained_v4.extend(aaaa_v4.iter().copied().map(core::net::IpAddr::V6));
+          retained_v6.extend(aaaa_v6.iter().copied().map(core::net::IpAddr::V6));
         }
       }
-      retained
+      [retained_v4, retained_v6]
+    }
+
+    #[cfg(all(test, feature = "std", feature = "slab"))]
+    pub(crate) fn sibling_retained_addrs(
+      &self,
+      handle: ServiceHandle,
+    ) -> std::vec::Vec<core::net::IpAddr> {
+      let [mut v4, v6] = self.sibling_retained_addrs_by_family(handle);
+      for ip in v6 {
+        if !v4.contains(&ip) {
+          v4.push(ip);
+        }
+      }
+      v4
     }
 
     /// Confirm the datagram most recently produced by
@@ -784,19 +803,12 @@ where
       } else {
         WITHDRAWAL_RETRY_BACKOFF
       };
-      let next_due = next_schedule_after(now, gap, w.ceiling_at);
+      let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
       let [off4, off6] = offered;
       let [n4, n6] = &mut w.next_at;
-      let [f4, f6] = &mut w.final_attempt;
-      for (was_offered, next_at, final_attempt) in [(off4, n4, f4), (off6, n6, f6)] {
-        if !was_offered {
-          continue;
-        }
-        if let Some(due) = next_due {
-          *next_at = due;
-        } else {
-          *next_at = w.ceiling_at;
-          *final_attempt = true;
+      for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
+        if was_offered {
+          *next_at = next_due;
         }
       }
     }
@@ -1091,8 +1103,9 @@ cfg_heap! {
   fn same_goodbye_payload(
     records: &crate::records::ServiceRecords,
     v4: &crate::service::EmittedRecords,
+    retained_v4: &[core::net::IpAddr],
     v6: &crate::service::EmittedRecords,
-    retained: &[core::net::IpAddr],
+    retained_v6: &[core::net::IpAddr],
   ) -> bool {
     if v4.ptr() != v6.ptr() || v4.srv() != v6.srv() || v4.txt() != v6.txt() {
       return false;
@@ -1104,29 +1117,41 @@ cfg_heap! {
     {
       return false;
     }
+    let v4_emits_a = |ip: &Ipv4Addr| {
+      v4.a_slice().contains(ip) && !retained_v4.contains(&core::net::IpAddr::V4(*ip))
+    };
+    let v6_emits_a = |ip: &Ipv4Addr| {
+      v6.a_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V4(*ip))
+    };
     let a4_match = v4
       .a_slice()
       .iter()
-      .filter(|ip| !retained.contains(&core::net::IpAddr::V4(**ip)))
-      .all(|ip| v6.a_slice().contains(ip));
+      .filter(|ip| v4_emits_a(ip))
+      .all(v6_emits_a);
     let a6_match = v6
       .a_slice()
       .iter()
-      .filter(|ip| !retained.contains(&core::net::IpAddr::V4(**ip)))
-      .all(|ip| v4.a_slice().contains(ip));
+      .filter(|ip| v6_emits_a(ip))
+      .all(v4_emits_a);
     if !a4_match || !a6_match {
       return false;
     }
+    let v4_emits_aaaa = |ip: &Ipv6Addr| {
+      v4.aaaa_slice().contains(ip) && !retained_v4.contains(&core::net::IpAddr::V6(*ip))
+    };
+    let v6_emits_aaaa = |ip: &Ipv6Addr| {
+      v6.aaaa_slice().contains(ip) && !retained_v6.contains(&core::net::IpAddr::V6(*ip))
+    };
     let aaaa4_match = v4
       .aaaa_slice()
       .iter()
-      .filter(|ip| !retained.contains(&core::net::IpAddr::V6(**ip)))
-      .all(|ip| v6.aaaa_slice().contains(ip));
+      .filter(|ip| v4_emits_aaaa(ip))
+      .all(v6_emits_aaaa);
     let aaaa6_match = v6
       .aaaa_slice()
       .iter()
-      .filter(|ip| !retained.contains(&core::net::IpAddr::V6(**ip)))
-      .all(|ip| v4.aaaa_slice().contains(ip));
+      .filter(|ip| v6_emits_aaaa(ip))
+      .all(v4_emits_aaaa);
     aaaa4_match && aaaa6_match
   }
 

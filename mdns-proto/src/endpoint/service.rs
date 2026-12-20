@@ -337,9 +337,9 @@ where
         // until its first announce is delivered (then mirrored in here by
         // `note_service_transmit_outcome`).
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        advertised_a: std::vec::Vec::new(),
+        advertised_a: [std::vec::Vec::new(), std::vec::Vec::new()],
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        advertised_aaaa: std::vec::Vec::new(),
+        advertised_aaaa: [std::vec::Vec::new(), std::vec::Vec::new()],
         withdrawing: false,
       })
       .map_err(|_| RegisterServiceError::StorageFull(StorageFullError))?;
@@ -781,14 +781,28 @@ where
       // configured. Disjoint fields of one route, so no clone is needed.
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       {
-        route.advertised_a.clear();
-        route
-          .advertised_a
-          .extend_from_slice(route.proto.advertised_a_addrs());
-        route.advertised_aaaa.clear();
-        route
-          .advertised_aaaa
-          .extend_from_slice(route.proto.advertised_aaaa_addrs());
+        let [a4, a6] = &mut route.advertised_a;
+        a4.clear();
+        a6.clear();
+        for (ip, [on4, on6]) in route.proto.advertised_a_by_family() {
+          if on4 {
+            a4.push(ip);
+          }
+          if on6 {
+            a6.push(ip);
+          }
+        }
+        let [aaaa4, aaaa6] = &mut route.advertised_aaaa;
+        aaaa4.clear();
+        aaaa6.clear();
+        for (ip, [on4, on6]) in route.proto.advertised_aaaa_by_family() {
+          if on4 {
+            aaaa4.push(ip);
+          }
+          if on6 {
+            aaaa6.push(ip);
+          }
+        }
       }
       // Cloned only when a reclaim is actually owed, which is the rare case: the
       // gate is the ALL-delivered fact, and this hook runs after every confirm.

@@ -13,18 +13,20 @@ type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<Query
 
 type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
-type TestEndp = Endpoint<
-  StdInstant,
+type CustomEndp<I> = Endpoint<
+  I,
   rand::rngs::StdRng,
-  slab::Slab<CacheEntry<StdInstant>>,
-  slab::Slab<TestSvcRoute>,
-  slab::Slab<TestQuery>,
+  slab::Slab<CacheEntry<I>>,
+  slab::Slab<ServiceRoute<I, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
+  slab::Slab<Query<I, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>>,
   slab::Slab<EndpointEventEntry>,
   slab::Slab<CollectedAnswer>,
   slab::Slab<QueryUpdate>,
   slab::Slab<Transmit>,
   slab::Slab<ServiceUpdate>,
 >;
+
+type TestEndp = CustomEndp<StdInstant>;
 
 fn build_endpoint() -> TestEndp {
   use rand::SeedableRng;
@@ -15728,18 +15730,7 @@ fn non_advancing_retry_does_not_starve_other_family() {
 
   // Case 1: bounded millisecond clock with 10 ms before its maximum (2500 ms).
   // The 20 ms retry backoff overflows, while the 2500 ms ceiling is representable.
-  let mut ep_bounded: Endpoint<
-    BoundedMs,
-    rand::rngs::StdRng,
-    slab::Slab<CacheEntry<BoundedMs>>,
-    slab::Slab<ServiceRoute<BoundedMs, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
-    slab::Slab<Query<BoundedMs, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>>,
-    slab::Slab<EndpointEventEntry>,
-    slab::Slab<CollectedAnswer>,
-    slab::Slab<QueryUpdate>,
-    slab::Slab<Transmit>,
-    slab::Slab<ServiceUpdate>,
-  > = Endpoint::try_new(
+  let mut ep_bounded: CustomEndp<BoundedMs> = Endpoint::try_new(
     EndpointConfig::new(),
     rand::rngs::StdRng::from_seed([99u8; 32]),
   );
@@ -15783,18 +15774,7 @@ fn non_advancing_retry_does_not_starve_other_family() {
   assert!(tx3.debt().v4_owed() && !tx3.debt().v6_owed());
 
   // Case 2: coarse 1-second clock where adding 20 ms returns the same instant.
-  let mut ep_coarse: Endpoint<
-    CoarseSecs,
-    rand::rngs::StdRng,
-    slab::Slab<CacheEntry<CoarseSecs>>,
-    slab::Slab<ServiceRoute<CoarseSecs, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>>,
-    slab::Slab<Query<CoarseSecs, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>>,
-    slab::Slab<EndpointEventEntry>,
-    slab::Slab<CollectedAnswer>,
-    slab::Slab<QueryUpdate>,
-    slab::Slab<Transmit>,
-    slab::Slab<ServiceUpdate>,
-  > = Endpoint::try_new(
+  let mut ep_coarse: CustomEndp<CoarseSecs> = Endpoint::try_new(
     EndpointConfig::new(),
     rand::rngs::StdRng::from_seed([99u8; 32]),
   );
@@ -15869,5 +15849,193 @@ fn zero_debt_withdrawal_exposes_immediate_deadline() {
     ep.next_withdrawal_deadline(),
     Some(t),
     "a newly settled zero-debt withdrawal must wake immediately rather than after another interval"
+  );
+}
+
+#[test]
+fn late_confirmation_crossing_ceiling_still_allows_one_final_attempt() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut ep = build_endpoint();
+  let t0 = StdInstant::now();
+  let (h, token) = withdrawing_route(&mut ep, t0);
+  let mut buf = [0u8; 1500];
+
+  // Poll 10 ms before the 2 s ceiling (non-final poll).
+  let t_pre = t0
+    .checked_add_duration(super::WITHDRAWAL_CEILING - core::time::Duration::from_millis(10))
+    .unwrap();
+  let pre = ep
+    .poll_withdrawal_transmit(t_pre, &mut buf)
+    .expect("pre-ceiling poll must be emitted");
+  assert_eq!(pre.token(), token);
+
+  // Confirm 1 ms AFTER the ceiling with WouldBlock (late confirmation).
+  let t_late = t0
+    .checked_add_duration(super::WITHDRAWAL_CEILING + core::time::Duration::from_millis(1))
+    .unwrap();
+  ep.note_withdrawal_result(
+    token,
+    t_late,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+
+  // The pre-ceiling poll was NOT the ceiling attempt: drain must hold the
+  // route until one actual ceiling attempt is emitted.
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert!(
+    done.is_empty(),
+    "a late confirmation of a pre-ceiling poll must not consume the final ceiling attempt"
+  );
+
+  // Exactly one final ceiling attempt is emitted at t_late.
+  let final_tx = ep
+    .poll_withdrawal_transmit(t_late, &mut buf)
+    .expect("owed families must still get one final ceiling attempt");
+  assert_eq!(final_tx.token(), token);
+  assert!(final_tx.debt().v4_owed() && final_tx.debt().v6_owed());
+  assert!(
+    ep.poll_withdrawal_transmit(t_late, &mut buf).is_none(),
+    "final ceiling attempt must fire at most once"
+  );
+
+  ep.drain_completed_withdrawals(t_late, &mut done);
+  assert_eq!(done, std::vec![h]);
+}
+
+#[test]
+fn ipv4_only_sibling_does_not_cancel_ipv6_host_address_goodbye() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared.local.").unwrap();
+  let shared_ip = Ipv4Addr::new(10, 0, 0, 9);
+
+  let mut recs1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S1._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs1.add_a(shared_ip);
+  let s1 = e
+    .try_register_service(ServiceSpec::new(recs1.clone()), t0)
+    .unwrap();
+
+  let mut recs2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs2.add_a(shared_ip);
+  let s2 = e
+    .try_register_service(ServiceSpec::new(recs2), t0)
+    .unwrap();
+
+  // Drive sibling S2 to announce ONLY over IPv4 (no IPv6 socket).
+  let mut t = t0;
+  let mut buf = [0u8; 1500];
+  for _ in 0..32 {
+    e.handle_service_timeout(s2, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(s2, t, &mut buf) {
+      e.note_service_transmit_outcome(
+        s2,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+    }
+    if !e.sibling_retained_addrs_by_family(s1)[0].is_empty() {
+      break;
+    }
+    t = e.poll_service_timeout(s2).expect("s2 scheduled").max(t);
+  }
+  assert_eq!(
+    e.sibling_retained_addrs_by_family(s1),
+    [
+      std::vec![core::net::IpAddr::V4(shared_ip)],
+      std::vec::Vec::new(),
+    ],
+    "IPv4-only sibling must retain the shared host address on IPv4 only"
+  );
+
+  // S1 advertised instance + host A over IPv4, and ONLY host A over IPv6
+  // (e.g. after renaming and announcing the new instance only over IPv4).
+  let v4_owned = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let v6_owned = EmittedRecords::new(
+    false,
+    false,
+    false,
+    std::vec![shared_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  let snap = WithdrawalSnapshot::announced(recs1, [v4_owned, v6_owned]);
+  e.begin_withdrawal(s1, snap, t);
+
+  // Poll #1: tailored IPv4-only goodbye carrying instance records while
+  // RETAINING `shared_ip` (owned on IPv4 by live sibling S2).
+  let tx1 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v4 goodbye due");
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(
+    !r1.answers().any(|r| r.rtype() == ResourceType::A),
+    "v4 goodbye must retain the host A record still advertised by S2 on IPv4"
+  );
+  e.note_withdrawal_result(
+    tx1.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.route_withdrawal_owed(s1),
+    Some([super::WITHDRAWAL_SENDS - 1, super::WITHDRAWAL_SENDS]),
+    "IPv6 debt must stay intact because S2 never advertised shared_ip on IPv6"
+  );
+
+  // Poll #2 at the SAME instant: tailored IPv6-only goodbye withdrawing
+  // `shared_ip` with TTL=0 on IPv6.
+  let tx2 = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("v6 goodbye must immediately retract shared_ip on IPv6");
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  let withdrawn_a: std::vec::Vec<_> = r2
+    .answers()
+    .filter_map(|r| match r.rdata_view() {
+      Ok(crate::wire::Rdata::A(a)) => {
+        assert_eq!(r.ttl(), 0);
+        assert!(names_match(&host, &r.name()));
+        Some(a.addr())
+      }
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    withdrawn_a,
+    std::vec![shared_ip],
+    "IPv6 goodbye must still emit TTL=0 A record when sibling advertised it only on IPv4"
   );
 }

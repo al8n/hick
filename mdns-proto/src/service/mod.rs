@@ -1743,6 +1743,36 @@ where
     &self.goodbye.all.aaaa
   }
 
+  /// Confirmed-advertised host IPv4 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_a_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv4Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .a
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.a_on.iter().copied())
+  }
+
+  /// Confirmed-advertised host IPv6 addresses together with the per-family
+  /// exposure mask `[v4, v6]` for each address.
+  #[inline]
+  pub(crate) fn advertised_aaaa_by_family(
+    &self,
+  ) -> impl Iterator<Item = (core::net::Ipv6Addr, [bool; 2])> + '_ {
+    self
+      .goodbye
+      .all
+      .aaaa
+      .iter()
+      .copied()
+      .zip(self.goodbye.all.aaaa_on.iter().copied())
+  }
+
   /// Report what each address family's transport did with the datagram most
   /// recently produced by [`Self::poll_transmit`] (the confirm-on-send
   /// chokepoint), and take back the two conclusions the core draws from it.
