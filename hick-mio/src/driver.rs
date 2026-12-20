@@ -215,11 +215,11 @@ pub(crate) fn body_fingerprint(body: &[u8]) -> u64 {
   h
 }
 
-/// Per-family delivery reporting, the per-family wire gate, and the link-health
-/// signal — see the module's own docs.
+// Per-family delivery reporting, the per-family wire gate, and the link-health
+// signal — see the module's own docs.
 mod sends;
-/// The RFC 6762 §10.1 goodbye stage. A separate responsibility rather than
-/// another link in the tick chain — see the module's own docs.
+// The RFC 6762 §10.1 goodbye stage. A separate responsibility rather than
+// another link in the tick chain — see the module's own docs.
 mod withdrawal;
 
 /// Datagrams one [`Mdns::tick`] may ingest before handing control back.
@@ -235,7 +235,7 @@ mod withdrawal;
 /// datagram — but reaching it may consume and discard up to
 /// [`MAX_DISCARDED_PER_RECV`](crate::socket::MAX_DISCARDED_PER_RECV) unusable
 /// ones (oversized, unparseable, or `EINTR`) first, through as many
-/// [`Sockets::recv_once`] calls. **The two budgets multiply**: against a peer
+/// `Sockets::recv_once` calls. **The two budgets multiply**: against a peer
 /// interleaving oversized and valid datagrams, one `tick` can issue up to
 /// `RECV_BUDGET * MAX_DISCARDED_PER_RECV` ~= 4096 `recvmsg` calls.
 ///
@@ -318,7 +318,7 @@ pub(crate) const RETRY_INTEREST_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RECV_BACKOFF_DOUBLINGS: u32 = 4;
 
 /// Wakeup for a family whose readiness was retained across a transient receive
-/// error, given [`Sockets::recv_error_backoff_level`].
+/// error, given `Sockets::recv_error_backoff_level`.
 ///
 /// The flag is still set, so the data behind the error is not lost — but
 /// `has_readable` has stopped speaking for that family precisely so a socket

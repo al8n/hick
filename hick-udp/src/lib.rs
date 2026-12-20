@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![deny(
@@ -29,7 +31,7 @@ pub use error::{
 };
 pub use family::Family;
 
-/// Which interfaces can carry mDNS traffic, and how to enumerate them.
+// Which interfaces can carry mDNS traffic, and how to enumerate them.
 pub mod interfaces;
 /// Multicast socket configuration + cmsg parsing.
 pub mod multicast;

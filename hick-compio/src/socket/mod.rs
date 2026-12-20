@@ -22,6 +22,26 @@ pub(crate) use unix::*;
 #[cfg(unix)]
 mod unix;
 
+/// Safe fuzz entry point exercising `unix::decode_unix_cmsgs` over an 8-byte
+/// aligned stack buffer.
+#[cfg(all(unix, fuzzing))]
+pub(crate) fn fuzz_decode_unix_cmsgs(ctrl: &[u8], truncated: bool) {
+  #[repr(C, align(8))]
+  struct AlignedCtrl([u8; 512]);
+
+  let mut buf = AlignedCtrl([0u8; 512]);
+  let n = ctrl.len().min(buf.0.len());
+  buf.0[..n].copy_from_slice(&ctrl[..n]);
+
+  let peer_v4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 5353));
+  let mut meta_v4 = RecvMeta::empty(peer_v4);
+  unix::decode_unix_cmsgs(&buf.0[..n], &mut meta_v4, truncated);
+
+  let peer_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 5353));
+  let mut meta_v6 = RecvMeta::empty(peer_v6);
+  unix::decode_unix_cmsgs(&buf.0[..n], &mut meta_v6, truncated);
+}
+
 /// Whether THIS driver's receive path reports the interface a datagram from
 /// `peer`'s address family arrived on, as the ingress trust boundary must be
 /// told it.

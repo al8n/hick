@@ -25,7 +25,7 @@ pub(crate) mod rfc {
   /// record again".
   ///
   /// It keeps its name. The wait is what makes a stale packet harmless — §8.2:
-  /// "if the apparently winning simultaneous probe was in fact just an old stale
+  /// "If the apparently winning simultaneous probe was in fact just an old stale
   /// packet on the network (maybe from the host itself), then when it retries
   /// its probing in one second, its probes will go unanswered, and it will
   /// successfully claim the name."

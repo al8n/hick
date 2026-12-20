@@ -1,3 +1,7 @@
+// Module-level allowlist entry (`xtask/unsafe-allowlist.txt`): synthetic cmsg
+// test fixtures call libc's `CMSG_LEN`/`CMSG_SPACE` and `cmsghdr` helpers.
+#![allow(unsafe_code)]
+
 use super::*;
 use std::net::Ipv4Addr;
 // Only the `parse_pktinfo_v4` tests build a peer address or compare a
@@ -112,10 +116,7 @@ fn cmsg_data_offset() -> usize {
   // nothing; `libc` marks it `unsafe` by convention only. `CmsgIter` calls it
   // the same way, for the same reason, and that shared source is what makes
   // builder and parser agree on every target rather than only on this host.
-  #[allow(unsafe_code)]
-  unsafe {
-    libc::CMSG_LEN(0) as usize
-  }
+  unsafe { libc::CMSG_LEN(0) as usize }
 }
 
 /// How many bytes one cmsg occupies in an ancillary buffer, and so the offset
@@ -127,10 +128,7 @@ fn cmsg_data_offset() -> usize {
 fn cmsg_stride(data_len: usize) -> usize {
   let data_len = u32::try_from(data_len).expect("test cmsg payloads are a few bytes");
   // SAFETY: as in `cmsg_data_offset` — `CMSG_SPACE` is integer arithmetic.
-  #[allow(unsafe_code)]
-  unsafe {
-    libc::CMSG_SPACE(data_len) as usize
-  }
+  unsafe { libc::CMSG_SPACE(data_len) as usize }
 }
 
 /// Build one cmsg the way a kernel lays it out: header at offset 0, payload at
@@ -153,14 +151,15 @@ fn synth_cmsg(level: libc::c_int, ty: libc::c_int, data: &[u8]) -> Vec<u8> {
   let cmsg_len = data_offset + data.len();
   let mut buf = vec![0u8; cmsg_stride(data.len())];
 
-  // `zeroed` + field assignment initializes any platform-specific padding
-  // (e.g. musl's `cmsghdr::__pad1`) that a struct literal would omit.
-  #[allow(unsafe_code)]
+  // SAFETY: `libc::cmsghdr` is plain-old-data; all-zero initializes any
+  // platform-specific padding (e.g. musl's `cmsghdr::__pad1`) that a struct
+  // literal would omit.
   let mut hdr: libc::cmsghdr = unsafe { core::mem::zeroed() };
   hdr.cmsg_len = cmsg_len as _;
   hdr.cmsg_level = level;
   hdr.cmsg_type = ty;
-  #[allow(unsafe_code)]
+  // SAFETY: `buf` is allocated to `cmsg_stride(data.len()) >= size_of::<cmsghdr>()`
+  // bytes and `write_unaligned` requires no alignment.
   unsafe {
     core::ptr::write_unaligned(buf.as_mut_ptr() as *mut libc::cmsghdr, hdr);
   }
@@ -206,9 +205,8 @@ fn synth_cmsg_agrees_with_libc_on_payload_offset_and_stride() {
   );
 
   for data_len in 0..=24usize {
-    // `synth_cmsg` derives `cmsg_len` as CMSG_LEN(0) + data_len; `libc` derives
-    // it as _ALIGN(sizeof cmsghdr) + data_len. Same ABI rule, different call.
-    #[allow(unsafe_code)]
+    // SAFETY: `CMSG_LEN` is pure length arithmetic on an integer and
+    // dereferences no memory.
     let libc_len = unsafe { libc::CMSG_LEN(data_len as u32) } as usize;
     assert_eq!(
       data_offset + data_len,
@@ -648,7 +646,6 @@ fn recv_with_meta_recovers_after_oversized() {
 
 #[cfg(unix)]
 #[test]
-#[allow(unsafe_code)]
 fn cmsg_iter_is_sound_on_crafted_and_unaligned_input() {
   // the public parse_pktinfo_* APIs accept arbitrary &[u8], so
   // CmsgIter must never read out of bounds or assume alignment (no
@@ -667,6 +664,7 @@ fn cmsg_iter_is_sound_on_crafted_and_unaligned_input() {
   };
 
   // Zeroed header: cmsg_len = 0 (< hdr_size) → BufferTooShort, not OOB.
+  // SAFETY: `libc::cmsghdr` is plain-old-data and valid when all-zero.
   let zeroed: libc::cmsghdr = unsafe { core::mem::zeroed() };
   assert!(matches!(
     CmsgIter::new(&bytes_of(&zeroed)).next(),
@@ -674,6 +672,7 @@ fn cmsg_iter_is_sound_on_crafted_and_unaligned_input() {
   ));
 
   // cmsg_len claims 4 KiB the slice doesn't hold → BufferTooShort, no OOB read.
+  // SAFETY: `libc::cmsghdr` is plain-old-data and valid when all-zero.
   let mut big: libc::cmsghdr = unsafe { core::mem::zeroed() };
   big.cmsg_len = (hdr_size + 4096) as _;
   assert!(matches!(
@@ -683,6 +682,7 @@ fn cmsg_iter_is_sound_on_crafted_and_unaligned_input() {
 
   // Unaligned backing store: a valid header-only cmsg placed at byte offset 1
   // must parse via read_unaligned, not trigger UB.
+  // SAFETY: `libc::cmsghdr` is plain-old-data and valid when all-zero.
   let mut valid: libc::cmsghdr = unsafe { core::mem::zeroed() };
   valid.cmsg_len = hdr_size as _;
   let vb = bytes_of(&valid);
@@ -716,7 +716,6 @@ fn cmsg_iter_is_sound_on_crafted_and_unaligned_input() {
 /// `cmsg_advance` exists precisely to make unnecessary.
 #[cfg(unix)]
 #[test]
-#[allow(unsafe_code)]
 fn cmsg_iter_fuses_after_malformed_header() {
   let hdr_size = core::mem::size_of::<libc::cmsghdr>();
   let bytes_of = |h: &libc::cmsghdr| -> std::vec::Vec<u8> {
@@ -727,6 +726,7 @@ fn cmsg_iter_fuses_after_malformed_header() {
   };
 
   // Path 1: cmsg_len < hdr_size.
+  // SAFETY: `libc::cmsghdr` is plain-old-data and valid when all-zero.
   let zeroed: libc::cmsghdr = unsafe { core::mem::zeroed() };
   let short = bytes_of(&zeroed);
   let items: std::vec::Vec<_> = CmsgIter::new(&short).collect();
@@ -738,6 +738,7 @@ fn cmsg_iter_fuses_after_malformed_header() {
   assert!(items[0].is_err());
 
   // Path 2: cmsg_len > rest.len().
+  // SAFETY: `libc::cmsghdr` is plain-old-data and valid when all-zero.
   let mut big: libc::cmsghdr = unsafe { core::mem::zeroed() };
   big.cmsg_len = (hdr_size + 4096) as _;
   let long = bytes_of(&big);
@@ -1755,10 +1756,7 @@ fn cmsg_space(payload: usize) -> usize {
   // dereferences nothing; `libc` marks it `unsafe` by convention only. This is
   // the same call `cmsg_advance` makes in the production walk, which is what
   // makes this measurement and the parser agree on every target.
-  #[allow(unsafe_code)]
-  unsafe {
-    libc::CMSG_SPACE(payload as libc::c_uint) as usize
-  }
+  unsafe { libc::CMSG_SPACE(payload as libc::c_uint) as usize }
 }
 
 /// EVIDENCE ITEM 4 for `has_ip_dstaddr_recvif`: our own control buffer is large

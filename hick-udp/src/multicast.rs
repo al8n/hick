@@ -1,4 +1,7 @@
 //! Multicast socket configuration helpers + RecvMeta + cmsg parsing (stubbed).
+// Module-level allowlist entry (`xtask/unsafe-allowlist.txt`): raw `recvmsg`
+// and `CmsgIter` ancillary decoding live here.
+#![allow(unsafe_code)]
 
 use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
@@ -1587,6 +1590,8 @@ fn scan_netbsd_pktinfo(cmsgs: &[u8], pktinfo_ty: libc::c_int) -> Option<(Ipv4Add
   None
 }
 
+// gate-exempt: ifp = m_get_rcvif_psref(m, &psref); if (ifp == NULL) return; — NetBSD C kernel snippet from sys/netinet/ip_input.c, not an RFC ABNF production
+
 /// Parse NetBSD's IPv4 `IP_PKTINFO` cmsg into a [`RecvMeta`].
 ///
 /// NetBSD is the one BSD here that does define `IP_PKTINFO`, but its
@@ -1749,7 +1754,6 @@ fn sockaddr_storage_to_socketaddr(
       // SAFETY: ss_family is AF_INET and recvmsg wrote at least
       // size_of::<sockaddr_in>() bytes, so the sin_addr/sin_port reads stay
       // within the initialized storage; sockaddr_storage is suitably aligned.
-      #[allow(unsafe_code)]
       let sin = unsafe { &*core::ptr::from_ref(storage).cast::<libc::sockaddr_in>() };
       Some(SocketAddr::V4(SocketAddrV4::new(
         Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
@@ -1759,7 +1763,6 @@ fn sockaddr_storage_to_socketaddr(
     libc::AF_INET6 if len >= core::mem::size_of::<libc::sockaddr_in6>() => {
       // SAFETY: ss_family is AF_INET6 and recvmsg wrote at least
       // size_of::<sockaddr_in6>() bytes.
-      #[allow(unsafe_code)]
       let sin6 = unsafe { &*core::ptr::from_ref(storage).cast::<libc::sockaddr_in6>() };
       Some(SocketAddr::V6(SocketAddrV6::new(
         Ipv6Addr::from(sin6.sin6_addr.s6_addr),
@@ -1796,7 +1799,6 @@ pub fn recv_with_meta(
   // Peer address storage, filled by recvmsg.
   // SAFETY: `libc::sockaddr_storage` is plain-old-data; an all-zero bit pattern
   // is a valid (empty) storage that recvmsg overwrites before we read it.
-  #[allow(unsafe_code)]
   let mut storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
   let mut iov = libc::iovec {
     iov_base: buf.as_mut_ptr().cast(),
@@ -1812,7 +1814,6 @@ pub fn recv_with_meta(
   // SAFETY: `libc::msghdr` is a plain-old-data C struct whose all-zero bit
   // pattern is a valid (empty) header; we immediately overwrite every
   // meaningful field below.
-  #[allow(unsafe_code)]
   let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
   // `storage` is already a `sockaddr_storage`; hand recvmsg a pointer to it to
   // fill (it writes a valid sockaddr within `msg_namelen` before we read back).
@@ -1827,7 +1828,6 @@ pub fn recv_with_meta(
   // correctly-sized stack buffers (`storage`, `iov`, `control`) that outlive
   // the call. recvmsg only writes within the lengths we supplied and updates
   // `msg_namelen`/`msg_controllen`/`msg_flags` in place.
-  #[allow(unsafe_code)]
   let rc = unsafe { libc::recvmsg(fd, core::ptr::addr_of_mut!(msg), 0) };
   if rc < 0 {
     // Surfaces WouldBlock automatically when the socket is non-blocking.
@@ -2177,7 +2177,6 @@ pub(crate) fn parse_rx_time(cmsgs: &[u8]) -> Option<SystemTime> {
       // SAFETY: the bounds check above guarantees `cmsg.data` holds at least a
       // full `timespec`; `read_unaligned` tolerates the slice's arbitrary
       // alignment and copies the POD struct out without retaining the pointer.
-      #[allow(unsafe_code)]
       let ts: libc::timespec =
         unsafe { core::ptr::read_unaligned(cmsg.data.as_ptr().cast::<libc::timespec>()) };
       // Half-open range, not `< 0`: `tv_nsec == 1_000_000_000` is malformed,
@@ -2214,7 +2213,6 @@ pub(crate) fn parse_rx_time(cmsgs: &[u8]) -> Option<SystemTime> {
       // SAFETY: the bounds check above guarantees `cmsg.data` holds at least a
       // full `timeval`; `read_unaligned` tolerates the slice's arbitrary
       // alignment and copies the POD struct out without retaining the pointer.
-      #[allow(unsafe_code)]
       let tv: libc::timeval =
         unsafe { core::ptr::read_unaligned(cmsg.data.as_ptr().cast::<libc::timeval>()) };
       // Half-open range, not `< 0`: `tv_usec == 1_000_000` is malformed, and
@@ -2298,7 +2296,6 @@ impl<'a> Iterator for CmsgIter<'a> {
     // SAFETY: `rest.len() >= hdr_size` (checked) makes reading
     // `size_of::<cmsghdr>()` bytes from the start in-bounds; `read_unaligned`
     // imposes no alignment requirement and copies out a value.
-    #[allow(unsafe_code)]
     let hdr: libc::cmsghdr =
       unsafe { core::ptr::read_unaligned(self.rest.as_ptr().cast::<libc::cmsghdr>()) };
     let cmsg_len = hdr.cmsg_len as usize;
@@ -2328,7 +2325,6 @@ impl<'a> Iterator for CmsgIter<'a> {
     // SAFETY: CMSG_LEN/CMSG_SPACE are pure length arithmetic — they take an
     // integer and dereference no memory, so calling them is sound (libc marks
     // them `unsafe` only by convention).
-    #[allow(unsafe_code)]
     let data_start = unsafe { libc::CMSG_LEN(0) } as usize;
     let data: &'a [u8] = self.rest.get(data_start..cmsg_len).unwrap_or(&[]);
     // The next header is `cmsg_advance(cmsg_len, data_start)` bytes on. That
@@ -2385,7 +2381,6 @@ fn cmsg_advance(cmsg_len: usize, data_start: usize) -> Option<usize> {
   // SAFETY: CMSG_SPACE is pure length arithmetic — it takes an integer and
   // dereferences no memory, so calling it is sound (libc marks it `unsafe`
   // only by convention).
-  #[allow(unsafe_code)]
   let advance = unsafe { libc::CMSG_SPACE(dl) } as usize;
   (advance >= cmsg_len).then_some(advance)
 }

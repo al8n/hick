@@ -186,7 +186,7 @@ struct SelfSend<I> {
   /// What this datagram asserts, and therefore whether a publication change can
   /// retire it. Derived from the bytes at record time; see [`SendClass`].
   class: SendClass,
-  /// Which families ([0] = v4, [1] = v6) this datagram was actually TRANSMITTED
+  /// Which families (`[0]` = v4, `[1]` = v6) this datagram was actually TRANSMITTED
   /// on — every family whose socket ACCEPTED it — and IMMUTABLE for the entry's
   /// life.
   ///
@@ -209,7 +209,7 @@ struct SelfSend<I> {
   /// longer than its whole probing window, so it finishes probing unopposed and
   /// both hosts end up owning the same records. See [`Multicaster::claim`].
   sent_on: [bool; 2],
-  /// Whether each family ([0] = v4, [1] = v6) is still OWED a loopback copy of
+  /// Whether each family (`[0]` = v4, `[1]` = v6) is still OWED a loopback copy of
   /// this datagram: starts as a copy of [`Self::sent_on`], cleared by the CURRENT
   /// claim that spends it, and never cleared by a superseded one.
   ///
@@ -490,7 +490,7 @@ struct QuerySlot<I> {
 }
 
 /// One PRODUCER's per-family earliest-next-send gate: when each address family
-/// ([0] = v4, [1] = v6) last carried a datagram from this service or query.
+/// (`[0]` = v4, `[1]` = v6) last carried a datagram from this service or query.
 ///
 /// The rule it enforces is RFC 6762's — §6 and §8.3 forbid re-multicasting a
 /// record on an interface inside one second of the last time it went out on that
@@ -646,7 +646,7 @@ enum FamilySend<I> {
   Busy,
   /// A present socket was NOT offered an RFC 6762 §10.1 goodbye because the
   /// core's [`FamilyDebt`] says this family has already paid every round it owed.
-  /// Withdrawal-only ([`Tx::burst`]): the positive-TTL path has no per-family
+  /// Withdrawal-only (`Tx::burst`): the positive-TTL path has no per-family
   /// debt, so nothing there can produce it.
   ///
   /// Distinct from every other variant because each of the others is a claim
@@ -804,7 +804,7 @@ enum Origin {
 /// longest-blocked family makes both groups advance in turn. With ample capacity
 /// both sends succeed regardless of order, so this is a no-op in the common case.
 ///
-/// This is the driver half of [`TransmitDelivery`]'s normative fair-service
+/// This is the driver half of `TransmitDelivery`'s normative fair-service
 /// obligation: offer every obligated family on every round, and under a
 /// constrained slot prefer the longest-blocked one. The core says WHEN the
 /// stalest family is due; without the rotation it would say so about a family
@@ -880,7 +880,7 @@ fn record_into<I: Instant>(
 /// constrained transport does not starve one family) and owns the self-loopback
 /// fingerprint store.
 struct Multicaster<I> {
-  /// When each family ([0] = v4, [1] = v6) started its current failing streak, so
+  /// When each family (`[0]` = v4, `[1]` = v6) started its current failing streak, so
   /// [`family_order`] serves the longest-waiting family first. `None` when the
   /// family last succeeded.
   failing_since: [Option<I>; 2],
@@ -907,7 +907,7 @@ impl<I: Instant> Multicaster<I> {
 
   /// Fan a multicast datagram out to BOTH mDNS groups and report per-family
   /// outcomes exactly. Returns a [`Fanout`] describing what happened to each
-  /// family's socket call; the caller derives both the [`MulticastOutcome`] for
+  /// family's socket call; the caller derives both the `MulticastOutcome` for
   /// the proto confirm-on-send contract and the per-family stats from it.
   ///
   /// **Confirm-on-send contract** (the proto's own): the pump reports the
@@ -2249,7 +2249,7 @@ where
   /// The whole [`Transmit`] is returned rather than just its destination and
   /// length because [`Transmit::obligation`] must survive to the send: it decides
   /// what a PERMANENTLY undeliverable datagram means for the producer (see the
-  /// [`MulticastOutcome::Undeliverable`] arm of [`Self::pump`]).
+  /// `MulticastOutcome::Undeliverable` arm of [`Self::pump`]).
   fn poll_one_transmit(&mut self, now: I, scratch: &mut [u8]) -> Option<(Transmit, Origin)> {
     // Cap every encoded multicast at the RFC 6762 §17 ceiling, so the normal
     // transmit path never emits a datagram larger than the goodbye encode scratch

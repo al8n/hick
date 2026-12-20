@@ -1,10 +1,10 @@
 //! Storage-backend type aliases — the refcounted byte / `Arc` flavor selected by
 //! the `alloc`/`std` (native-atomic) vs `no-atomic` (portable-atomic) feature.
 //!
-//! - **atomic** (`alloc`/`std`): [`bytes::Bytes`] rdata + [`alloc::sync::Arc`]
+//! - **atomic** (`alloc`/`std`): `bytes::Bytes` rdata + `alloc::sync::Arc`
 //!   (`std` here is the `extern crate alloc as std` alias), cheap-clone via
 //!   native atomics.
-//! - **no-atomic** (`no-atomic`): [`portable_atomic_util::Arc<[u8]>`] rdata +
+//! - **no-atomic** (`no-atomic`): `portable_atomic_util::Arc<[u8]>` rdata +
 //!   `portable_atomic_util::Arc`, cheap-clone via `portable-atomic` + a
 //!   `critical-section` impl — for cores without native atomic CAS (Cortex-M0+).
 //!

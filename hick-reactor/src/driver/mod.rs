@@ -94,7 +94,7 @@ struct Packet {
   /// [`MatchMode::Degraded`](hick_udp::selfsend::MatchMode::Degraded).
   ///
   /// The body is OWNED, because it crosses a channel: the Unix arm mints against
-  /// the recv task's reused buffer through [`recv_datagram`] and calls
+  /// the recv task's reused buffer through [`hick_udp::selfsend::recv_datagram`] and calls
   /// [`RxDatagram::into_owned`], which is the same copy this driver made with
   /// `to_vec` before. Owning consumes the datagram rather than copying it, so the
   /// stamp still has no second value to travel in.
@@ -188,7 +188,7 @@ struct ServiceCtx {
   /// or a terminal conflict). The service's state machine is finished, so
   /// every subsequent loop skips it for transmits, deadlines, and the
   /// orphan-sweep — but the ctx is KEPT (the endpoint holds the route, reserving
-  /// the name) until [`Endpoint::drain_completed_withdrawals`] reports the
+  /// the name) until [`mdns_proto::Endpoint::drain_completed_withdrawals`] reports the
   /// withdrawal complete and the driver GCs the slot. Any
   /// `ServiceUpdate::Conflict` queued at an internal retirement already sits in
   /// the handle-owned mailbox's reserved terminal slot, so it survives the ctx
@@ -258,7 +258,7 @@ struct DriverState<N: Net> {
   /// sits at the top of the loop and nowhere else.
   selfsend: SelfSendTracker,
   /// Reusable scratch for the handles of endpoint-owned withdrawals that
-  /// completed in a loop iteration, so [`Endpoint::drain_completed_withdrawals`]
+  /// completed in a loop iteration, so [`mdns_proto::Endpoint::drain_completed_withdrawals`]
   /// can push into it and the loop can GC each one's driver ctx. Kept on the
   /// state and `clear()`ed each iteration so the per-iteration GC allocates
   /// nothing in steady state.
@@ -353,7 +353,7 @@ impl<N: Net> DriverState<N> {
   /// Compute the earliest deadline across endpoint, services, and queries.
   ///
   /// Endpoint-owned withdrawal deadlines (the next due goodbye round and the 2 s
-  /// anti-pin ceiling) are already folded into [`Endpoint::poll_timeout`], so the
+  /// anti-pin ceiling) are already folded into [`mdns_proto::Endpoint::poll_timeout`], so the
   /// driver no longer tracks them here. A `withdrawing` service is skipped: its
   /// service state machine is finished, and its withdrawal schedule lives in the
   /// endpoint.
@@ -1582,11 +1582,11 @@ impl<N: Net> DriverState<N> {
   /// Begin the endpoint-owned RFC 6762 §10.1 withdrawal for `handle`: mark the
   /// ctx `withdrawing` (so every subsequent loop skips it for transmits,
   /// deadlines, and the orphan-sweep), then hand the retirement to
-  /// [`Endpoint::unregister_service`]. The endpoint takes the snapshot of what
+  /// [`mdns_proto::Endpoint::unregister_service`]. The endpoint takes the snapshot of what
   /// the CURRENT name's goodbye must retract, drains any still-pending §9 rename
   /// handoff into its own detached item, holds the route, and drives the resend
   /// schedule; the route is freed and the driver ctx GC'd when
-  /// [`Endpoint::drain_completed_withdrawals`] reports completion in the loop.
+  /// [`mdns_proto::Endpoint::drain_completed_withdrawals`] reports completion in the loop.
   ///
   /// `unregister_service` is idempotent, so calling this for an
   /// already-withdrawing service is a no-op. A no-op for an unknown driver
@@ -1618,7 +1618,7 @@ impl<N: Net> DriverState<N> {
   /// the endpoint tracks per-family debt (a withdrawal frees only once every
   /// reachable family has withdrawn its records), and bumps `goodbyes_tx` once per
   /// DELIVERED round. After draining transmits,
-  /// [`Endpoint::drain_completed_withdrawals`] frees each completed route
+  /// [`mdns_proto::Endpoint::drain_completed_withdrawals`] frees each completed route
   /// (decrementing `services_active`) and the driver GCs its ctx.
   ///
   /// GC of a completed ctx is UNCONDITIONAL: any terminal `Conflict`/
@@ -1894,7 +1894,7 @@ const MDNS_V4_DST: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
   std::net::Ipv4Addr::new(224, 0, 0, 251),
   5353,
 ));
-/// IPv6 mDNS multicast destination ([ff02::fb]:5353).
+/// IPv6 mDNS multicast destination (`[ff02::fb]:5353`).
 const MDNS_V6_DST: SocketAddr = SocketAddr::V6(std::net::SocketAddrV6::new(
   std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0x00fb),
   5353,
@@ -2065,19 +2065,19 @@ impl Fanout {
 const SEND_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// One PRODUCER's per-family earliest-next-send gate: when each address family
-/// ([0] = v4, [1] = v6) last carried a datagram from this service or query.
+/// (`[0]` = v4, `[1]` = v6) last carried a datagram from this service or query.
 ///
 /// The rule it enforces is RFC 6762's, on the wire: §6 and §8.3 forbid
 /// re-multicasting a record on an interface inside one second of the last time it
 /// went out on that same interface, and §8.1 spaces probes 250 ms apart. The
 /// MINIMUM is protocol policy and arrives from the core on
-/// [`Transmit::min_family_gap`]; only the driver knows when each family last
+/// [`mdns_proto::Transmit::min_family_gap`]; only the driver knows when each family last
 /// satisfied it, which is why the two halves live on opposite sides of the seam.
 ///
 /// "Wire" throughout this driver names the KERNEL HANDOFF, the furthest point a
 /// socket transport can observe: this gate anchors at the instant the send
 /// syscall RETURNED, and success there means the kernel owns the datagram rather
-/// than that the NIC has put it on the link. See [`Transmit::min_family_gap`] for
+/// than that the NIC has put it on the link. See [`mdns_proto::Transmit::min_family_gap`] for
 /// where each driver's boundary sits.
 ///
 /// It cannot be folded into the core's schedule because the confirm anchors at
@@ -2144,7 +2144,7 @@ impl FamilyWireGate {
 }
 
 /// Index of the IPv4 family in every per-family array, matching
-/// [`mdns_proto::TransmitDelivery`]'s own ordering.
+/// `mdns_proto::TransmitDelivery`'s own ordering.
 const FAMILY_V4: usize = 0;
 /// Index of the IPv6 family.
 const FAMILY_V6: usize = 1;
@@ -2274,7 +2274,7 @@ async fn attempt_send_to<S: UdpSocket>(
 /// and a reading that old UNDERSTATES how long this wire has actually been idle.
 /// The gate would then withhold a datagram whose §6 / §8.1 floor was genuinely
 /// paid — and [`SendAttempt::Gated`] does not reach the core as "nothing
-/// happened", it reaches it as [`FamilyDelivery::Missed`], spending the core's
+/// happened", it reaches it as `FamilyDelivery::Missed`, spending the core's
 /// partial-round patience and holding the §8.1 probe sequence / §8.3 announce
 /// phase for a wire that was ready.
 ///
@@ -2384,7 +2384,7 @@ fn note_multicast_attempt(
 ///
 /// `gate` is the PRODUCER's per-family earliest-next-send state and `min_gap` the
 /// minimum the core computed for this datagram's kind
-/// ([`Transmit::min_family_gap`]). A family whose gap is unpaid is not offered the
+/// ([`mdns_proto::Transmit::min_family_gap`]). A family whose gap is unpaid is not offered the
 /// datagram at all and is reported [`FamilyAttempt::GateShut`] — obligated, and it
 /// did not carry it. Every family that DID carry it records its own POST-SYSCALL
 /// instant back into `gate` ([`SendAttempt::wire_time`]), which is a different

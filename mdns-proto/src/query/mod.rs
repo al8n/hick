@@ -165,7 +165,7 @@ pub struct Query<I, AN, EV> {
   /// at least a factor of two"; a fully-failed send reaches no wire and so
   /// neither uses nor advances this.
   partial_send_streak: u32,
-  /// Per family ([0] = v4, [1] = v6): consecutive sends in which THAT family was
+  /// Per family (`[0]` = v4, `[1]` = v6): consecutive sends in which THAT family was
   /// obligated and missed a question some other family carried — the core's own
   /// patience, bounded by `MAX_PARTIAL_ROUNDS`. A partial send freezes the §5.2
   /// budget, so without the bound a half-reachable family would keep a question

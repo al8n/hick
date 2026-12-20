@@ -194,7 +194,7 @@ cfg_heap! {
     /// The owner name this identity is asserted at — the set's host name for an
     /// address, its instance name otherwise.
     pub(crate) owner: crate::Name,
-    /// The rrtype, compared exactly as §9's "the same name, rrtype and RRCLASS"
+    /// The rrtype, compared exactly as §9's "the same name, rrtype and rrclass"
     /// requires. Class IN is not stored: [`identity_asserts`] rejects every
     /// other class outright, as [`asserts`] does.
     pub(crate) rtype: ResourceType,
@@ -444,7 +444,7 @@ cfg_heap! {
     family: crate::transmit::Family,
     section: crate::service::RecordSection,
   ) -> bool {
-    // §9's conflict is over "the same name, rrtype and RRCLASS", so a record of
+    // §9's conflict is over "the same name, rrtype and rrclass", so a record of
     // another class is not this set's record whatever its rdata says. The
     // callers gate on class IN already; stating it here keeps the predicate
     // true on its own terms.

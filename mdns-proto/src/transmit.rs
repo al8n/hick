@@ -697,7 +697,7 @@ cfg_heap! {
 ///   probing, §8.3 announcing) and the §5.2 query retry budget: a family that
 ///   never saw the probe has not been asked, and one that never saw the
 ///   announcement has not been told.
-/// * [`v4`](Self::v4) / [`v6`](Self::v6) drive per-family SCHEDULING: WHICH family
+/// * `v4` / `v6` (`#[cfg(test)]` projections of [`Self::families`]) drive per-family SCHEDULING: WHICH family
 ///   heard the announcement decides when the next one is due, because each family
 ///   races its own copy of the record TTL in its own peers' caches.
 ///
@@ -808,7 +808,7 @@ cfg_heap! {
 ///   strictly necessary — and splitting it per family would risk the opposite.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TransmitDelivery {
-  /// Indexed [v4, v6]. Private so the shape stays an implementation detail while
+  /// Indexed `[v4, v6]`. Private so the shape stays an implementation detail while
   /// the public surface names the families, matching
   /// [`Endpoint::note_withdrawal_result`](crate::Endpoint::note_withdrawal_result).
   families: [FamilyDelivery; 2],
