@@ -91,10 +91,16 @@ impl<'a> NameRef<'a> {
   /// Returns an iterator over the labels of this name, following pointers
   /// with a bounded hop count.
   pub fn labels(&self) -> NameLabels<'a> {
+    self.labels_with_max_hops(MAX_POINTER_HOPS)
+  }
+
+  /// Returns an iterator over the labels of this name, following at most
+  /// `max_hops` compression pointers.
+  pub(crate) fn labels_with_max_hops(&self, max_hops: u8) -> NameLabels<'a> {
     NameLabels {
       message: self.message,
       cursor: self.start,
-      hops_remaining: MAX_POINTER_HOPS,
+      hops_remaining: max_hops,
       wire_octets: 1, // the eventual root terminator
       done: false,
     }
