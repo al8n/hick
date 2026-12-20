@@ -12374,3 +12374,38 @@ fn record_exposure_tracks_individual_emitted_subtypes_per_family() {
   exp.reset_instance();
   assert!(!exp.any_instance());
 }
+
+#[test]
+fn non_in_class_legacy_and_meta_questions_are_ignored() {
+  use crate::{event::ServiceQuestion, wire::QuestionRef};
+
+  let mut svc = make_service(120);
+  let now = drive_to_established(&mut svc);
+  let legacy: core::net::SocketAddr = "192.0.2.9:40000".parse().unwrap();
+  let mut buf = [0u8; 1500];
+
+  for (qname, qtype_raw) in [
+    ("_ipp._tcp.local.", 12u16),
+    ("_services._dns-sd._udp.local.", 12u16),
+  ] {
+    let mut qbuf: std::vec::Vec<u8> = std::vec::Vec::new();
+    for label in qname.trim_end_matches('.').split('.') {
+      #[allow(clippy::cast_possible_truncation)]
+      qbuf.push(label.len() as u8);
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype_raw.to_be_bytes());
+    qbuf.extend_from_slice(&3u16.to_be_bytes()); // QCLASS = CH (3)
+    let (qref, _) = QuestionRef::try_parse(&qbuf, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, legacy, 0x1234)),
+      now,
+    );
+  }
+
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "unsupported QCLASS (CH) must not queue a legacy or legacy-meta reply"
+  );
+}

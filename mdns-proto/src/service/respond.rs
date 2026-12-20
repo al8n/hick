@@ -680,13 +680,18 @@ pub(crate) fn write_legacy_meta_response(
     MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
   b.push_question(meta_name, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
-  match b.try_with_checkpoint(|scope| scope.push_ptr_answer(meta_name, ttl, records.service_type()))
+  if matches!(qclass, ResourceClass::In | ResourceClass::Any)
+    && matches!(qtype, ResourceType::Ptr | ResourceType::Any)
   {
-    Ok(()) => {}
-    Err(EncodeError::BufferTooSmall(_)) => {
-      b.header_mut().flags_mut().set_truncated(true);
+    match b
+      .try_with_checkpoint(|scope| scope.push_ptr_answer(meta_name, ttl, records.service_type()))
+    {
+      Ok(()) => {}
+      Err(EncodeError::BufferTooSmall(_)) => {
+        b.header_mut().flags_mut().set_truncated(true);
+      }
+      Err(e) => return Err(e),
     }
-    Err(e) => return Err(e),
   }
   b.finish()
 }
@@ -730,11 +735,27 @@ pub(crate) fn write_legacy_response(
   b.push_question(qname, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
 
+  let class_matches_in = matches!(qclass, ResourceClass::In | ResourceClass::Any);
+  let mut emitted = EmittedRecords::default();
+  if !class_matches_in {
+    return Ok((b.finish()?, emitted));
+  }
+
   let is_direct = |owner: &crate::Name, rtype: ResourceType| -> bool {
-    owner.same_owner(qname) && (qtype == ResourceType::Any || qtype == rtype)
+    class_matches_in && owner.same_owner(qname) && (qtype == ResourceType::Any || qtype == rtype)
   };
 
-  let mut emitted = EmittedRecords::default();
+  let subtypes = records.subtype_names();
+  let mut distinct_subtypes = 0usize;
+  for (idx, sub) in subtypes.iter().enumerate() {
+    if !subtypes
+      .get(..idx)
+      .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
+    {
+      distinct_subtypes = distinct_subtypes.saturating_add(1);
+    }
+  }
+
   let mut emitted_subtypes: std::vec::Vec<crate::Name> = std::vec::Vec::new();
   let mut truncated = false;
 
@@ -759,7 +780,13 @@ pub(crate) fn write_legacy_response(
 
     if want_direct {
       // Directly queried subtype PTRs belong ahead of supplementary records.
-      for sub in records.subtype_names() {
+      for (idx, sub) in subtypes.iter().enumerate() {
+        if subtypes
+          .get(..idx)
+          .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
+        {
+          continue;
+        }
         if is_direct(sub, ResourceType::Ptr) {
           match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
             Ok(()) => emitted_subtypes.push(sub.clone()),
@@ -800,14 +827,24 @@ pub(crate) fn write_legacy_response(
 
     let a_addrs = records.a_addrs_slice();
     if !a_addrs.is_empty() && is_direct(records.host(), ResourceType::A) == want_direct {
-      // Emit the complete A RRset atomically (RFC 2181 §9).
+      // Emit the complete distinct A RRset atomically (RFC 2181 §9),
+      // deduplicating repeated addresses by wire identity.
       match b.try_with_checkpoint(|scope| {
-        for a in a_addrs {
+        for (idx, a) in a_addrs.iter().enumerate() {
+          if a_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+            continue;
+          }
           scope.push_a_answer(records.host(), ttl, *a, false)?;
         }
         Ok(())
       }) {
-        Ok(()) => emitted.a.extend_from_slice(a_addrs),
+        Ok(()) => {
+          for (idx, a) in a_addrs.iter().enumerate() {
+            if !a_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+              emitted.a.push(*a);
+            }
+          }
+        }
         Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
@@ -815,14 +852,26 @@ pub(crate) fn write_legacy_response(
 
     let aaaa_addrs = records.aaaa_addrs_slice();
     if !aaaa_addrs.is_empty() && is_direct(records.host(), ResourceType::Aaaa) == want_direct {
-      // Emit the complete AAAA RRset atomically (RFC 2181 §9).
+      // Emit the complete distinct AAAA RRset atomically (RFC 2181 §9),
+      // deduplicating repeated addresses (e.g. same link-local across multiple
+      // interface scopes) by wire identity while preserving scoped entries on
+      // `ServiceRecords`.
       match b.try_with_checkpoint(|scope| {
-        for a in aaaa_addrs {
+        for (idx, a) in aaaa_addrs.iter().enumerate() {
+          if aaaa_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+            continue;
+          }
           scope.push_aaaa_answer(records.host(), ttl, *a, false)?;
         }
         Ok(())
       }) {
-        Ok(()) => emitted.aaaa.extend_from_slice(aaaa_addrs),
+        Ok(()) => {
+          for (idx, a) in aaaa_addrs.iter().enumerate() {
+            if !aaaa_addrs.get(..idx).is_some_and(|prev| prev.contains(a)) {
+              emitted.aaaa.push(*a);
+            }
+          }
+        }
         Err(EncodeError::BufferTooSmall(_)) => truncated |= want_direct,
         Err(e) => return Err(e),
       }
@@ -831,7 +880,13 @@ pub(crate) fn write_legacy_response(
     if !want_direct {
       // Supplementary subtype PTRs come after core resolution records so many
       // unrelated subtypes cannot starve SRV/TXT/A/AAAA under the 512-byte cap.
-      for sub in records.subtype_names() {
+      for (idx, sub) in subtypes.iter().enumerate() {
+        if subtypes
+          .get(..idx)
+          .is_some_and(|prev| prev.iter().any(|p| p.same_owner(sub)))
+        {
+          continue;
+        }
         if !is_direct(sub, ResourceType::Ptr) {
           match b.try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance())) {
             Ok(()) => emitted_subtypes.push(sub.clone()),
@@ -845,7 +900,7 @@ pub(crate) fn write_legacy_response(
 
   emitted.subtypes = if emitted_subtypes.is_empty() {
     EmittedSubtypes::None
-  } else if emitted_subtypes.len() == records.subtype_names().len() {
+  } else if emitted_subtypes.len() == distinct_subtypes && distinct_subtypes == subtypes.len() {
     EmittedSubtypes::All
   } else {
     EmittedSubtypes::Subset(emitted_subtypes)

@@ -4216,6 +4216,13 @@ where
         }
       }
       (ServiceState::Established | ServiceState::Announcing(_), ServiceEvent::Question(sq)) => {
+        let qclass = sq.question().mdns_class().class();
+        if !matches!(
+          qclass,
+          crate::wire::ResourceClass::In | crate::wire::ResourceClass::Any
+        ) {
+          return;
+        }
         let src = sq.src();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
         // PTR `_services._dns-sd._udp.<domain>. -> <service_type>`. The reply
@@ -4231,7 +4238,6 @@ where
             {
               let query_id = sq.query_id();
               let qtype = sq.question().qtype();
-              let qclass = sq.question().mdns_class().class();
               let dup = self
                 .pending_legacy
                 .iter()
@@ -4307,7 +4313,6 @@ where
             };
             if let Some(name) = echo {
               let qtype = sq.question().qtype();
-              let qclass = sq.question().mdns_class().class();
               let query_id = sq.query_id();
               // dedup on the FULL request key, not just `dst` — a
               // resolver reuses one socket for distinct transactions (A+AAAA,

@@ -1747,4 +1747,140 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
   );
   assert!(emitted_any.srv());
   assert!(!emitted_any.txt());
+
+  // (7) Non-IN class (CH = 3) for the same oversized-TXT service emits zero IN
+  // answers and leaves TC=0, while QCLASS=ANY still classifies the IN TXT as
+  // required and sets TC=1.
+  let ch_class = ResourceClass::from_u16(3);
+  let (n_ch, emitted_ch) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6664,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ch_class,
+    &mut buf,
+  )
+  .unwrap();
+  let r_ch = MessageReader::try_parse(&buf[..n_ch]).unwrap();
+  assert!(
+    !r_ch.header().flags().is_truncated(),
+    "CH/TXT query must not set TC=1 when an IN TXT record overflows"
+  );
+  assert_eq!(r_ch.header().answer_count(), 0);
+  assert!(emitted_ch.is_empty());
+
+  let (n_any_class, emitted_any_class) = super::write_legacy_response(
+    &big_txt_recs,
+    0x6665,
+    big_txt_recs.instance(),
+    ResourceType::Txt,
+    ResourceClass::Any,
+    &mut buf,
+  )
+  .unwrap();
+  let r_any_class = MessageReader::try_parse(&buf[..n_any_class]).unwrap();
+  assert!(
+    r_any_class.header().flags().is_truncated(),
+    "ANY/TXT query must set TC=1 when the required IN TXT record overflows"
+  );
+  assert!(!emitted_any_class.txt());
+
+  // Meta legacy response also ignores non-IN classes (CH).
+  let meta = crate::Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let n_meta_ch = super::write_legacy_meta_response(
+    &big_txt_recs,
+    0x6666,
+    &meta,
+    ResourceType::Ptr,
+    ch_class,
+    &mut buf,
+  )
+  .unwrap();
+  let r_meta_ch = MessageReader::try_parse(&buf[..n_meta_ch]).unwrap();
+  assert!(!r_meta_ch.header().flags().is_truncated());
+  assert_eq!(r_meta_ch.header().answer_count(), 0);
+
+  // (8) Duplicate scoped AAAA addresses (17 distinct + 1 duplicate with a
+  // second interface scope): the 17 distinct compressed AAAA answers fit in
+  // 504 bytes (<= 512), whereas emitting the duplicate would hit 532 bytes and
+  // roll back the whole RRset. Also verify duplicate A and subtype dedup while
+  // keeping original scoped entries intact on ServiceRecords.
+  let mut dedup_recs = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("host.local.").unwrap(),
+    631,
+    120,
+  );
+  let dup_v6 = core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+  dedup_recs.add_aaaa_scoped(dup_v6, 1);
+  for i in 2u16..=17 {
+    dedup_recs.add_aaaa_scoped(core::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i), 1);
+  }
+  dedup_recs.add_aaaa_scoped(dup_v6, 2);
+  assert_eq!(dedup_recs.aaaa_addrs_slice().len(), 18);
+  assert_eq!(dedup_recs.aaaa_scopes_slice().len(), 18);
+
+  let (n_aaaa, emitted_aaaa) = super::write_legacy_response(
+    &dedup_recs,
+    0x7771,
+    dedup_recs.host(),
+    ResourceType::Aaaa,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  assert_eq!(n_aaaa, 504);
+  let r_aaaa = MessageReader::try_parse(&buf[..n_aaaa]).unwrap();
+  assert!(
+    !r_aaaa.header().flags().is_truncated(),
+    "17 distinct compressed AAAA answers must fit in 504 bytes with TC=0 despite scoped duplicate"
+  );
+  let wire_aaaa = r_aaaa
+    .answers()
+    .filter(|r| r.rtype() == ResourceType::Aaaa)
+    .count();
+  assert_eq!(wire_aaaa, 17);
+  assert_eq!(emitted_aaaa.aaaa_slice().len(), 17);
+  assert_eq!(dedup_recs.aaaa_scopes_slice().len(), 18);
+
+  // Duplicate A and duplicate case-variant subtypes deduplicate on the wire.
+  let mut small_dup = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("host.local.").unwrap(),
+    631,
+    120,
+  );
+  let ip_dup = Ipv4Addr::new(192, 0, 2, 1);
+  small_dup.add_a(ip_dup);
+  small_dup.add_a(ip_dup);
+  small_dup.add_subtype("_printer").unwrap();
+  small_dup.add_subtype("_PRINTER").unwrap();
+  let (n_small, emitted_small) = super::write_legacy_response(
+    &small_dup,
+    0x7772,
+    small_dup.host(),
+    ResourceType::A,
+    ResourceClass::In,
+    &mut buf,
+  )
+  .unwrap();
+  let r_small = MessageReader::try_parse(&buf[..n_small]).unwrap();
+  assert_eq!(
+    r_small
+      .answers()
+      .filter(|r| r.rtype() == ResourceType::A)
+      .count(),
+    1
+  );
+  assert_eq!(emitted_small.a_slice(), &[ip_dup]);
+  let sub_count = r_small
+    .answers()
+    .filter(|r| {
+      r.rtype() == ResourceType::Ptr
+        && !crate::endpoint::names_match_record(small_dup.service_type(), r)
+    })
+    .count();
+  assert_eq!(sub_count, 1);
 }
