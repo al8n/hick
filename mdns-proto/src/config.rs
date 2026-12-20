@@ -63,7 +63,7 @@ impl EndpointConfig {
   }
 
   /// Whether to probe before claiming a service name.
-  #[inline(always)]
+  #[inline]
   pub const fn probe_unique_names(&self) -> bool {
     self.probe_unique_names
   }
@@ -86,13 +86,13 @@ impl EndpointConfig {
   /// name the endpoint is still advertising — two owners, no resolution. Passive
   /// mode opts out of answering queries, not out of owning the names it
   /// advertises.
-  #[inline(always)]
+  #[inline]
   pub const fn answer_questions(&self) -> bool {
     self.answer_questions
   }
 
   /// Whether to populate the cache from observed records.
-  #[inline(always)]
+  #[inline]
   pub const fn populate_cache(&self) -> bool {
     self.populate_cache
   }
@@ -129,7 +129,7 @@ impl EndpointConfig {
   /// service's records.  Useful for battery-sensitive or privacy-conscious
   /// devices that want to be discoverable when asked but send no background
   /// traffic.
-  #[inline(always)]
+  #[inline]
   pub const fn re_announce(&self) -> bool {
     self.re_announce
   }
@@ -172,7 +172,7 @@ impl EndpointConfig {
   /// duplicate-question suppression. Enable only for a sync / single-process
   /// responder that keeps no send log and so reports
   /// [`Provenance::Unknown`](crate::Provenance::Unknown).
-  #[inline(always)]
+  #[inline]
   pub const fn trust_advertised_src_as_self(&self) -> bool {
     self.trust_advertised_src_as_self
   }
@@ -219,7 +219,7 @@ impl EndpointConfig {
   /// A window of `Duration::ZERO` retains nothing that is ever live, so the
   /// screen reduces to the withdrawing routes still resident. Choose it only
   /// with the terminal `HostConflict` above in view.
-  #[inline(always)]
+  #[inline]
   pub const fn relinquished_retention(&self) -> core::time::Duration {
     self.relinquished_retention
   }
@@ -252,13 +252,13 @@ cfg_heap! {
     }
 
     /// Borrow the inner records.
-    #[inline(always)]
+    #[inline]
     pub const fn records(&self) -> &ServiceRecords {
       &self.records
     }
 
     /// Consume the spec, returning the inner records.
-    #[inline(always)]
+    #[inline]
     pub fn into_records(self) -> ServiceRecords {
       self.records
     }
@@ -291,32 +291,32 @@ cfg_heap! {
     }
 
     /// The query name.
-    #[inline(always)]
+    #[inline]
     pub fn qname(&self) -> &Name {
       &self.qname
     }
 
     /// The query resource type.
-    #[inline(always)]
+    #[inline]
     pub const fn qtype(&self) -> ResourceType {
       self.qtype
     }
 
     /// The query class.
-    #[inline(always)]
+    #[inline]
     pub const fn qclass(&self) -> ResourceClass {
       self.qclass
     }
 
     /// Whether to request unicast responses (RFC 6762 §5.4).
-    #[inline(always)]
+    #[inline]
     pub const fn unicast_response(&self) -> bool {
       self.unicast_response
     }
 
     /// The absolute timeout for the query, if set. See [`Self::with_timeout`]
     /// for the boundary it guarantees.
-    #[inline(always)]
+    #[inline]
     pub const fn timeout(&self) -> Option<Duration> {
       self.timeout
     }
@@ -324,7 +324,7 @@ cfg_heap! {
     /// Maximum number of collected answers, if explicitly overridden.
     ///
     /// When `None` the `Query` state machine uses its built-in default (256).
-    #[inline(always)]
+    #[inline]
     pub const fn max_answers(&self) -> Option<usize> {
       self.max_answers
     }

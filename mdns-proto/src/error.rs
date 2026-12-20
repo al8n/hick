@@ -24,7 +24,7 @@ cfg_heap! {
 }
 
 /// Errors raised by [`Endpoint::handle_service_timeout`](crate::Endpoint::handle_service_timeout).
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+#[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
@@ -35,7 +35,7 @@ pub enum HandleTimeoutError {
 }
 
 /// Errors raised by [`Endpoint::poll_service_transmit`](crate::Endpoint::poll_service_transmit).
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+#[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
@@ -52,7 +52,7 @@ pub enum TransmitError {
 pub struct StorageFullError;
 
 /// Errors raised by [`Endpoint::handle`](crate::endpoint::Endpoint::handle).
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+#[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
@@ -81,26 +81,26 @@ cfg_heap! {
 
   impl ServiceTypeNotParentDetail {
     /// Creates a new detail payload.
-    #[inline(always)]
+    #[inline]
     pub const fn new(service_type: Name, instance: Name) -> Self {
       Self { service_type, instance }
     }
 
     /// The registration's declared service type.
-    #[inline(always)]
+    #[inline]
     pub fn service_type(&self) -> &Name {
       &self.service_type
     }
 
     /// The registration's instance name.
-    #[inline(always)]
+    #[inline]
     pub fn instance(&self) -> &Name {
       &self.instance
     }
   }
 
   /// Errors raised by `Endpoint::try_register_service`.
-  #[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+  #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
   #[unwrap(ref)]
   #[try_unwrap(ref)]
   #[non_exhaustive]
@@ -174,7 +174,7 @@ cfg_heap! {
 }
 
 /// Errors raised by `Endpoint::try_start_query`.
-#[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+#[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
 #[non_exhaustive]
@@ -190,7 +190,7 @@ cfg_heap! {
   /// corresponds to an active query.  A query disappears from the endpoint
   /// when its terminal update has been drained via `Endpoint::poll_query`
   /// (auto-prune) or after an explicit `Endpoint::cancel_query` call.
-  #[derive(Debug, Clone, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
+  #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
   #[unwrap(ref)]
   #[try_unwrap(ref)]
   #[non_exhaustive]

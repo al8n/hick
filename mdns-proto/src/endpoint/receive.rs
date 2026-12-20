@@ -317,6 +317,7 @@ where
     #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
     {
       self.stats.packets_rx(1);
+      // Datagram length fits in `u64` on every target <= 64-bit.
       #[allow(clippy::cast_possible_truncation)]
       self.stats.bytes_rx(data.len() as u64);
     }

@@ -54,37 +54,37 @@ impl<I: Instant> CacheEntry<I> {
   }
 
   /// The record's name.
-  #[inline(always)]
+  #[inline]
   pub fn name(&self) -> &Name {
     &self.name
   }
 
   /// The record's type.
-  #[inline(always)]
+  #[inline]
   pub const fn rtype(&self) -> ResourceType {
     self.rtype
   }
 
   /// The record's class.
-  #[inline(always)]
+  #[inline]
   pub const fn rclass(&self) -> ResourceClass {
     self.rclass
   }
 
   /// The record's raw rdata bytes.
-  #[inline(always)]
+  #[inline]
   pub fn rdata_slice(&self) -> &[u8] {
     self.rdata.as_ref()
   }
 
   /// Absolute expiration deadline.
-  #[inline(always)]
+  #[inline]
   pub fn expires_at(&self) -> I {
     self.expires_at
   }
 
   /// Wall instant at which this record was last received / refreshed.
-  #[inline(always)]
+  #[inline]
   pub fn received_at(&self) -> I {
     self.received_at
   }
@@ -610,19 +610,19 @@ where
   }
 
   /// The configured maximum number of entries.
-  #[inline(always)]
+  #[inline]
   pub const fn max_entries(&self) -> usize {
     self.max_entries
   }
 
   /// The current number of cached entries.
-  #[inline(always)]
+  #[inline]
   pub fn len(&self) -> usize {
     self.entries.len()
   }
 
   /// Whether the cache is empty.
-  #[inline(always)]
+  #[inline]
   pub fn is_empty(&self) -> bool {
     self.entries.len() == 0
   }
@@ -665,6 +665,7 @@ where
   ///
   /// cache identity is `(name, rtype, rclass, rdata)`.  A non-IN
   /// class record cannot dedupe with, evict, or count as an IN record.
+  // Mirrors DNS resource record fields (owner, type, class, TTL, cache-flush, rdata, instant).
   #[allow(clippy::too_many_arguments)]
   pub fn try_insert(
     &mut self,
@@ -732,6 +733,7 @@ where
   /// Allocates an owned [`Name`] and [`RdataBuf`] only when inserting a new
   /// cache entry; steady-state dedup refreshes, TTL=0 goodbyes, and cache-flush
   /// clamps perform zero heap allocations.
+  // Borrowed-wire counterpart of `try_insert` taking the same DNS record fields.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn try_insert_ref(
     &mut self,
@@ -780,6 +782,7 @@ where
     }
   }
 
+  // Internal cache lookup/update helper mirroring the DNS record identity fields.
   #[allow(clippy::too_many_arguments)]
   fn lookup_or_update(
     &mut self,
@@ -1076,6 +1079,7 @@ where
       );
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       if let Some(s) = self.stat() {
+        // `removed` is bounded by pool length and fits in `u64` on every target <= 64-bit.
         #[allow(clippy::cast_possible_truncation)]
         s.cache_expirations(removed as u64);
         s.set_cache_size(self.entries.len() as u64);

@@ -31,6 +31,7 @@ pub(crate) fn write_canonical_txt<'a>(
   let mut wrote_any = false;
   for seg in segments {
     if seg.len() <= u8::MAX as usize {
+      // Checked `<= u8::MAX` on the line above.
       #[allow(clippy::cast_possible_truncation)]
       out.push(seg.len() as u8);
       out.extend_from_slice(seg);
@@ -82,6 +83,7 @@ fn write_canonical_wire_name_into(name_str: &str, out: &mut [u8]) -> Option<usiz
       continue;
     }
     let len = label.len().min(63);
+    // Clamped to <= 63 above, so truncation to `u8` is impossible.
     #[allow(clippy::cast_possible_truncation)]
     {
       *out.get_mut(cursor)? = len as u8;
@@ -1124,6 +1126,7 @@ pub(crate) fn write_goodbye(
 /// EXISTING [`MessageBuilder`]. Factored out of [`write_goodbye`] so the
 /// per-record goodbye selection (PTR/SRV/TXT/subtypes + host A/AAAA) lives in
 /// one place.
+// Internal helper mirroring `write_goodbye`'s independent record-selection flags.
 #[allow(clippy::too_many_arguments)]
 fn push_goodbye_records<const COMP_N: usize>(
   b: &mut MessageBuilder<'_, COMP_N>,
@@ -1422,49 +1425,49 @@ impl EmittedRecords {
   }
 
   /// Whether the instance PTR was emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn ptr(&self) -> bool {
     self.ptr
   }
 
   /// Whether the instance SRV was emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn srv(&self) -> bool {
     self.srv
   }
 
   /// Whether the instance TXT was emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn txt(&self) -> bool {
     self.txt
   }
 
   /// Whether any RFC 6763 §7.1 subtype PTRs were emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn subtypes(&self) -> bool {
     self.subtypes.any()
   }
 
   /// Exact set of emitted RFC 6763 §7.1 subtype PTR owners.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn emitted_subtypes(&self) -> &EmittedSubtypes {
     &self.subtypes
   }
 
   /// Whether the RFC 6762 §6.1 instance NSEC was emitted. See the field.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn nsec(&self) -> bool {
     self.nsec
   }
 
   /// The host A addresses actually emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn a_slice(&self) -> &[Ipv4Addr] {
     self.a.as_slice()
   }
 
   /// The host AAAA addresses actually emitted.
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn aaaa_slice(&self) -> &[Ipv6Addr] {
     self.aaaa.as_slice()
   }

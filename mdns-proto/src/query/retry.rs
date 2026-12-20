@@ -20,6 +20,7 @@ const MAX_SECS: u64 = 60;
 /// (`sends`, counting the initial query). The interval after the first send is
 /// `INITIAL_SECS` (RFC §5.2: "at least one second"), doubling on each
 /// subsequent send and capped at 60 seconds.
+// Shift count is bounded by `.min(6)` so `1u64 << shift` never overflows.
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) fn next_deadline<I: Instant>(now: I, sends: u32) -> Option<I> {
   let shift = sends.saturating_sub(1).min(6);

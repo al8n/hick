@@ -21,21 +21,21 @@ pub struct LabelTooLongDetail {
 
 impl LabelTooLongDetail {
   cfg_heap! {
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn new(len: usize) -> Self {
     Self { len }
   }
   }
 
   /// Bytes in the rejected label.
-  #[inline(always)]
+  #[inline]
   pub const fn len(&self) -> usize {
     self.len
   }
 
   /// Returns `true` if the rejected label had zero bytes (always false in
   /// practice — a zero-length label produces [`NameError::EmptyLabel`]).
-  #[inline(always)]
+  #[inline]
   pub const fn is_empty(&self) -> bool {
     self.len == 0
   }
@@ -50,21 +50,21 @@ pub struct NameTooLongDetail {
 
 impl NameTooLongDetail {
   cfg_heap! {
-  #[inline(always)]
+  #[inline]
   pub(crate) const fn new(len: usize) -> Self {
     Self { len }
   }
   }
 
   /// Bytes in the rejected name.
-  #[inline(always)]
+  #[inline]
   pub const fn len(&self) -> usize {
     self.len
   }
 
   /// Returns `true` if the rejected name had zero bytes (always false in
   /// practice — empty names pass validation).
-  #[inline(always)]
+  #[inline]
   pub const fn is_empty(&self) -> bool {
     self.len == 0
   }
@@ -151,7 +151,7 @@ pub struct Name(NameInner);
 
 impl Name {
   /// Returns the canonical lowercase form of this name.
-  #[inline(always)]
+  #[inline]
   pub fn as_str(&self) -> &str {
     // `as_ref` (not `as_str`) so the same body compiles whether `NameInner` is
     // `SmolStr` (alloc/std) or the no-atomic `Arc<str>` (which has no inherent
@@ -160,13 +160,13 @@ impl Name {
   }
 
   /// Returns the length in bytes.
-  #[inline(always)]
+  #[inline]
   pub fn len(&self) -> usize {
     self.as_str().len()
   }
 
   /// Returns `true` if this name is empty.
-  #[inline(always)]
+  #[inline]
   pub fn is_empty(&self) -> bool {
     self.as_str().is_empty()
   }

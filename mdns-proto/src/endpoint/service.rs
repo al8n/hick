@@ -303,6 +303,7 @@ where
     let subtypes = spec.records().subtype_names().to_vec();
 
     let proto = {
+      // `mut` is only used below when the `stats` feature is enabled.
       #[allow(unused_mut)]
       let mut s = Service::try_new(
         handle,
@@ -803,19 +804,15 @@ where
       }
       // Cloned only when a reclaim is actually owed, which is the rare case: the
       // gate is the ALL-delivered fact, and this hook runs after every confirm.
-      let announced_name = route
-        .proto
-        .has_fully_announced()
+      let announced = route.proto.has_fully_announced();
+      let announced_name = announced
         .get()
-        .then(|| route.name().clone());
+        .then(|| (announced.handle(), route.name().clone()));
       (confirm, announced_name)
     };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    if let Some(name) = announced_name {
-      self.reclaim_detached_goodbyes(handle, &name);
+    if let Some((announced_handle, name)) = announced_name {
+      self.reclaim_detached_goodbyes(announced_handle, &name);
     }
-    #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-    let _ = announced_name;
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's
     // goodbye is enqueued here rather than at the next service timeout.

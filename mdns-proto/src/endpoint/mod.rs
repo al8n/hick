@@ -59,13 +59,9 @@ cfg_heap! {
   const WITHDRAWAL_SENDS: u8 = 3;
 
   /// Spacing between successive withdrawal goodbye resends (loss resilience).
-  // Used by `poll_withdrawal_transmit`.
-  #[allow(dead_code)]
   const WITHDRAWAL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(250);
 
   /// Back-off added to `next_at` on a missed send (delivery not yet confirmed).
-  // Used by `note_withdrawal_result`.
-  #[allow(dead_code)]
   const WITHDRAWAL_RETRY_BACKOFF: core::time::Duration = core::time::Duration::from_millis(20);
 
   /// Hard deadline by which a withdrawal is force-completed regardless of
@@ -141,8 +137,7 @@ cfg_heap! {
     /// withdrawal test can name the debt effect it is about rather than an I/O
     /// outcome it is not. The chosen preimage is the dullest one — see
     /// `TransmitDelivery::as_attempts`, which does the same for a transmit.
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(all(test, feature = "std", feature = "slab"))]
     pub(crate) const fn as_attempt<I: Instant>(self, at: I) -> FamilyAttempt<I> {
       match self {
         Self::Sent => FamilyAttempt::Accepted { at },
@@ -152,7 +147,6 @@ cfg_heap! {
     }
 
     /// Canonical lowercase slug for this per-family send outcome.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn as_str(&self) -> &'static str {
       match self {
         Self::Sent => "sent",
@@ -217,7 +211,7 @@ cfg_heap! {
     /// Project an item's raw per-family budget onto the owed/paid question.
     /// Crate-internal: [`Endpoint::poll_withdrawal_transmit`] is the sole caller,
     /// which is what makes the type unforgeable outside this crate.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn new(owed: [u8; 2]) -> Self {
       let [v4, v6] = owed;
       Self {
@@ -227,13 +221,13 @@ cfg_heap! {
     }
 
     /// Whether IPv4 still owes a goodbye for this item.
-    #[inline(always)]
+    #[inline]
     pub const fn v4_owed(self) -> bool {
       self.v4
     }
 
     /// Whether IPv6 still owes a goodbye for this item.
-    #[inline(always)]
+    #[inline]
     pub const fn v6_owed(self) -> bool {
       self.v6
     }
@@ -265,7 +259,7 @@ cfg_heap! {
   impl WithdrawalTransmit {
     /// Crate-internal: only the withdrawal pump may describe a round, since both
     /// [`WithdrawalToken`] and [`FamilyDebt`] are core-owned facts.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn new(
       dst: SocketAddr,
       len: usize,
@@ -282,27 +276,27 @@ cfg_heap! {
 
     /// The multicast destination marker. The core always names the IPv4 group and
     /// leaves the fan-out to the driver, which retracts on every group it joined.
-    #[inline(always)]
+    #[inline]
     pub const fn dst(&self) -> SocketAddr {
       self.dst
     }
 
     /// Bytes written into the caller-supplied scratch buffer. Never zero.
-    #[inline(always)]
+    #[inline]
     pub const fn len(&self) -> usize {
       self.len
     }
 
     /// The item this round belongs to, to be round-tripped to
     /// [`Endpoint::note_withdrawal_result`].
-    #[inline(always)]
+    #[inline]
     pub const fn token(&self) -> WithdrawalToken {
       self.token
     }
 
     /// Which families still owe a goodbye for this item — the families this round
     /// is for. See [`FamilyDebt`].
-    #[inline(always)]
+    #[inline]
     pub const fn debt(&self) -> FamilyDebt {
       self.debt
     }
@@ -336,8 +330,6 @@ cfg_heap! {
   /// and a detached item outlives — indeed never has — a route at all.
   struct WithdrawalItem<I> {
     /// The service records (names, port, TXT) for this name's goodbye sends.
-    // Read by `poll_withdrawal_transmit`.
-    #[allow(dead_code)]
     records: crate::records::ServiceRecords,
     /// What this name put on EACH family's wire and still owes a retraction for
     /// — `[v4, v6]`, instance record kinds (PTR/SRV/TXT/subtypes, plus the §6.1
@@ -356,7 +348,6 @@ cfg_heap! {
     /// A detached item's address lists are ALWAYS empty on both halves
     /// (`route == None`) — a rename never withdraws host A/AAAA, the host name
     /// being invariant across renames.
-    #[allow(dead_code)]
     owned: [crate::service::EmittedRecords; 2],
     /// The MULTICAST subset of [`Self::owned`], and the only half
     /// [`Endpoint::relinquished_asserts`] reads from a resident item.
@@ -374,7 +365,6 @@ cfg_heap! {
     /// It narrows exactly where `owned` does (see
     /// [`Endpoint::note_service_transmit_outcome`]), so it is a subset of `owned` at
     /// every instant.
-    #[allow(dead_code)]
     multicast: [crate::service::EmittedRecords; 2],
     /// PER-FAMILY goodbye-send debt: `[0]` IPv4, `[1]` IPv6, each initialised to
     /// `WITHDRAWAL_SENDS` for a family that actually carried something and to `0`
@@ -384,38 +374,27 @@ cfg_heap! {
     /// is decremented only when THAT family confirms a send
     /// ([`WithdrawalSend::Sent`]) and zeroed on a permanent write-off
     /// ([`WithdrawalSend::WriteOff`]).
-    // Read and mutated by `note_withdrawal_result`.
-    #[allow(dead_code)]
     owed: [u8; 2],
     /// When the next send is due per family (`[v4, v6]`). Set to `[now, now]`
     /// at construction so the first send fires immediately.
-    // Read by `poll_withdrawal_transmit` and `next_withdrawal_deadline`.
-    #[allow(dead_code)]
     next_at: [I; 2],
     /// Hard force-complete deadline.  The item is terminated at or after this
     /// instant regardless of debt (anti-pin guard).
-    // Read by `drain_completed_withdrawals`.
-    #[allow(dead_code)]
     ceiling_at: I,
     /// Per-family flag set once a FINAL goodbye has been emitted AT/past the
     /// ceiling for that family. When both owing families carry identical
     /// payloads both flags flip together; when their payloads differ each
     /// family receives its own tailored final goodbye before drain completes.
-    // Read/written by `poll_withdrawal_transmit`; read by
-    // `drain_completed_withdrawals`.
-    #[allow(dead_code)]
     final_attempt: [bool; 2],
     /// Which families were offered the most recent `poll_withdrawal_transmit`
     /// datagram for this item (`[v4, v6]`). Consumed by
     /// `note_withdrawal_result` so a tailored single-family payload updates
     /// only the family it was emitted for.
-    #[allow(dead_code)]
     offered: [bool; 2],
     /// The route this item relates to. `Some(handle)` is a teardown item HOLDING
     /// the route (blocks name-reuse, freed + reported on completion, withdraws host
     /// addresses); `None` is a detached old-name item (no route, no host, completes
     /// silently). See the type-level docs.
-    #[allow(dead_code)]
     route: Option<ServiceHandle>,
     /// Whether this DETACHED item must HOLD its instance name against fresh
     /// `try_register_service` reuse until its goodbye completes (`route: None` items
@@ -433,7 +412,6 @@ cfg_heap! {
     /// rename's own name search — and is never cancelled by
     /// [`Endpoint::note_service_transmit_outcome`], so the dead service's
     /// goodbye always drains before the name can be claimed again.
-    #[allow(dead_code)]
     holds_name: bool,
   }
 }
@@ -511,9 +489,6 @@ pub struct ServiceRoute<I, TQ, EvS> {
   /// `*_service*` accessor on [`Endpoint`] bar the confirm — see
   /// [`Endpoint::unregister_service`], which lists them and says why that one
   /// is the exception.
-  // Always present so those reads need no cfg of their own; only the heap
-  // builds have a withdrawal lifecycle to set it.
-  #[allow(dead_code)]
   withdrawing: bool,
 }
 
@@ -533,37 +508,37 @@ impl<I, TQ, EvS> core::fmt::Debug for ServiceRoute<I, TQ, EvS> {
 
 impl<I, TQ, EvS> ServiceRoute<I, TQ, EvS> {
   /// The DNS-SD service-type (PTR owner), e.g. `_ipp._tcp.local.`.
-  #[inline(always)]
+  #[inline]
   pub fn service_type(&self) -> &Name {
     &self.service_type
   }
 
   /// The service's instance name.
-  #[inline(always)]
+  #[inline]
   pub fn name(&self) -> &Name {
     &self.name
   }
 
   /// The service's host name (owner of A/AAAA records).
-  #[inline(always)]
+  #[inline]
   pub fn host(&self) -> &Name {
     &self.host
   }
 
   /// The handle assigned to this service.
-  #[inline(always)]
+  #[inline]
   pub const fn handle(&self) -> ServiceHandle {
     self.handle
   }
 
   /// Advertised IPv4 addresses for this service (A records).
-  #[inline(always)]
+  #[inline]
   pub fn a_addrs(&self) -> &[Ipv4Addr] {
     &self.a_addrs
   }
 
   /// Advertised IPv6 addresses for this service (AAAA records).
-  #[inline(always)]
+  #[inline]
   pub fn aaaa_addrs(&self) -> &[Ipv6Addr] {
     &self.aaaa_addrs
   }
@@ -572,7 +547,7 @@ impl<I, TQ, EvS> ServiceRoute<I, TQ, EvS> {
   /// A scope of `0` matches any receiving interface; a non-zero scope
   /// matches only the same `interface_index` passed to
   /// [`Endpoint::handle`].
-  #[inline(always)]
+  #[inline]
   pub fn aaaa_scopes(&self) -> &[u32] {
     &self.aaaa_scopes
   }
@@ -584,14 +559,14 @@ impl<I, TQ, EvS> ServiceRoute<I, TQ, EvS> {
     /// actually hold in cache, kept current by
     /// [`Endpoint::note_service_transmit_outcome`] and consumed by per-family
     /// sibling host-address retention during withdrawal.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn advertised_a(&self) -> &[std::vec::Vec<Ipv4Addr>; 2] {
       &self.advertised_a
     }
 
     /// IPv6 host addresses this service has CONFIRMED-ADVERTISED per transport
     /// family `[v4, v6]` (the AAAA counterpart of [`Self::advertised_a`]).
-    #[inline(always)]
+    #[inline]
     pub(crate) fn advertised_aaaa(&self) -> &[std::vec::Vec<Ipv6Addr>; 2] {
       &self.advertised_aaaa
     }
@@ -682,7 +657,7 @@ pub struct EndpointEventEntry(EndpointEvent);
 
 impl EndpointEventEntry {
   /// Borrow the inner event.
-  #[inline(always)]
+  #[inline]
   pub const fn event(&self) -> &EndpointEvent {
     &self.0
   }
@@ -903,7 +878,7 @@ where
   }
 
   /// Returns the configuration.
-  #[inline(always)]
+  #[inline]
   pub const fn config(&self) -> &EndpointConfig {
     &self.config
   }
