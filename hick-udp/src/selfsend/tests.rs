@@ -845,6 +845,7 @@ fn full_tracker(sent: ClockPair, aged_from: Option<StdInstant>) -> SelfSendTrack
           class: SendClass::of(&body),
           body,
           generation: 0,
+          superseded: false,
           sent,
           aged_from,
         }

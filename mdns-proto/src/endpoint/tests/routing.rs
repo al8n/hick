@@ -3753,6 +3753,8 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
 fn external_default_cursor_pool_uses_single_pass_service_scan() {
   use core::cell::Cell;
 
+  use rand::SeedableRng;
+
   use crate::{
     Pool,
     wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
@@ -3844,8 +3846,8 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
     type EndpointEvents = slab::Slab<EndpointEventEntry>;
   }
 
-  let mut ep: Endpoint<StdInstant, StdRng, ExternalPools> =
-    Endpoint::try_new(EndpointConfig::new(), StdRng::seed_from_u64(606));
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, ExternalPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(606));
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.92:5353".parse().unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
@@ -3910,6 +3912,8 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
 
 #[test]
 fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
+  use rand::SeedableRng;
+
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
 
   #[cfg(miri)]
@@ -3922,9 +3926,9 @@ fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
   #[cfg(not(miri))]
   const UNRELATED_AUTH: usize = 256;
 
-  let mut ep: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
     EndpointConfig::new().with_answer_questions(false),
-    StdRng::seed_from_u64(707),
+    rand::rngs::StdRng::seed_from_u64(707),
   );
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.93:5353".parse().unwrap();

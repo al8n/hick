@@ -5039,15 +5039,17 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
 
 #[test]
 fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
+  use rand::SeedableRng;
+
   use crate::{
     service::{EmittedRecords, RenameGoodbyeHandoff},
     transmit::FamilyAttempt,
   };
 
   // probe_unique_names(false): replacement immediately announces without probing.
-  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
     EndpointConfig::new().with_probe_unique_names(false),
-    StdRng::seed_from_u64(1172),
+    rand::rngs::StdRng::seed_from_u64(1172),
   );
   let mut t = StdInstant::now();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
@@ -5159,15 +5161,17 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
 
 #[test]
 fn single_stack_reclaim_does_not_invalidate_unpublished_family() {
+  use rand::SeedableRng;
+
   use crate::{
     service::{EmittedRecords, RenameGoodbyeHandoff},
     transmit::FamilyAttempt,
     wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
   };
 
-  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
     EndpointConfig::new().with_probe_unique_names(false),
-    StdRng::seed_from_u64(1173),
+    rand::rngs::StdRng::seed_from_u64(1173),
   );
   let mut t = StdInstant::now();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
@@ -5239,14 +5243,16 @@ fn single_stack_reclaim_does_not_invalidate_unpublished_family() {
 
 #[test]
 fn publication_delta_requires_matching_canonical_rdata_for_srv_and_txt() {
+  use rand::SeedableRng;
+
   use crate::{
     transmit::FamilyAttempt,
     wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
   };
 
-  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
     EndpointConfig::new().with_probe_unique_names(false),
-    StdRng::seed_from_u64(1174),
+    rand::rngs::StdRng::seed_from_u64(1174),
   );
   let mut t = StdInstant::now();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
