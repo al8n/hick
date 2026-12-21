@@ -5432,7 +5432,7 @@ fn pump_clears_goodbye_candidates_after_last_service_exits_without_another_servi
   );
   let mut io = MockUdp::default();
   let mut scratch = [0u8; 1500];
-  let mut t = 0u64;
+  let mut t = 0i64;
 
   let handle = engine.register_service(sample_spec(), at(t)).unwrap();
   for _ in 0..8 {
@@ -5462,4 +5462,164 @@ fn pump_clears_goodbye_candidates_after_last_service_exits_without_another_servi
   engine.pump(|| at(t), &mut io, &mut scratch);
   assert!(!engine.tx.has_goodbye_candidates(Family::V4, at(t)));
   assert!(!engine.tx.has_goodbye_candidates(Family::V6, at(t)));
+}
+
+#[test]
+fn burst_and_send_multicast_age_family_credits_independently_in_both_orders() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |ttl: u32| {
+    let mut buf = vec![0u8; 256];
+    let host = Name::try_from_str("aged-host.local.").unwrap();
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, core::net::Ipv4Addr::new(10, 9, 0, 1), true)
+      .unwrap();
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+  let goodbye = encode_a(0);
+  let announcement = encode_a(120);
+  let unrelated = encode_a(60);
+
+  // Obtain a real dual-stack FamilyDebt from an endpoint withdrawal.
+  let dual_debt = {
+    let mut engine: TestEngine = Engine::new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      StdRng::seed_from_u64(1225),
+    );
+    let mut io = MockUdp::default();
+    let mut scratch = [0u8; 1500];
+    let h = engine.register_service(sample_spec(), at(0)).unwrap();
+    let mut t = 0i64;
+    for _ in 0..8 {
+      t += 200_000;
+      engine.pump(|| at(t), &mut io, &mut scratch);
+    }
+    engine.unregister_service(h, at(t));
+    engine
+      .endpoint
+      .poll_withdrawal_transmit(at(t), &mut scratch)
+      .expect("dual-stack withdrawal debt")
+      .debt()
+  };
+  assert!(dual_debt.v4_owed() && dual_debt.v6_owed());
+
+  // Test both fan-out orders (v4@0s -> v6@5.1s, and v6@0s -> v4@5.1s) for
+  // both `burst` (TTL=0 goodbye) and `send_multicast` (positive announcement).
+  for v6_first in [false, true] {
+    let (early_fam, late_fam) = if v6_first {
+      (Family::V6, Family::V4)
+    } else {
+      (Family::V4, Family::V6)
+    };
+
+    // --- 1. `burst` (goodbye) ---
+    let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx.failing_since = [None, Some(at(0))];
+    }
+    let mut io = MockUdp::default();
+    let mut calls = 0usize;
+    let mut clock = || {
+      let ts = if calls == 0 { 0i64 } else { 5_100_000i64 };
+      calls += 1;
+      at(ts)
+    };
+    let fanout = tx.burst(&mut io, &goodbye, dual_debt, &mut clock);
+    assert!(fanout.v4.is_sent() && fanout.v6.is_sent());
+
+    // At 5.1 s: the earlier family's credit has expired past 5 s, while the
+    // later family's freshly accepted goodbye credit MUST stay live and match
+    // as Current.
+    assert!(!tx.has_goodbye_candidates(early_fam, at(5_100_000)));
+    assert!(tx.has_goodbye_candidates(late_fam, at(5_100_000)));
+    assert_eq!(tx.claim(early_fam, &goodbye, at(5_100_000)), SelfLog::None);
+
+    // An unrelated send at 5.2 s must NOT retire the shared entry while the
+    // later family's copy is still inside the 5 s window.
+    tx.record(&unrelated, at(5_200_000), [true, true]);
+    assert!(tx.has_goodbye_candidates(late_fam, at(5_200_000)));
+    assert_eq!(
+      tx.claim(late_fam, &goodbye, at(5_200_000)),
+      SelfLog::Current
+    );
+    // Spending the only remaining live copy retires the entry immediately.
+    assert!(!tx.has_goodbye_candidates(late_fam, at(5_200_000)));
+    assert!(
+      !tx
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "spending the last live family copy when the earlier family is expired retires the entry"
+    );
+
+    // Also verify natural TTL retirement: without claiming late_fam, the entry
+    // survives past early_fam's 5 s expiry and retires only after late_fam's
+    // own 5 s window elapses (> 10.1 s).
+    let mut tx_retire: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx_retire.failing_since = [None, Some(at(0))];
+    }
+    let mut calls_r = 0usize;
+    let mut clock_r = || {
+      let ts = if calls_r == 0 { 0i64 } else { 5_100_000i64 };
+      calls_r += 1;
+      at(ts)
+    };
+    let _ = tx_retire.burst(&mut io, &goodbye, dual_debt, &mut clock_r);
+    tx_retire.record(&unrelated, at(10_000_000), [true, false]);
+    assert!(
+      tx_retire
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "entry must remain while late_fam is inside its own 5 s window"
+    );
+    assert!(!tx_retire.has_goodbye_candidates(late_fam, at(10_200_000)));
+    tx_retire.record(&unrelated, at(10_200_000), [true, false]);
+    assert!(
+      !tx_retire
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "entry must retire once every outstanding family copy expires"
+    );
+
+    // --- 2. `send_multicast` (positive announcement) ---
+    let mut tx_m: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx_m.failing_since = [None, Some(at(0))];
+    }
+    let mut gate = FamilyWireGate::new();
+    let mut calls_m = 0usize;
+    let mut clock_m = || {
+      // Each accepted family reads the clock twice (pre-send + gate.record).
+      let ts = if calls_m < 2 { 0i64 } else { 5_100_000i64 };
+      calls_m += 1;
+      at(ts)
+    };
+    let fanout_m = tx_m.send_multicast(
+      &mut io,
+      &announcement,
+      &mut clock_m,
+      &mut gate,
+      Duration::ZERO,
+    );
+    assert!(fanout_m.v4.is_sent() && fanout_m.v6.is_sent());
+    assert_eq!(
+      tx_m.claim(early_fam, &announcement, at(5_100_000)),
+      SelfLog::None
+    );
+    assert_eq!(
+      tx_m.claim(late_fam, &announcement, at(5_100_000)),
+      SelfLog::Current
+    );
+  }
 }

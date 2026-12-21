@@ -820,20 +820,19 @@ fn a_withdrawal_round_names_the_families_that_still_owe() {
 
   let mut buf = std::vec![0u8; 4096];
   let mut t = now;
-  let first = ep
-    .poll_withdrawal_transmit(t, &mut buf)
-    .expect("a freshly begun withdrawal is due at once");
-  assert!(
-    first.debt().v4_owed() && first.debt().v6_owed(),
-    "a withdrawal that has paid nothing owes on both families"
-  );
 
   // v4 pays its whole budget while v6 stays busy. Each round makes real progress
   // (v4 still owed), so the schedule re-arms at the §10.1 interval.
-  for _ in 0..super::super::WITHDRAWAL_SENDS {
+  for i in 0..super::super::WITHDRAWAL_SENDS {
     let round = ep
       .poll_withdrawal_transmit(t, &mut buf)
       .expect("v4 still owes, so a round is due");
+    if i == 0 {
+      assert!(
+        round.debt().v4_owed() && round.debt().v6_owed(),
+        "a withdrawal that has paid nothing owes on both families"
+      );
+    }
     ep.note_withdrawal_sends(
       round.token(),
       t,
@@ -6117,7 +6116,7 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
   let host = Name::try_from_str("pipe-kas.local.").unwrap();
 
   let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
-  recs.add_txt("k=v").unwrap();
+  recs.add_txt_segment(b"k=v".to_vec());
 
   let full_inst = EmittedRecords::new(
     true,
@@ -6244,7 +6243,7 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
   assert_eq!(e.service(h).unwrap().state(), crate::ServiceState::Established);
 
   let mut recs2 = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
-  recs2.add_txt("k=v").unwrap();
+  recs2.add_txt_segment(b"k=v".to_vec());
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff {
       records: recs2,
@@ -6451,7 +6450,7 @@ fn pending_goodbye_byte_budget_bounds_retained_txt_and_falls_back_to_merge_emitt
     let i_host = Name::try_from_str(&std::format!("txt-{i}.local.")).unwrap();
     let mut recs = ServiceRecords::new(stype.clone(), i_inst, i_host, 700 + i, 120);
     for seg in 0..5 {
-      recs.add_txt(&std::format!("s{seg}_{big_kv}")).unwrap();
+      recs.add_txt_segment(std::format!("s{seg}_{big_kv}").into_bytes());
     }
     let em = EmittedRecords::new(false, false, true, std::vec::Vec::new(), std::vec::Vec::new(), false, false);
     e.enqueue_rename_withdrawal(
@@ -6543,5 +6542,250 @@ fn pending_goodbye_byte_budget_bounds_retained_txt_and_falls_back_to_merge_emitt
   assert_eq!(e.pending_goodbye_bytes, [0, 0]);
   assert_eq!(e.pending_goodbye_reconfirm[0].capacity(), 0);
   assert_eq!(e.pending_goodbye_reconfirm[1].capacity(), 0);
+}
+
+#[test]
+fn split_final_rounds_do_not_overwrite_unresolved_goodbye_offer_in_either_order() {
+  use rand::SeedableRng;
+
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("split-shared.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 4, 0, 1);
+  let ip6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 4);
+
+  // Run both family orders at the ceiling:
+  // - v6_first = false: IPv4 offered first, sibling confirms ip4 on IPv4 before
+  //   the IPv4 goodbye result lands, then IPv6 final round follows.
+  // - v6_first = true: pre-ceiling IPv4 retry pushes next_v4 > next_v6 so IPv6
+  //   is offered first, sibling confirms ip6 on IPv6 before the IPv6 goodbye
+  //   result lands, then IPv4 final round follows.
+  for v6_first in [false, true] {
+    let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::seed_from_u64(if v6_first { 1184 } else { 1183 }),
+    );
+    let t0 = StdInstant::now();
+    let mut buf = [0u8; 1500];
+
+    let mut recs_a = ServiceRecords::new(
+      stype.clone(),
+      Name::try_from_str("Leaving._ipp._tcp.local.").unwrap(),
+      host.clone(),
+      631,
+      120,
+    );
+    recs_a.add_a(ip4);
+    recs_a.add_aaaa(ip6);
+    let ha = e
+      .try_register_service(ServiceSpec::new(recs_a.clone()), t0)
+      .unwrap();
+
+    // Sibling S2 shares `host` with ip4 and ip6, not yet announced.
+    let mut recs_b = ServiceRecords::new(
+      stype.clone(),
+      Name::try_from_str("Sibling._ipp._tcp.local.").unwrap(),
+      host.clone(),
+      632,
+      120,
+    );
+    recs_b.add_a(ip4);
+    recs_b.add_aaaa(ip6);
+    let hb = e
+      .try_register_service(ServiceSpec::new(recs_b), t0)
+      .unwrap();
+
+    // Divergent v4/v6 goodbye payloads: v4 retracts ip4, v6 retracts ip6.
+    let v4_owned = EmittedRecords::new(
+      true,
+      false,
+      false,
+      std::vec![ip4],
+      std::vec::Vec::new(),
+      false,
+      false,
+    );
+    let v6_owned = EmittedRecords::new(
+      true,
+      false,
+      false,
+      std::vec::Vec::new(),
+      std::vec![ip6],
+      false,
+      false,
+    );
+    e.begin_withdrawal(
+      ha,
+      WithdrawalSnapshot::announced(recs_a, [v4_owned, v6_owned]),
+      t0,
+    );
+
+    if v6_first {
+      // Back off IPv4 once pre-ceiling so next_v6 < next_v4 at ceiling.
+      let pre = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+      assert!(pre.debt().v4_owed() && !pre.debt().v6_owed());
+      e.note_withdrawal_result(
+        pre.token(),
+        t0,
+        FamilyAttempt::WouldBlock,
+        FamilyAttempt::GateShut,
+      );
+    }
+
+    let ceiling = t0 + WITHDRAWAL_CEILING;
+    let first = e
+      .poll_withdrawal_transmit(ceiling, &mut buf)
+      .expect("first split final round due at ceiling");
+    let first_gb = buf[..first.len()].to_vec();
+    if v6_first {
+      assert!(!first.debt().v4_owed() && first.debt().v6_owed());
+    } else {
+      assert!(first.debt().v4_owed() && !first.debt().v6_owed());
+    }
+
+    // While the first split final offer is unresolved:
+    // 1. polling again MUST NOT emit the second family or overwrite the offer;
+    // 2. next_withdrawal_deadline MUST NOT spin;
+    // 3. drain_completed_withdrawals MUST hold the route for the other family.
+    assert!(
+      e.poll_withdrawal_transmit(ceiling, &mut buf).is_none(),
+      "unresolved offer must block a second poll of the same item"
+    );
+    assert_eq!(e.next_withdrawal_deadline(), None);
+    let mut done = std::vec::Vec::new();
+    e.drain_completed_withdrawals(ceiling, &mut done);
+    assert!(done.is_empty());
+
+    // Intervening sibling confirms its initial announcement on the first family
+    // BEFORE the first split goodbye's send result is reported.
+    let sib_t = e.poll_service_timeout(hb).unwrap_or(ceiling).max(ceiling);
+    e.handle_service_timeout(hb, sib_t).unwrap();
+    assert!(e.poll_service_transmit(hb, sib_t, &mut buf).unwrap().is_some());
+    let (sib_v4, sib_v6) = if v6_first {
+      (FamilyAttempt::NoSocket, FamilyAttempt::Accepted { at: sib_t })
+    } else {
+      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::NoSocket)
+    };
+    let _ = e.note_service_transmit_outcome_with_delta(hb, sib_t, sib_v4, sib_v6);
+
+    // Report delayed acceptance of the first split final round -> promotes its
+    // identities into `pending_goodbye_reconfirm` and unlocks the second family.
+    let (res1_v4, res1_v6) = if v6_first {
+      (FamilyAttempt::GateShut, FamilyAttempt::Accepted { at: sib_t })
+    } else {
+      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::GateShut)
+    };
+    e.note_withdrawal_result(first.token(), sib_t, res1_v4, res1_v6);
+    assert_eq!(
+      e.next_withdrawal_deadline(),
+      Some(ceiling),
+      "confirming the first split final round must immediately wake the second family"
+    );
+
+    let second = e
+      .poll_withdrawal_transmit(sib_t, &mut buf)
+      .expect("second split final round must now be emitted");
+    if v6_first {
+      assert!(second.debt().v4_owed() && !second.debt().v6_owed());
+    } else {
+      assert!(!second.debt().v4_owed() && second.debt().v6_owed());
+    }
+    assert!(e.poll_withdrawal_transmit(sib_t, &mut buf).is_none());
+    let (res2_v4, res2_v6) = if v6_first {
+      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::GateShut)
+    } else {
+      (FamilyAttempt::GateShut, FamilyAttempt::Accepted { at: sib_t })
+    };
+    e.note_withdrawal_result(second.token(), sib_t, res2_v4, res2_v6);
+    e.drain_completed_withdrawals(sib_t, &mut done);
+    assert_eq!(done, std::vec![ha]);
+
+    // Sibling's next unchanged refresh on the first family MUST still
+    // invalidate the first split goodbye!
+    let next_t = e.poll_service_timeout(hb).expect("sibling next announce").max(sib_t);
+    e.handle_service_timeout(hb, next_t).unwrap();
+    assert!(e.poll_service_transmit(hb, next_t, &mut buf).unwrap().is_some());
+    let (ref_v4, ref_v6) = if v6_first {
+      (FamilyAttempt::NoSocket, FamilyAttempt::Accepted { at: next_t })
+    } else {
+      (FamilyAttempt::Accepted { at: next_t }, FamilyAttempt::NoSocket)
+    };
+    let (_, delta) = e.note_service_transmit_outcome_with_delta(hb, next_t, ref_v4, ref_v6);
+    if v6_first {
+      assert!(
+        delta.invalidates_goodbye_v6(&first_gb),
+        "v6-first split final goodbye must remain tracked through sibling refresh"
+      );
+    } else {
+      assert!(
+        delta.invalidates_goodbye_v4(&first_gb),
+        "v4-first split final goodbye must remain tracked through sibling refresh"
+      );
+    }
+  }
+
+  // Reclaim narrowing one family while its offer is unresolved must also keep
+  // the item blocked until `note_withdrawal_result` resolves that offer.
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::seed_from_u64(1185),
+  );
+  let t0 = StdInstant::now();
+  let mut buf = [0u8; 1500];
+  let inst = Name::try_from_str("ReclaimInFlight._ipp._tcp.local.").unwrap();
+  let mut old_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  old_recs.add_subtype("_a").unwrap();
+  old_recs.add_subtype("_b").unwrap();
+  let sub_a = old_recs.subtype_names()[0].clone();
+  let v4_em = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_a]),
+    false,
+  );
+  let v6_em = EmittedRecords::with_emitted_subtypes(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::All,
+    false,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: old_recs,
+      owned: [v4_em.clone(), v6_em.clone()],
+      multicast: [v4_em, v6_em],
+    },
+    t0,
+    false,
+  );
+  let tx1 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
+  let mut repl_recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  repl_recs.add_subtype("_a").unwrap();
+  let repl = e.try_register_service(ServiceSpec::new(repl_recs), t0).unwrap();
+  e.note_service_announced_for_test(repl, true, &[], &[]);
+  assert!(
+    e.poll_withdrawal_transmit(t0, &mut buf).is_none(),
+    "reclaiming v4 while its offer is unresolved must not let v6 overwrite the v4 offer"
+  );
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+  assert_eq!(e.pending_goodbye_reconfirm[0].len(), 1);
+  let tx2 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
 }
 

@@ -194,10 +194,14 @@ fn is_goodbye_candidate(data: &[u8]) -> bool {
 }
 
 /// A recent multicast datagram we handed to the transport, kept (exact bytes +
-/// send time) for self-loopback detection.
+/// per-family pre-send instants) for self-loopback detection.
 struct SelfSend<I> {
   data: Vec<u8>,
-  at: I,
+  /// Per-family pre-send acceptance instant (`[0]` = v4, `[1]` = v6).
+  /// `Some(t)` iff that family accepted this datagram at `t`. Stored per family
+  /// alongside the shared payload so a pause between the two `try_send` calls
+  /// never ages the later family's credit from the earlier family's stamp.
+  at: [Option<I>; 2],
   /// Which generation of this engine's own records this datagram was sent
   /// under. See [`Multicaster::generation`].
   ///
@@ -267,6 +271,59 @@ struct SelfSend<I> {
   /// this sequence; the two stacks answer it the same way. See
   /// [`Multicaster::claim`].
   owed: [bool; 2],
+}
+
+impl<I: Instant> SelfSend<I> {
+  /// Returns `true` when `family_idx` was accepted and its credit is within
+  /// `RECENT_SEND_TTL` at `now` (requiring `now >= sent_at`, matching
+  /// [`Multicaster::claim`]).
+  fn is_fresh_for_claim(&self, family_idx: usize, now: I) -> bool {
+    self
+      .at
+      .get(family_idx)
+      .copied()
+      .flatten()
+      .is_some_and(|sent_at| {
+        now
+          .checked_duration_since(sent_at)
+          .is_some_and(|age| age <= RECENT_SEND_TTL)
+      })
+  }
+
+  /// Returns `true` when `family_idx` was accepted and has not yet aged
+  /// strictly past `RECENT_SEND_TTL` at `now` (treating a regressed clock
+  /// conservatively as still live).
+  fn is_live_for_family(&self, family_idx: usize, now: I) -> bool {
+    self
+      .at
+      .get(family_idx)
+      .copied()
+      .flatten()
+      .is_some_and(|sent_at| {
+        now
+          .checked_duration_since(sent_at)
+          .is_none_or(|age| age <= RECENT_SEND_TTL)
+      })
+  }
+
+  /// Returns `true` when every family still owed a loopback copy has aged
+  /// strictly past `RECENT_SEND_TTL` at `now`, so the whole entry can be
+  /// retired safely.
+  fn all_owed_expired(&self, now: I) -> bool {
+    !(0..2).any(|idx| {
+      self.sent_on.get(idx).copied().unwrap_or(false)
+        && self.owed.get(idx).copied().unwrap_or(false)
+        && self.is_live_for_family(idx, now)
+    })
+  }
+}
+
+fn latest_instant<I: Instant>(at: [Option<I>; 2]) -> Option<I> {
+  match at {
+    [Some(a), Some(b)] => Some(a.max(b)),
+    [Some(a), None] | [None, Some(a)] => Some(a),
+    [None, None] => None,
+  }
 }
 
 /// The address family a datagram was queued on or arrived on, and therefore the
@@ -832,12 +889,13 @@ fn family_order<I: Instant>(failing_since: &[Option<I>; 2]) -> [(usize, SocketAd
   if v6_first { [v6, v4] } else { [v4, v6] }
 }
 
-/// Record a sent datagram (exact bytes + time) for self-loopback detection,
-/// pruning expired entries then evicting oldest to fit the byte budget —
-/// preserving the freshest sends so a large simultaneous burst stays covered
-/// until its loopbacks arrive.
+/// Record a sent datagram (exact bytes + per-family pre-send instants) for
+/// self-loopback detection, pruning entries whose owed copies have all expired
+/// then evicting oldest to fit the byte budget — preserving the freshest sends
+/// so a large simultaneous burst stays covered until its loopbacks arrive.
 ///
-/// `accepted_by` names the families whose sockets took this datagram. It is
+/// `accepted_at` names the families whose sockets took this datagram and each
+/// accepted family's own pre-send instant. The boolean acceptance mask is
 /// recorded TWICE and read as two different facts for the rest of the entry's
 /// life: [`SelfSend::sent_on`] keeps it verbatim (which families a loopback copy
 /// could possibly arrive on, the precondition on every claim), while
@@ -852,14 +910,11 @@ fn record_into<I: Instant>(
   data: &[u8],
   now: I,
   generation: u64,
-  accepted_by: [bool; 2],
+  accepted_at: [Option<I>; 2],
 ) {
   let mut popped = 0usize;
   while let Some(front) = recent.front() {
-    if now
-      .checked_duration_since(front.at)
-      .is_some_and(|age| age > RECENT_SEND_TTL)
-    {
+    if front.all_owed_expired(now) {
       if let Some(old) = recent.pop_front() {
         *recent_bytes -= old.data.len();
         popped = popped.saturating_add(1);
@@ -891,6 +946,8 @@ fn record_into<I: Instant>(
   }
   let is_goodbye = is_goodbye_candidate(data);
   let pos = recent.len();
+  let [a4, a6] = accepted_at;
+  let sent_on = [a4.is_some(), a6.is_some()];
   *recent_bytes = recent_bytes.saturating_add(data.len());
   recent.push_back(SelfSend {
     // Classified from the bytes being stored, so the class and the body a claim
@@ -898,13 +955,13 @@ fn record_into<I: Instant>(
     class: SendClass::of(data),
     superseded_on: [false; 2],
     data: data.to_vec(),
-    at: now,
+    at: accepted_at,
     generation,
-    sent_on: accepted_by,
-    owed: accepted_by,
+    sent_on,
+    owed: sent_on,
   });
   if is_goodbye {
-    let [acc4, acc6] = accepted_by;
+    let [acc4, acc6] = sent_on;
     let [g4, g6] = goodbye_slots;
     if acc4 {
       g4.push(pos);
@@ -1012,11 +1069,10 @@ impl<I: Instant> Multicaster<I> {
     min_gap: Duration,
   ) -> Fanout<I> {
     let mut results = [FamilySend::Unsupported; 2];
-    let mut earliest_accepted: Option<I> = None;
-    // Which families this fan-out actually queued the datagram on, and therefore
-    // which loopback copies the entry recorded below is owed. See
-    // [`SelfSend::owed`].
-    let mut accepted_by = [false; 2];
+    // Per-family pre-send acceptance instants for the families whose sockets
+    // took this datagram. Each accepted family ages its own echo credit from
+    // its own pre-send reading.
+    let mut accepted_at = [None; 2];
     for (idx, group) in family_order(&self.failing_since) {
       // Read at this family's offer, and used for both halves of the pre-send
       // question: whether it has had its gap, and — should the socket take the
@@ -1053,20 +1109,15 @@ impl<I: Instant> Multicaster<I> {
         // test permanent undeliverability.
         Err(SendError::TooLarge) => FamilySend::Failed,
       };
-      if let Some(at) = outcome.accepted_at() {
-        earliest_accepted = Some(earliest_accepted.map_or(at, |first| first.min(at)));
-        if let Some(slot) = accepted_by.get_mut(idx) {
-          *slot = true;
-        }
+      if let Some(at) = outcome.accepted_at()
+        && let Some(slot) = accepted_at.get_mut(idx)
+      {
+        *slot = Some(at);
       }
       results[idx] = outcome;
     }
-    // The self-send entry is stamped at the EARLIEST family's pre-send
-    // instant: one entry covers both families' loopbacks, and a stamp that
-    // outran a copy already echoed back would leave it unmatched and read as a
-    // conflicting peer.
-    if let Some(at) = earliest_accepted {
-      self.record(data, at, accepted_by);
+    if let Some(latest_at) = latest_instant(accepted_at) {
+      self.record_per_family(data, latest_at, accepted_at);
     }
     Fanout {
       v4: results[0],
@@ -1102,10 +1153,9 @@ impl<I: Instant> Multicaster<I> {
   /// as a [`FamilyAttempt`] pair for [`Endpoint::note_withdrawal_result`].
   ///
   /// `clock` is read immediately before each offered family's `try_send`, and
-  /// the self-send credit is stamped with the earliest accepted family's offer
-  /// timestamp — matching [`Self::send_multicast`] so a slow receive drain or
-  /// earlier send burst before this withdrawal cannot expire a freshly accepted
-  /// goodbye credit on arrival.
+  /// each accepted family stores its own pre-send timestamp alongside the
+  /// shared payload — matching [`Self::send_multicast`] so a pause between
+  /// family sends cannot prematurely expire the later family's echo credit.
   fn burst<T: UdpIo, C: FnMut() -> I>(
     &mut self,
     io: &mut T,
@@ -1115,8 +1165,7 @@ impl<I: Instant> Multicaster<I> {
   ) -> Fanout<I> {
     let owed = [debt.v4_owed(), debt.v6_owed()];
     let mut results = [FamilySend::NotOwed; 2];
-    let mut earliest_accepted: Option<I> = None;
-    let mut accepted_by = [false; 2];
+    let mut accepted_at = [None; 2];
     for (idx, group) in family_order(&self.failing_since) {
       if !owed.get(idx).copied().unwrap_or(false) {
         // This family has already retracted everything the item withdraws — no
@@ -1128,11 +1177,9 @@ impl<I: Instant> Multicaster<I> {
       let outcome = match io.try_send(data, group) {
         Ok(()) => {
           self.failing_since[idx] = None;
-          if let Some(slot) = accepted_by.get_mut(idx) {
-            *slot = true;
+          if let Some(slot) = accepted_at.get_mut(idx) {
+            *slot = Some(offered_at);
           }
-          earliest_accepted =
-            Some(earliest_accepted.map_or(offered_at, |first| first.min(offered_at)));
           FamilySend::Sent {
             bytes: data.len(),
             at: offered_at,
@@ -1154,8 +1201,8 @@ impl<I: Instant> Multicaster<I> {
       };
       results[idx] = outcome;
     }
-    if let Some(at) = earliest_accepted {
-      self.record(data, at, accepted_by);
+    if let Some(latest_at) = latest_instant(accepted_at) {
+      self.record_per_family(data, latest_at, accepted_at);
     }
     Fanout {
       v4: results[0],
@@ -1275,10 +1322,7 @@ impl<I: Instant> Multicaster<I> {
       if s.data.as_slice() != data {
         continue;
       }
-      if !now
-        .checked_duration_since(s.at)
-        .is_some_and(|age| age <= RECENT_SEND_TTL)
-      {
+      if !s.is_fresh_for_claim(idx, now) {
         continue;
       }
       // BOTH tiers require it. A loopback copy comes back over the socket that
@@ -1337,7 +1381,7 @@ impl<I: Instant> Multicaster<I> {
         // nothing on a receive path here may panic.
         if let Some(entry) = self.recent.get_mut(pos) {
           entry.owed[idx] = false;
-          if !entry.owed[0] && !entry.owed[1] {
+          if entry.all_owed_expired(now) {
             if let Some(spent) = self.recent.remove(pos) {
               self.recent_bytes = self.recent_bytes.saturating_sub(spent.data.len());
               for slots in &mut self.goodbye_slots {
@@ -1368,11 +1412,9 @@ impl<I: Instant> Multicaster<I> {
     }
   }
 
-  /// Record a sent datagram for self-loopback detection (see [`record_into`]).
-  ///
-  /// `accepted_by` names the families whose sockets took it, and therefore the
-  /// loopback copies this entry may be spent on.
-  fn record(&mut self, data: &[u8], now: I, accepted_by: [bool; 2]) {
+  /// Record a sent datagram for self-loopback detection with independent
+  /// per-family pre-send acceptance timestamps (see [`record_into`]).
+  fn record_per_family(&mut self, data: &[u8], now: I, accepted_at: [Option<I>; 2]) {
     record_into(
       &mut self.recent,
       &mut self.recent_bytes,
@@ -1380,8 +1422,16 @@ impl<I: Instant> Multicaster<I> {
       data,
       now,
       self.generation,
-      accepted_by,
+      accepted_at,
     );
+  }
+
+  /// Test helper: record a sent datagram stamped at `now` for every family in
+  /// `accepted_by`.
+  #[cfg(test)]
+  fn record(&mut self, data: &[u8], now: I, accepted_by: [bool; 2]) {
+    let [acc4, acc6] = accepted_by;
+    self.record_per_family(data, now, [acc4.then_some(now), acc6.then_some(now)]);
   }
 
   /// Declare that what this engine publishes has changed, so every entry already
@@ -1459,9 +1509,7 @@ impl<I: Instant> Multicaster<I> {
           && s.sent_on.get(idx).copied().unwrap_or(false)
           && s.owed.get(idx).copied().unwrap_or(false)
           && !s.superseded_on.get(idx).copied().unwrap_or(false)
-          && now
-            .checked_duration_since(s.at)
-            .is_none_or(|age| age <= RECENT_SEND_TTL)
+          && s.is_live_for_family(idx, now)
       })
     });
     !slots.is_empty()

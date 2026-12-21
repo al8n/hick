@@ -789,7 +789,7 @@ where
       self
         .withdrawals
         .iter()
-        .map(|(_, w)| {
+        .filter_map(|(_, w)| {
           let [o4, o6] = w.owed;
           let [n4, n6] = w.next_at;
           let [f4, f6] = w.final_attempt;
@@ -798,7 +798,17 @@ where
             // fully paid): expose an immediate deadline so a deadline-driven
             // caller drains and releases the route without waiting for the
             // anti-pin ceiling.
-            return n4.min(n6).min(w.ceiling_at);
+            return Some(n4.min(n6).min(w.ceiling_at));
+          }
+          if w.offered != [false, false] {
+            // An offer for this item is currently awaiting
+            // `note_withdrawal_result`, so `poll_withdrawal_transmit` will not
+            // select it again until confirmed. Only expose `ceiling_at` when
+            // every owed family has already emitted its final attempt (so
+            // `drain_completed_withdrawals` can free the item at `ceiling_at`);
+            // otherwise wait for confirmation rather than returning a stale
+            // deadline that would busy-spin.
+            return ((o4 == 0 || f4) && (o6 == 0 || f6)).then_some(w.ceiling_at);
           }
           let mut earliest: Option<I> = None;
           for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
@@ -810,7 +820,7 @@ where
               });
             }
           }
-          earliest.unwrap_or(w.ceiling_at)
+          Some(earliest.unwrap_or(w.ceiling_at))
         })
         .min()
     }

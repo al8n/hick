@@ -307,6 +307,11 @@ where
     /// Whatever a driver reports for a family this names as owing nothing is
     /// discarded — see [`Self::note_withdrawal_result`].
     ///
+    /// Each returned [`WithdrawalTransmit`] holds the item's single in-flight
+    /// offer slot until [`Self::note_withdrawal_result`] resolves it: subsequent
+    /// calls skip items with an unresolved offer rather than overwriting their
+    /// offer mask or in-flight goodbye identities.
+    ///
     /// Returns the [`WithdrawalTransmit`] describing the first due item that
     /// actually has records to emit, or `None` when no due item has anything to
     /// send (the empty/retained-only ones having been marked complete; the
@@ -333,6 +338,9 @@ where
         }
         let mut best: Option<DueCandidate<I>> = None;
         for (idx, (tok, w)) in self.withdrawals.iter().enumerate() {
+          if w.offered != [false, false] {
+            continue;
+          }
           let [o4, o6] = w.owed;
           let [n4, n6] = w.next_at;
           let [f4, f6] = w.final_attempt;
@@ -684,12 +692,7 @@ where
           reclaimed_any = true;
         }
         let subtypes_left = !item.records.subtype_names().is_empty();
-        for ((half, debt), offered) in item
-          .owned
-          .iter_mut()
-          .zip(item.owed.iter_mut())
-          .zip(item.offered.iter_mut())
-        {
+        for (half, debt) in item.owned.iter_mut().zip(item.owed.iter_mut()) {
           if half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes) {
             reclaimed_any = true;
           }
@@ -697,9 +700,10 @@ where
           // must not be sent one: it would carry the OTHER family's surviving
           // PTR as a TTL=0 record this family never advertised, which is the
           // over-withdrawal `owed_per_family` closes at the item's birth.
+          // Preserve `item.offered` while the item survives so an unresolved
+          // in-flight offer cannot be overwritten before `note_withdrawal_result`.
           if half.is_empty() {
             *debt = 0;
-            *offered = false;
           }
         }
         // …and the SCREEN's half narrows in lockstep, so it never answers for
@@ -847,7 +851,19 @@ where
         .iter_mut()
         .find(|(t, _)| *t == token)
       {
-        *existing = offer;
+        let [e4, e6] = &mut existing.offered;
+        let [o4, o6] = offer.offered;
+        *e4 |= o4;
+        *e6 |= o6;
+        for id in offer.identities {
+          if !existing
+            .identities
+            .iter()
+            .any(|prev| prev.same_identity(&id))
+          {
+            existing.identities.push(id);
+          }
+        }
         return;
       }
       if self.in_flight_goodbye_offers.len() >= MAX_IN_FLIGHT_GOODBYE_OFFERS {
