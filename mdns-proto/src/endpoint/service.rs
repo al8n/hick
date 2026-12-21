@@ -1619,7 +1619,7 @@ where
     // and its post-handoff spacing so a surviving same-host sibling adopts it
     // instead of letting a retiring sender discard a live address rescue.
     let handoff = self.services.get_mut(key).and_then(|route| {
-      route.proto.take_host_rescue_handoff().map(|h| {
+      route.proto.take_host_rescue_handoff_for_removal().map(|h| {
         (
           route.host().clone(),
           h,

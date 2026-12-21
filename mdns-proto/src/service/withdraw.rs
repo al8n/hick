@@ -1216,10 +1216,10 @@ impl<I: Instant> MulticastFreshness<I> {
     (ready, coalesced, any_deferred, earliest_floor)
   }
 
-  /// Return whether any RRset in `need` has NOT been multicast on `family`
-  /// within one quarter of its TTL (RFC 6762 §5.4 multicast-refresh criterion
-  /// for QU questions).
-  pub(super) fn probe_defense_needs_multicast_refresh(
+  /// Return the subset of `need` whose RRsets have NOT been multicast on
+  /// `family` within one quarter of their TTL (RFC 6762 §5.4 per-RRset
+  /// multicast-refresh criterion for QU questions).
+  pub(super) fn probe_defense_stale_multicast_subset(
     &self,
     records: &ServiceRecords,
     need: ProbeDefenseRecords,
@@ -1227,7 +1227,7 @@ impl<I: Instant> MulticastFreshness<I> {
     sibling_a: [Option<I>; 2],
     sibling_aaaa: [Option<I>; 2],
     now: I,
-  ) -> bool {
+  ) -> ProbeDefenseRecords {
     let quarter_ttl = Duration::from_millis(u64::from(records.ttl_secs()).saturating_mul(250));
     let stale = |ts: Option<I>| -> bool {
       match ts {
@@ -1237,15 +1237,17 @@ impl<I: Instant> MulticastFreshness<I> {
           .is_some_and(|age| age >= quarter_ttl),
       }
     };
-    (need.srv && stale(family.pick(self.srv)))
-      || (need.txt && stale(family.pick(self.txt)))
-      || (need.nsec && stale(family.pick(self.nsec)))
-      || (need.a
+    ProbeDefenseRecords {
+      srv: need.srv && stale(family.pick(self.srv)),
+      txt: need.txt && stale(family.pick(self.txt)),
+      nsec: need.nsec && stale(family.pick(self.nsec)),
+      a: need.a
         && !records.a_addrs_slice().is_empty()
-        && stale(self.family_a_ts(records, family, sibling_a)))
-      || (need.aaaa
+        && stale(self.family_a_ts(records, family, sibling_a)),
+      aaaa: need.aaaa
         && !records.aaaa_addrs_slice().is_empty()
-        && stale(self.family_aaaa_ts(records, family, sibling_aaaa)))
+        && stale(self.family_aaaa_ts(records, family, sibling_aaaa)),
+    }
   }
 
   /// Filter a [`ProbeDefenseRecords`] on `family` at `now` against RFC 6762

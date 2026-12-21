@@ -8722,23 +8722,25 @@ fn response_spacing_uses_post_handoff_timestamp_not_pre_syscall_anchor() {
       Some(post_floor),
       "host A deferral floor must anchor at post-handoff timestamp + 1 s"
     );
-    e.handle_service_timeout(h, post_floor).unwrap();
-    let tx_post = e
-      .poll_service_transmit(h, post_floor, &mut buf)
-      .unwrap()
-      .expect("deferred host A must emit once post-handoff 1-second floor expires");
-    let r_post = MessageReader::try_parse(&buf[..tx_post.size()]).unwrap();
-    assert!(
-      r_post.answers().any(|rr| rr.rtype() == ResourceType::A),
-      "post-floor follow-up must carry host A"
-    );
-    let _ = e.note_service_transmit_outcome(
-      h,
-      post_floor,
-      FamilyAttempt::NoSocket,
-      FamilyAttempt::Accepted { at: post_floor },
-    );
   }
+  // Once the post-handoff 1-second floor expires, S1 emits host A (and
+  // confirming S1's A at `post_floor` (after `q_at`) coalesces sibling S2's duplicate!).
+  e.handle_service_timeout(hs1, post_floor).unwrap();
+  let tx_post = e
+    .poll_service_transmit(hs1, post_floor, &mut buf)
+    .unwrap()
+    .expect("deferred host A must emit once post-handoff 1-second floor expires");
+  let r_post = MessageReader::try_parse(&buf[..tx_post.size()]).unwrap();
+  assert!(
+    r_post.answers().any(|rr| rr.rtype() == ResourceType::A),
+    "post-floor follow-up must carry host A"
+  );
+  let _ = e.note_service_transmit_outcome(
+    hs1,
+    post_floor,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: post_floor },
+  );
 }
 
 /// Regression: a long-lived A-only sibling must ignore unrelated AAAA rescues
@@ -10177,7 +10179,8 @@ fn probe_defense_ipv6_spacing_failure_fairness_and_sibling_clear() {
     .unwrap()
     .expect("V4 probe defense due");
   assert_eq!(tx_b1.target_families(), [true, false]);
-  // V4 fails transiently -> retry at +50 ms rotates to V6!
+  // V4 fails transiently -> eligible unattempted V6 gets an immediate pass at
+  // `t_b`, while failed V4 backs off strictly past `t_b` without spinning!
   let _ = e.note_service_transmit_outcome(
     h1,
     t_b,
@@ -10185,11 +10188,11 @@ fn probe_defense_ipv6_spacing_failure_fairness_and_sibling_clear() {
     FamilyAttempt::GateShut,
   );
   let t_b_retry = e.poll_service_timeout(h1).unwrap();
-  assert!(t_b_retry > t_b);
+  assert_eq!(t_b_retry, t_b);
   let tx_b2 = e
     .poll_service_transmit(h1, t_b_retry, &mut buf)
     .unwrap()
-    .expect("rotated V6 probe defense must get its turn after V4 failure");
+    .expect("eligible V6 probe defense must get immediate pass after V4 failure");
   assert_eq!(tx_b2.target_families(), [false, true]);
   let _ = e.note_service_transmit_outcome(
     h1,
@@ -10197,18 +10200,21 @@ fn probe_defense_ipv6_spacing_failure_fairness_and_sibling_clear() {
     FamilyAttempt::GateShut,
     FamilyAttempt::Accepted { at: t_b_retry },
   );
-  // V4 instance defense still follows immediately at `t_b_retry`!
+  // Just-failed V4 backs off cleanly past `t_b`, then succeeds at `t_b_v4`!
+  let t_b_v4 = e.poll_service_timeout(h1).unwrap();
+  assert!(t_b_v4 > t_b);
   let tx_b3 = e
-    .poll_service_transmit(h1, t_b_retry, &mut buf)
+    .poll_service_transmit(h1, t_b_v4, &mut buf)
     .unwrap()
-    .expect("remaining V4 defense must drain immediately after V6 succeeded");
+    .expect("remaining V4 defense must retry after backoff");
   assert_eq!(tx_b3.target_families(), [true, false]);
   let _ = e.note_service_transmit_outcome(
     h1,
-    t_b_retry,
-    FamilyAttempt::Accepted { at: t_b_retry },
+    t_b_v4,
+    FamilyAttempt::Accepted { at: t_b_v4 },
     FamilyAttempt::GateShut,
   );
+  let t_b_retry = t_b_v4;
 
   // Part C: Sibling host multicast (A + AAAA) satisfies pending host probe
   // defense on h1 across both families.
@@ -10903,15 +10909,19 @@ fn probe_defense_coalesces_pending_browse_response_and_rescue_rotates_on_failure
       FamilyAttempt::WouldBlock,
     );
 
-    // Attempt 2 (100 ms later, cursor 0): MUST rotate to healthy V4 and
-    // rescue A cleanly instead of starving V4 behind failing V6!
+    // Attempt 2 (immediate alternate failover at `t1`, cursor 0): MUST rotate to
+    // healthy unattempted V4 without retrying just-failed V6 at `t1`!
     let t2 = e.poll_service_timeout(h_live).unwrap();
-    assert!(t2 > t1);
+    assert_eq!(t2, t1);
     let tx2 = e
       .poll_service_transmit(h_live, t2, &mut buf)
       .unwrap()
-      .expect("attempt 2 must rotate to healthy V4 ready set");
-    assert!(tx2.target_families()[0], "healthy V4 must be tried on retry");
+      .expect("attempt 2 must rotate immediately to healthy V4 ready set");
+    assert_eq!(
+      tx2.target_families(),
+      [true, false],
+      "immediate alternate pass must target healthy V4 and exclude just-failed V6"
+    );
     let r2 = MessageReader::try_parse(&buf[..tx2.size()]).unwrap();
     assert!(r2.answers().any(|rr| rr.rtype() == ResourceType::A));
     assert!(
@@ -11701,6 +11711,750 @@ fn recent_host_spacing_evicts_expired_floors_before_refreshed_owner() {
     e.poll_service_timeout(h0_new),
     Some(expected_floor),
     "refreshed host-0 must not be evicted ahead of expired 1.2s-old entries"
+  );
+}
+
+/// Regression (R14 #1): routine service timeouts and routed events must NOT
+/// copy a live `pending_rescue` to a same-host sibling, and alternating failed
+/// sends on two same-host siblings must terminate strictly at the retry ceiling.
+#[test]
+fn routine_timeouts_do_not_duplicate_live_host_rescue_across_siblings() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("nodup-rescue.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 10, 1);
+
+  let make = |name: &str, port: u16| {
+    let mut r = ServiceRecords::new(
+      stype.clone(),
+      Name::try_from_str(name).unwrap(),
+      host.clone(),
+      port,
+      120,
+    );
+    r.add_a(ip4);
+    r
+  };
+  let h1 = e
+    .try_register_service(ServiceSpec::new(make("NoDup1._ipp._tcp.local.", 631)), now)
+    .unwrap();
+  let h2 = e
+    .try_register_service(ServiceSpec::new(make("NoDup2._ipp._tcp.local.", 632)), now)
+    .unwrap();
+  let recs_w = make("NoDupW._ipp._tcp.local.", 633);
+  let hw = e
+    .try_register_service(ServiceSpec::new(recs_w.clone()), now)
+    .unwrap();
+  let mut buf = std::vec![0u8; 4096];
+  for h in [h1, h2] {
+    let mut th = now;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      th = e.poll_service_timeout(h).unwrap_or(th).max(th);
+      e.handle_service_timeout(h, th).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, th, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          th,
+          FamilyAttempt::NoSocket,
+          FamilyAttempt::Accepted { at: th },
+        );
+      }
+    }
+    now = now.max(th);
+  }
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  let w_v4 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip4],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    hw,
+    WithdrawalSnapshot::announced(recs_w, [w_v4, EmittedRecords::default()]),
+    now,
+  );
+  let tx_gb = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(e.service(h1).unwrap().has_pending_rescue());
+  assert!(!e.service(h2).unwrap().has_pending_rescue());
+
+  // Routine timeouts on h1 and h2 MUST NEVER copy h1's live rescue onto h2!
+  e.handle_service_timeout(h1, now).unwrap();
+  e.handle_service_timeout(h2, now).unwrap();
+  assert!(
+    !e.service(h2).unwrap().has_pending_rescue(),
+    "routine timeout must never duplicate a live pending rescue onto a sibling"
+  );
+
+  // Drive repeated failed sends on h1 up to and past the 950 ms ceiling ->
+  // MUST terminate in a bounded number of retries with neither sibling retrying.
+  let mut t = e.poll_service_timeout(h1).unwrap().max(now);
+  let mut attempts = 0usize;
+  while e.service(h1).unwrap().has_pending_rescue() && attempts < 20 {
+    e.handle_service_timeout(h1, t).unwrap();
+    e.handle_service_timeout(h2, t).unwrap();
+    assert!(!e.service(h2).unwrap().has_pending_rescue());
+    if let Ok(Some(_)) = e.poll_service_transmit(h1, t, &mut buf) {
+      let post = t
+        .checked_add_duration(core::time::Duration::from_millis(250))
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        h1,
+        post,
+        FamilyAttempt::WouldBlock,
+        FamilyAttempt::WouldBlock,
+      );
+      t = e.poll_service_timeout(h1).unwrap_or(post).max(post);
+      attempts += 1;
+    } else {
+      break;
+    }
+  }
+  assert!(attempts <= 6, "retries must terminate cleanly within ceiling");
+  assert!(!e.service(h1).unwrap().has_pending_rescue());
+  assert!(!e.service(h2).unwrap().has_pending_rescue());
+}
+
+/// Regression (R14 #2): a unicast reply whose unselected family reports
+/// `NoSocket` (as Mio does for unicast sends) must NEVER mark that healthy
+/// family absent and suppress a pending multicast browse reply on it.
+#[test]
+fn unicast_nosocket_on_unselected_family_does_not_suppress_ipv6_browse() {
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let peer_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("MioUnicast._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("miouni.local.").unwrap();
+  let rival = Name::try_from_str("rival.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 10, 2);
+
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host, 631, 120);
+  recs.add_a(ip4);
+  let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..10 {
+    if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+    e.handle_service_timeout(h, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(h, now, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        h,
+        now,
+        FamilyAttempt::Accepted { at: now },
+        FamilyAttempt::Accepted { at: now },
+      );
+    }
+  }
+  let t0 = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  // Start an active spacing window via an IPv4 QM probe defense at t0.
+  let mut pbuf = [0u8; 512];
+  let mut pb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pbuf, Header::new()).unwrap();
+  pb.push_question(&inst, ResourceType::Any, ResourceClass::In, false)
+    .unwrap();
+  pb.push_srv_authority(&inst, 120, 0, 0, 9999, &rival)
+    .unwrap();
+  let plen = pb.finish().unwrap();
+  for _ in e
+    .handle(t0, Received::new(peer_v4, &pbuf[..plen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  assert!(e.poll_service_transmit(h, t0, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    h,
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+
+  // At t0 + 10 ms: IPv6 browse arrives, followed by an IPv4 QU probe whose
+  // immediate unicast confirm reports `(Accepted, NoSocket)` (Mio's pattern).
+  let t10 = t0
+    .checked_add_duration(core::time::Duration::from_millis(10))
+    .unwrap();
+  let mut qbuf = [0u8; 256];
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+  qb.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  let qlen = qb.finish().unwrap();
+  for _ in e
+    .handle(t10, Received::new(peer_v6, &qbuf[..qlen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  let mut qubuf = [0u8; 512];
+  let mut qub: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qubuf, Header::new()).unwrap();
+  qub.push_question(&inst, ResourceType::Any, ResourceClass::In, true)
+    .unwrap();
+  qub.push_srv_authority(&inst, 120, 0, 0, 9999, &rival)
+    .unwrap();
+  let qulen = qub.finish().unwrap();
+  for _ in e
+    .handle(t10, Received::new(peer_v4, &qubuf[..qulen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  let tx_qu = e.poll_service_transmit(h, t10, &mut buf).unwrap().unwrap();
+  assert_eq!(tx_qu.dst(), peer_v4);
+  let _ = e.note_service_transmit_outcome(
+    h,
+    t10,
+    FamilyAttempt::Accepted { at: t10 },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Now fire the IPv6 browse deadline -> IPv6 MUST STILL be targeted!
+  let rd = e.poll_service_timeout(h).unwrap();
+  e.handle_service_timeout(h, rd).unwrap();
+  let tx_browse = e
+    .poll_service_transmit(h, rd, &mut buf)
+    .unwrap()
+    .expect("healthy IPv6 browse reply must not be suppressed by Mio unicast NoSocket");
+  assert!(
+    tx_browse.target_families()[1],
+    "IPv6 must remain active after an IPv4 unicast reported NoSocket on the unselected side"
+  );
+}
+
+/// Regression (R14 #3): an overlapping fresh question arriving right at the
+/// 2-second activity edge while a split response is in flight must NOT disable
+/// §6 per-family filtering and repeat IPv6 records after 1 ms.
+#[test]
+fn overlapping_query_preserves_split_response_spacing_past_two_seconds() {
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("Over1._ipp._tcp.local.").unwrap();
+  let inst2 = Name::try_from_str("Over2._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("overlap-q.local.").unwrap();
+  let rival = Name::try_from_str("rival.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 10, 3);
+
+  let mut r1 = ServiceRecords::new(stype.clone(), inst1.clone(), host.clone(), 631, 120);
+  r1.add_a(ip4);
+  let mut r2 = ServiceRecords::new(stype, inst2, host.clone(), 632, 120);
+  r2.add_a(ip4);
+  let h1 = e.try_register_service(ServiceSpec::new(r1), now).unwrap();
+  let h2 = e.try_register_service(ServiceSpec::new(r2), now).unwrap();
+  let mut buf = std::vec![0u8; 4096];
+  for h in [h1, h2] {
+    let mut th = now;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      th = e.poll_service_timeout(h).unwrap_or(th).max(th);
+      e.handle_service_timeout(h, th).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, th, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          th,
+          FamilyAttempt::Accepted { at: th },
+          FamilyAttempt::Accepted { at: th },
+        );
+      }
+    }
+    now = now.max(th);
+  }
+  let t0 = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  // Start 2-second activity window on h1 at t0 via QM instance probe defense.
+  let mut pbuf = [0u8; 512];
+  let mut pb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut pbuf, Header::new()).unwrap();
+  pb.push_question(&inst1, ResourceType::Any, ResourceClass::In, false)
+    .unwrap();
+  pb.push_srv_authority(&inst1, 120, 0, 0, 9999, &rival)
+    .unwrap();
+  let plen = pb.finish().unwrap();
+  for _ in e
+    .handle(t0, Received::new(peer_v4, &pbuf[..plen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  assert!(e.poll_service_transmit(h1, t0, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+
+  // Sibling h2 covers host A on IPv4 at ~1900 ms; h1 gets browse #1 at 1850 ms
+  // and sends Packet 1 (V6 full set) at 1999 ms, scheduling V4 at 2000 ms.
+  let t1850 = t0
+    .checked_add_duration(core::time::Duration::from_millis(1850))
+    .unwrap();
+  let t1855 = t0
+    .checked_add_duration(core::time::Duration::from_millis(1855))
+    .unwrap();
+  let t1999 = t0
+    .checked_add_duration(core::time::Duration::from_millis(1999))
+    .unwrap();
+  let t2001 = t0
+    .checked_add_duration(core::time::Duration::from_millis(2001))
+    .unwrap();
+  let mut qbuf = [0u8; 256];
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+  qb.push_question(&inst1, ResourceType::Any, ResourceClass::In, false)
+    .unwrap();
+  let qlen = qb.finish().unwrap();
+  for _ in e
+    .handle(t1850, Received::new(peer_v4, &qbuf[..qlen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  let mut hqbuf = [0u8; 256];
+  let mut hqb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut hqbuf, Header::new()).unwrap();
+  hqb
+    .push_question(&host, ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let hqlen = hqb.finish().unwrap();
+  for _ in e
+    .handle(t1855, Received::new(peer_v4, &hqbuf[..hqlen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  let t_h2 = e.poll_service_timeout(h2).unwrap();
+  assert!(t_h2 < t1999);
+  e.handle_service_timeout(h2, t_h2).unwrap();
+  assert!(e.poll_service_transmit(h2, t_h2, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    h2,
+    t_h2,
+    FamilyAttempt::Accepted { at: t_h2 },
+    FamilyAttempt::NoSocket,
+  );
+  e.handle_service_timeout(h1, t1999).unwrap();
+  let tx1 = e.poll_service_transmit(h1, t1999, &mut buf).unwrap().unwrap();
+  assert_eq!(tx1.target_families(), [false, true]);
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t1999,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::Accepted { at: t1999 },
+  );
+
+  // Overlapping fresh query arrives at 2000 ms (clearing `response_cycle_sent`),
+  // then poll at 2001 ms (strictly past the 2-second window!): V6 records sent
+  // at 1999 ms and V4 host A sent at `t_h2` MUST NOT repeat!
+  let t2000 = t0
+    .checked_add_duration(core::time::Duration::from_millis(2000))
+    .unwrap();
+  for _ in e
+    .handle(t2000, Received::new(peer_v4, &qbuf[..qlen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  e.handle_service_timeout(h1, t2001).unwrap();
+  let tx2 = e
+    .poll_service_transmit(h1, t2001, &mut buf)
+    .unwrap()
+    .expect("eligible V4 instance records must still emit");
+  assert_eq!(
+    tx2.target_families(),
+    [true, false],
+    "overlapping query past 2 s must never repeat V6 records sent 2 ms earlier"
+  );
+  let r2 = MessageReader::try_parse(&buf[..tx2.size()]).unwrap();
+  assert!(
+    r2.answers().all(|rr| rr.rtype() != ResourceType::A),
+    "overlapping query past 2 s must still withhold V4 host A sent inside 1 s"
+  );
+}
+
+/// Regression (R14 #4 + per-RRset QU multicast refresh): a tight transmit
+/// buffer that encodes SRV but rolls back TXT on a QU probe reply MUST retain
+/// TXT for an immediate unicast follow-up; and optional §5.4 multicast refresh
+/// selects ONLY stale RRsets individually instead of re-multicasting fresh ones.
+#[test]
+fn partial_qu_probe_reply_retains_unencoded_txt_and_refreshes_only_stale_rrset() {
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("TightQu._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("tightqu.local.").unwrap();
+  let rival = Name::try_from_str("rival.local.").unwrap();
+
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_txt_segment(std::vec![b'x'; 180]);
+  let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // Part A: Establish on a tight buffer that fits PTR+SRV+TXT on normal 4096 B,
+  // then test QU reply on a tight buffer (160 B) where SRV fits (~70 B) and
+  // 180 B TXT rolls back -> TXT MUST follow in Packet 2 (NOT be lost!).
+  let mut big = std::vec![0u8; 4096];
+  for _ in 0..10 {
+    if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+    e.handle_service_timeout(h, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(h, now, &mut big) {
+      let _ = e.note_service_transmit_outcome(
+        h,
+        now,
+        FamilyAttempt::Accepted { at: now },
+        FamilyAttempt::Accepted { at: now },
+      );
+    }
+  }
+  let t0 = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  let mut qubuf = [0u8; 512];
+  let mut qub: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qubuf, Header::new()).unwrap();
+  qub
+    .push_question(&inst, ResourceType::Any, ResourceClass::In, true)
+    .unwrap();
+  qub
+    .push_srv_authority(&inst, 120, 0, 0, 9999, &rival)
+    .unwrap();
+  let qulen = qub.finish().unwrap();
+  for _ in e
+    .handle(t0, Received::new(peer_v4, &qubuf[..qulen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+
+  // Tight 140 B buffer fits SRV alone, rolling back the 180 B TXT!
+  let mut tight = [0u8; 140];
+  let tx1 = e
+    .poll_service_transmit(h, t0, &mut tight)
+    .unwrap()
+    .expect("Packet 1 must emit SRV unicast into tight buffer");
+  assert_eq!(tx1.dst(), peer_v4);
+  let r1 = MessageReader::try_parse(&tight[..tx1.size()]).unwrap();
+  assert!(r1.answers().any(|rr| rr.rtype() == ResourceType::Srv));
+  assert!(r1.answers().all(|rr| rr.rtype() != ResourceType::Txt));
+  let _ = e.note_service_transmit_outcome(
+    h,
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+
+  // Follow-up poll MUST retain and emit the unencoded TXT!
+  assert_eq!(e.poll_service_timeout(h), Some(t0));
+  let tx2 = e
+    .poll_service_transmit(h, t0, &mut big)
+    .unwrap()
+    .expect("Packet 2 must deliver the previously rolled-back TXT unicast");
+  assert_eq!(tx2.dst(), peer_v4);
+  let r2 = MessageReader::try_parse(&big[..tx2.size()]).unwrap();
+  assert!(r2.answers().any(|rr| rr.rtype() == ResourceType::Txt));
+  assert!(r2.answers().all(|rr| rr.rtype() != ResourceType::Srv));
+  let _ = e.note_service_transmit_outcome(
+    h,
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+
+  // Part B: Establish a service using a tight 285 B buffer where PTR+SRV+TXT
+  // (~276 B) fit while NSEC (~295 B total) rolls back, so SRV and TXT are fresh
+  // (< TTL/4) while NSEC was never multicast (stale!). A QU probe MUST emit a
+  // full unicast reply to peer_v4 AND schedule optional §5.4 multicast refresh
+  // carrying ONLY stale NSEC (never re-multicasting fresh SRV or TXT!).
+  let mut e2 = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut n2 = StdInstant::now();
+  let mut recs2 = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    inst,
+    Name::try_from_str("tightqu2.local.").unwrap(),
+    631,
+    120,
+  );
+  recs2.add_txt_segment(std::vec![b'y'; 180]);
+  let h2 = e2.try_register_service(ServiceSpec::new(recs2), n2).unwrap();
+  let mut ann_tight = [0u8; 285];
+  for _ in 0..10 {
+    if matches!(svc_state(&e2, h2), crate::ServiceState::Established) {
+      break;
+    }
+    n2 = e2.poll_service_timeout(h2).unwrap_or(n2).max(n2);
+    e2.handle_service_timeout(h2, n2).unwrap();
+    while let Ok(Some(tx)) = e2.poll_service_transmit(h2, n2, &mut ann_tight) {
+      let r = MessageReader::try_parse(&ann_tight[..tx.size()]).unwrap();
+      assert!(r.answers().any(|rr| rr.rtype() == ResourceType::Srv));
+      assert!(r.answers().any(|rr| rr.rtype() == ResourceType::Txt));
+      assert!(r.additional().all(|rr| rr.rtype() != ResourceType::Nsec));
+      let _ = e2.note_service_transmit_outcome(
+        h2,
+        n2,
+        FamilyAttempt::Accepted { at: n2 },
+        FamilyAttempt::Accepted { at: n2 },
+      );
+    }
+  }
+  let t_qu = n2
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  for _ in e2
+    .handle(
+      t_qu,
+      Received::new(peer_v4, &qubuf[..qulen], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  // Packet 1: full unicast reply to peer_v4 (SRV + TXT + NSEC).
+  let tx_u = e2.poll_service_transmit(h2, t_qu, &mut big).unwrap().unwrap();
+  assert_eq!(tx_u.dst(), peer_v4);
+  let _ = e2.note_service_transmit_outcome(
+    h2,
+    t_qu,
+    FamilyAttempt::Accepted { at: t_qu },
+    FamilyAttempt::GateShut,
+  );
+  // Packet 2: optional §5.4 multicast refresh carries ONLY stale NSEC (zero
+  // retransmission of fresh SRV or TXT!).
+  let tx_m = e2
+    .poll_service_transmit(h2, t_qu, &mut big)
+    .unwrap()
+    .expect("stale NSEC alone must schedule §5.4 multicast refresh");
+  assert!(tx_m.dst().ip().is_multicast());
+  let r_m = MessageReader::try_parse(&big[..tx_m.size()]).unwrap();
+  assert!(r_m.answers().count() == 0, "fresh SRV/TXT must not be re-multicast");
+  assert!(
+    r_m.additional().any(|rr| rr.rtype() == ResourceType::Nsec),
+    "only stale NSEC must be multicast-refreshed"
+  );
+}
+
+/// Regression (R14 #5): a single-family rescue miss confirmed just past the
+/// ceiling (`until`) while the alternate unattempted family is eligible MUST
+/// allow ONE immediate pass on that alternate family (excluding the failed one)
+/// and then retire cleanly if it also fails.
+#[test]
+fn delayed_single_family_miss_past_ceiling_offers_eligible_alternate_rescue() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("alt-ceil.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 10, 5);
+
+  let make = |name: &str, port: u16| {
+    let mut r = ServiceRecords::new(
+      stype.clone(),
+      Name::try_from_str(name).unwrap(),
+      host.clone(),
+      port,
+      120,
+    );
+    r.add_a(ip4);
+    r
+  };
+  let hs = e
+    .try_register_service(ServiceSpec::new(make("AltS._ipp._tcp.local.", 631)), now)
+    .unwrap();
+  let recs_w = make("AltW._ipp._tcp.local.", 632);
+  let hw = e
+    .try_register_service(ServiceSpec::new(recs_w.clone()), now)
+    .unwrap();
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..10 {
+    if matches!(svc_state(&e, hs), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(hs).unwrap_or(now).max(now);
+    e.handle_service_timeout(hs, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(hs, now, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        hs,
+        now,
+        FamilyAttempt::Accepted { at: now },
+        FamilyAttempt::NoSocket,
+      );
+    }
+  }
+  let t0 = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  // `hs` sends an IPv4-only host QM probe defense at t0 (setting IPv4's 1 s
+  // floor to `t0 + 1000 ms`, while IPv6 has no floor!).
+  let mut hpbuf = [0u8; 512];
+  let mut hpb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut hpbuf, Header::new()).unwrap();
+  hpb
+    .push_question(&host, ResourceType::Any, ResourceClass::In, false)
+    .unwrap();
+  hpb
+    .push_a_authority(&host, 120, Ipv4Addr::new(10, 0, 10, 99))
+    .unwrap();
+  let hplen = hpb.finish().unwrap();
+  for _ in e
+    .handle(t0, Received::new(peer_v4, &hpbuf[..hplen], Provenance::NotFromUs))
+    .unwrap()
+  {}
+  assert!(e.poll_service_transmit(hs, t0, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    hs,
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::GateShut,
+  );
+
+  // 20 ms later (`t20`): W sends an IPv6 goodbye for A -> `hs` has a
+  // cross-family rescue whose IPv4 floor & ceiling is `t0 + 1000 ms` (`t20 + 980 ms`),
+  // while IPv6 is immediately eligible at jittered `t_v6 < t20 + 980 ms`.
+  let t20 = t0
+    .checked_add_duration(core::time::Duration::from_millis(20))
+    .unwrap();
+  let t_confirm_late = t0
+    .checked_add_duration(core::time::Duration::from_millis(1001))
+    .unwrap();
+  let w_v6 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip4],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    hw,
+    WithdrawalSnapshot::announced(recs_w, [EmittedRecords::default(), w_v6]),
+    t20,
+  );
+  let tx_gb = e.poll_withdrawal_transmit(t20, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    t20,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t20 },
+  );
+  let t_v6 = e.poll_service_timeout(hs).unwrap().max(t20);
+  let tx_v6 = e
+    .poll_service_transmit(hs, t_v6, &mut buf)
+    .unwrap()
+    .expect("IPv6 attempt runs first while IPv4 is inside its 1 s floor");
+  assert_eq!(tx_v6.target_families(), [false, true]);
+
+  // Delayed IPv6 miss confirms at `t0 + 1001 ms` (1 ms PAST ceiling `t0 + 1000 ms`):
+  // IPv4 is now eligible and unattempted -> MUST get ONE immediate pass on
+  // `[true, false]` (excluding just-failed IPv6!).
+  let _ = e.note_service_transmit_outcome(
+    hs,
+    t_confirm_late,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::WouldBlock,
+  );
+  assert!(
+    e.service(hs).unwrap().has_pending_rescue(),
+    "delayed IPv6 miss past ceiling must grant eligible unattempted IPv4 one pass"
+  );
+  assert_eq!(e.poll_service_timeout(hs), Some(t_confirm_late));
+  let tx_v4 = e
+    .poll_service_transmit(hs, t_confirm_late, &mut buf)
+    .unwrap()
+    .expect("alternate IPv4 pass must emit immediately");
+  assert_eq!(
+    tx_v4.target_families(),
+    [true, false],
+    "alternate pass must exclude IPv6 which already failed at this instant"
+  );
+
+  // If IPv4 ALSO fails at `t_confirm_late`, rescue retires cleanly with zero spin!
+  let _ = e.note_service_transmit_outcome(
+    hs,
+    t_confirm_late,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::GateShut,
+  );
+  assert!(
+    !e.service(hs).unwrap().has_pending_rescue(),
+    "once both families failed at ceiling, rescue must retire cleanly"
   );
 }
 

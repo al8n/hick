@@ -201,16 +201,25 @@ where
       matches!(v4, FamilyAttempt::NoSocket),
       matches!(v6, FamilyAttempt::NoSocket),
     ];
-    let [ref mut fns4, ref mut fns6] = self.family_has_no_socket;
-    match v4 {
-      FamilyAttempt::NoSocket => *fns4 = true,
-      FamilyAttempt::GateShut => {}
-      _ => *fns4 = false,
-    }
-    match v6 {
-      FamilyAttempt::NoSocket => *fns6 = true,
-      FamilyAttempt::GateShut => {}
-      _ => *fns6 = false,
+    let is_multicast_fanout = matches!(
+      kind,
+      AwaitingConfirm::Probe
+        | AwaitingConfirm::Announcement(_)
+        | AwaitingConfirm::Response(_, _, SendClass::Multicast)
+        | AwaitingConfirm::MetaResponse
+    );
+    if is_multicast_fanout {
+      let [ref mut fns4, ref mut fns6] = self.family_has_no_socket;
+      match v4 {
+        FamilyAttempt::NoSocket => *fns4 = true,
+        FamilyAttempt::GateShut => {}
+        _ => *fns4 = false,
+      }
+      match v6 {
+        FamilyAttempt::NoSocket => *fns6 = true,
+        FamilyAttempt::GateShut => {}
+        _ => *fns6 = false,
+      }
     }
     let mcast_emitted = self.settle_confirm(
       now,
@@ -875,7 +884,7 @@ where
     no_socket: [bool; 2],
     attempted: Option<[bool; 2]>,
   ) {
-    let until = {
+    let (a4, a6, defense_copy) = {
       let Some(ref mut defense) = self.pending_probe_defense else {
         return;
       };
@@ -902,8 +911,54 @@ where
         *f6 = Some(now);
       }
       defense.prefer_v6 = !defense.prefer_v6;
-      defense.until
+      (a4, a6, *defense)
     };
+    let [ns4, ns6] = no_socket;
+    let [f4, f6] = defense_copy.failed_at;
+    let [p4, p6] = defense_copy.per_family;
+    let alt_v4 = !a4
+      && !ns4
+      && f4 != Some(now)
+      && !p4.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p4,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let alt_v6 = !a6
+      && !ns6
+      && f6 != Some(now)
+      && !p6.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p6,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    if alt_v4 || alt_v6 {
+      if let Some(ref mut d) = self.pending_probe_defense {
+        d.due = now;
+        d.prefer_v6 = !alt_v4;
+        if now > d.until {
+          d.until = now;
+        }
+      }
+      return;
+    }
+    let until = defense_copy.until;
     match next_strict_deadline(now, Duration::from_millis(50), until) {
       Some(due) => {
         if let Some(ref mut d) = self.pending_probe_defense {
@@ -1033,7 +1088,7 @@ where
     any_gate_shut: bool,
     attempted: Option<[bool; 2]>,
   ) {
-    let rescue_copy = {
+    let (a4, a6, rescue_copy) = {
       let Some(ref mut rescue) = self.pending_rescue else {
         return;
       };
@@ -1064,8 +1119,24 @@ where
         1 => 2,
         _ => 0,
       };
-      rescue.clone()
+      (a4, a6, rescue.clone())
     };
+    let [ns4, ns6] = no_socket;
+    let [f4, f6] = rescue_copy.failed_at;
+    let alt_v4 =
+      !a4 && !ns4 && f4 != Some(now) && self.rescue_has_ready_on(&rescue_copy, now, [true, false]);
+    let alt_v6 =
+      !a6 && !ns6 && f6 != Some(now) && self.rescue_has_ready_on(&rescue_copy, now, [false, true]);
+    if alt_v4 || alt_v6 {
+      if let Some(ref mut rescue) = self.pending_rescue {
+        rescue.due = now;
+        rescue.bucket_cursor = if alt_v4 { 0 } else { 1 };
+        if now > rescue.until {
+          rescue.until = now;
+        }
+      }
+      return;
+    }
     let until = rescue_copy.until;
     let gate_floor = if any_gate_shut {
       let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
