@@ -810,8 +810,8 @@ fn two_differing_proposals_produce_exactly_one_winner() {
     let b_says = verdict_of(&b, &a);
     for (side, v) in [("a", a_says), ("b", b_says)] {
       assert!(
-        !matches!(v, Verdict::Abandoned(_)),
-        "{what}: side {side} must reach a verdict on a well-formed probe, got {v:?}"
+        matches!(v, Verdict::PeerWins | Verdict::WeHold),
+        "{what}: side {side} must reach a real comparison verdict on a well-formed probe, got {v:?}"
       );
     }
     let winners = usize::from(a_says == Verdict::PeerWins) + usize::from(b_says == Verdict::PeerWins);
@@ -824,10 +824,93 @@ fn two_differing_proposals_produce_exactly_one_winner() {
       );
     } else {
       assert_eq!(
-        winners, 0,
-        "{what}: identical record sets are not a conflict at all — \
+        (a_says, b_says),
+        (Verdict::WeHold, Verdict::WeHold),
+        "{what}: identical record sets are a real comparison that holds on both sides — \
          a={a_says:?}, b={b_says:?}"
       );
     }
   }
+}
+
+/// Regression for #121: `adjudicate` must distinguish a real comparison that we
+/// hold (`Verdict::WeHold`) from a datagram that proposed nothing for our name
+/// (`Verdict::NothingProposed`).
+#[test]
+fn non_proposals_yield_nothing_proposed_distinct_from_we_hold() {
+  const INSTANCE: &str = "myprinter._ipp._tcp.local.";
+
+  fn labels(out: &mut std::vec::Vec<u8>, name: &str) {
+    for label in name.trim_end_matches('.').split('.') {
+      out.push(u8::try_from(label.len()).unwrap());
+      out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+  }
+  fn header(qd: u16, ns: u16) -> std::vec::Vec<u8> {
+    let mut m = std::vec::Vec::new();
+    m.extend_from_slice(&0u16.to_be_bytes());
+    m.extend_from_slice(&0u16.to_be_bytes()); // QR=0
+    m.extend_from_slice(&qd.to_be_bytes());
+    m.extend_from_slice(&0u16.to_be_bytes());
+    m.extend_from_slice(&ns.to_be_bytes());
+    m.extend_from_slice(&0u16.to_be_bytes());
+    m
+  }
+  fn push_question(out: &mut std::vec::Vec<u8>, name: &str) {
+    labels(out, name);
+    out.extend_from_slice(&crate::wire::ResourceType::Any.to_u16().to_be_bytes());
+    out.extend_from_slice(&(0x8000u16 | 1).to_be_bytes());
+  }
+  fn push_a_auth(out: &mut std::vec::Vec<u8>, owner: &str, rclass: u16) {
+    labels(out, owner);
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&rclass.to_be_bytes());
+    out.extend_from_slice(&120u32.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&[10, 0, 0, 1]);
+  }
+
+  let records = ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str(INSTANCE).unwrap(),
+    crate::Name::try_from_str("host.local.").unwrap(),
+    631,
+    120,
+  );
+  let src: core::net::SocketAddr = "192.168.1.200:5353".parse().unwrap();
+  let run = |bytes: &[u8]| {
+    let reader = crate::wire::MessageReader::try_parse(bytes).unwrap();
+    let pp = crate::event::ProbeProposal::new(src, reader, crate::event::DatagramId::new(1));
+    adjudicate(&pp, &records)
+  };
+
+  // (1) Empty Authority Section.
+  let mut empty_auth = header(1, 0);
+  push_question(&mut empty_auth, INSTANCE);
+  assert_eq!(run(&empty_auth), Verdict::NothingProposed);
+
+  // (2) Authority record owned by a different name.
+  let mut other_owner = header(1, 1);
+  push_question(&mut other_owner, INSTANCE);
+  push_a_auth(&mut other_owner, "other._ipp._tcp.local.", 1);
+  assert_eq!(run(&other_owner), Verdict::NothingProposed);
+
+  // (3) Authority record in a non-IN class (CH = 3).
+  let mut other_class = header(1, 1);
+  push_question(&mut other_class, INSTANCE);
+  push_a_auth(&mut other_class, INSTANCE, 3);
+  assert_eq!(run(&other_class), Verdict::NothingProposed);
+
+  // (4) Authority record at our name, but Question Section asks about another name.
+  let mut out_of_scope_q = header(1, 1);
+  push_question(&mut out_of_scope_q, "other._ipp._tcp.local.");
+  push_a_auth(&mut out_of_scope_q, INSTANCE, 1);
+  assert_eq!(run(&out_of_scope_q), Verdict::NothingProposed);
+
+  // (5) Control: valid in-scope A record (sorts before our TXT/SRV) yields WeHold.
+  let mut real_hold = header(1, 1);
+  push_question(&mut real_hold, INSTANCE);
+  push_a_auth(&mut real_hold, INSTANCE, 1);
+  assert_eq!(run(&real_hold), Verdict::WeHold);
 }

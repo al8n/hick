@@ -37,9 +37,15 @@ pub(crate) enum Verdict {
   /// The peer's proposed list sorts later: "the host with the lexicographically
   /// later record set" wins, and this round is lost.
   PeerWins,
-  /// Ours sorts later, or the two lists are identical — §8.2.1's "there is, in
-  /// fact, no conflict". Either way the probe sequence continues unchanged.
+  /// At least one in-scope peer record was compared, and ours sorts later or
+  /// the two lists are identical — §8.2.1's "there is, in fact, no conflict".
+  /// Either way the probe sequence continues unchanged.
   WeHold,
+  /// No in-scope peer record was proposed for our name (empty Authority Section
+  /// or every readable record belonged to another owner, class, or question
+  /// scope). Kept distinct from [`Self::WeHold`] so callers and tests never
+  /// conflate a won/tied comparison with a vacuous fold that compared nothing.
+  NothingProposed,
   /// The Authority Section is not a list §8.2.1 can sort, so it yields NO
   /// verdict at all. Never a silent skip of the offending record: dropping one
   /// shortens the peer's list, and §8.2.1 resolves a shortened list in EITHER
@@ -177,6 +183,9 @@ fn fold(
         fold.offer(elem);
       }
     }
+  }
+  if fold.count == 0 {
+    return Ok(Verdict::NothingProposed);
   }
   Ok(if fold.peer_wins(&ours) {
     Verdict::PeerWins

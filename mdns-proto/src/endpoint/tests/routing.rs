@@ -2241,15 +2241,24 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     });
     let reaches_a_verdict = matches!(
       verdict,
-      Some(v) if !matches!(v, crate::service::proposal::Verdict::Abandoned(_))
+      Some(
+        crate::service::proposal::Verdict::PeerWins | crate::service::proposal::Verdict::WeHold
+      )
     );
 
     assert!(
-      !(proposes_for_us && reaches_a_verdict) || routed,
-      "{what}: this datagram proposes something at our name and the fold reaches \
-       {verdict:?} over it, so a ProbeProposal MUST have been routed — routing \
-       must OVER-approximate verdicts, never under-approximate them"
+      !reaches_a_verdict || routed,
+      "{what}: the fold reached {verdict:?} over this datagram, so a \
+       ProbeProposal MUST have been routed — routing must OVER-approximate \
+       verdicts, never under-approximate them"
     );
+    if !proposes_for_us {
+      assert!(
+        !reaches_a_verdict,
+        "{what}: a datagram proposing nothing for us must not reach a comparison \
+         verdict (got {verdict:?})"
+      );
+    }
   }
 }
 
