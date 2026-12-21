@@ -6353,9 +6353,10 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let inst = Name::try_from_str("RaceRepl._ipp._tcp.local.").unwrap();
   let host = Name::try_from_str("race.local.").unwrap();
-  let recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_txt_segment(std::vec![b'r'; 220]);
 
-  let v4_only = EmittedRecords::new(
+  let both = EmittedRecords::new(
     true,
     true,
     true,
@@ -6365,31 +6366,68 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
     true,
   );
   e.enqueue_rename_withdrawal(
-    RenameGoodbyeHandoff::announced(recs.clone(), [v4_only, EmittedRecords::default()]),
+    RenameGoodbyeHandoff::announced(recs.clone(), [both.clone(), both]),
     now,
     false,
   );
   let repl = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
-  // 1. Poll the detached IPv4 goodbye BEFORE the replacement confirms.
+  // Drive replacement to Established on IPv6 ONLY so `lifecycle_deadline` is
+  // ~96 s away while detached IPv4 goodbye debt remains owed.
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..10 {
+    if matches!(svc_state(&e, repl), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(repl).unwrap_or(now).max(now);
+    e.handle_service_timeout(repl, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(repl, now, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        repl,
+        now,
+        FamilyAttempt::NoSocket,
+        FamilyAttempt::Accepted { at: now },
+      );
+    }
+  }
+  assert!(matches!(svc_state(&e, repl), crate::ServiceState::Established));
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([super::super::WITHDRAWAL_SENDS, 0])
+  );
+
+  // 1. Poll the detached IPv4 goodbye BEFORE the replacement answers on IPv4.
   let mut gb_buf = std::vec![0u8; 1500];
   let tx_gb = e.poll_withdrawal_transmit(now, &mut gb_buf).unwrap();
   let gb_token = tx_gb.token();
   let gb_len = tx_gb.len();
 
-  // 2. Intervening replacement confirms on IPv4, reclaiming and REMOVING the
-  // detached withdrawal item completely.
-  let mut buf = std::vec![0u8; 4096];
-  let repl_sent_at = now
-    .checked_add_duration(core::time::Duration::from_millis(5))
-    .unwrap();
+  // 2. Intervening replacement answers a multicast query on IPv4, reclaiming
+  // and REMOVING the detached withdrawal item completely.
+  {
+    use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
+    let mut qbuf = [0u8; 256];
+    let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+    qb.push_question(&inst, ResourceType::Any, ResourceClass::In, false)
+      .unwrap();
+    let qlen = qb.finish().unwrap();
+    for _ in e
+      .handle(
+        now,
+        Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+      )
+      .unwrap()
+    {}
+  }
+  let repl_sent_at = e.poll_service_timeout(repl).unwrap().max(now);
   now = repl_sent_at;
   e.handle_service_timeout(repl, now).unwrap();
-  let tx_ann = e.poll_service_transmit(repl, now, &mut buf).unwrap().unwrap();
+  let tx_resp = e.poll_service_transmit(repl, now, &mut buf).unwrap().unwrap();
   let _ = v4_peer
     .handle(
       now,
-      Received::new(peer_src_v4, &buf[..tx_ann.size()], Provenance::NotFromUs),
+      Received::new(peer_src_v4, &buf[..tx_resp.size()], Provenance::NotFromUs),
     )
     .unwrap();
   let _ = e.note_service_transmit_outcome(
@@ -6405,9 +6443,10 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
   );
 
   // 3. The already-encoded IPv4 goodbye now lands on the wire and is confirmed
-  // 10 ms later (clamping v4_peer to expire at `now + 1000 ms`).
+  // 150 ms later (clamping v4_peer to expire at `now + 1000 ms`, leaving a
+  // 100 ms margin past `repl_sent_at + 1000 ms` for a split-packet retry).
   now = now
-    .checked_add_duration(core::time::Duration::from_millis(10))
+    .checked_add_duration(core::time::Duration::from_millis(150))
     .unwrap();
   let _ = v4_peer
     .handle(
@@ -6422,38 +6461,43 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
     FamilyAttempt::NoSocket,
   );
 
-  // 4. Replacement schedules rescue. On the first attempt IPv4 is GateShut
-  // while IPv6 accepts -> `must_deliver_on[v4]` keeps IPv4 owed until
-  // `repl_sent_at + 1000 ms` (strictly before `now + 1000 ms` expiry!).
-  let first_due = e
-    .poll_service_timeout(repl)
-    .expect("intervening reclaim race must still schedule rescue");
-  assert!(e.poll_service_transmit(repl, first_due, &mut buf).unwrap().is_some());
-  let _ = e.note_service_transmit_outcome(
-    repl,
-    first_due,
-    FamilyAttempt::GateShut,
-    FamilyAttempt::Accepted { at: first_due },
-  );
+  // 4. Because ONLY IPv4 owes rescue (`per_family[0]`), scheduling paces
+  // directly to `repl_sent_at + 1000 ms` (respecting §6's 1-second gap on IPv4
+  // while still landing strictly before `now + 1000 ms` expiry!).
   let v4_due = e
     .poll_service_timeout(repl)
-    .expect("GateShut on clobbered IPv4 family must schedule §6 floor follow-up");
+    .expect("intervening reclaim race must schedule IPv4 §6 floor follow-up");
   let expected_floor = repl_sent_at
     .checked_add_duration(core::time::Duration::from_secs(1))
     .unwrap();
   assert_eq!(v4_due, expected_floor);
 
-  // 5. At `expected_floor`, IPv4 delivers and rescues `v4_peer` before clamp!
-  let tx_v4_rescue = e
-    .poll_service_transmit(repl, v4_due, &mut buf)
+  // 5. Split-packet tight-buffer check on IPv4: measure positives-only buffer
+  // so IPv4 rescue emits PTR/SRV/TXT while rolling back NSEC. Confirm on IPv4
+  // -> positives clear from `per_family[0]` while NSEC STAYS owed on IPv4!
+  let (pos_len, _) = crate::service::respond::write_rescue(
+    e.service(repl).unwrap().records(),
+    &mut buf,
+    true,
+    true,
+    true,
+    &[],
+    &[],
+    &[],
+    false,
+  )
+  .unwrap();
+  let mut tight = std::vec![0u8; pos_len];
+  let tx_v4_pos = e
+    .poll_service_transmit(repl, v4_due, &mut tight)
     .unwrap()
-    .expect("IPv4 rescue must emit at §6 floor");
+    .expect("IPv4 positives must emit into tight buffer");
   let _ = v4_peer
     .handle(
       v4_due,
       Received::new(
         peer_src_v4,
-        &buf[..tx_v4_rescue.size()],
+        &tight[..tx_v4_pos.size()],
         Provenance::NotFromUs,
       ),
     )
@@ -6464,8 +6508,62 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
     FamilyAttempt::Accepted { at: v4_due },
     FamilyAttempt::NoSocket,
   );
+  assert!(
+    e.service(repl).unwrap().has_pending_rescue(),
+    "omitted NSEC must remain owed on IPv4 after IPv4 delivered positives only"
+  );
 
-  let after = v4_due
+  // 6. On the standalone NSEC follow-up, IPv4 transiently returns WouldBlock
+  // while IPv6 accepts: IPv6 delivery MUST NOT clear IPv4's NSEC obligation!
+  assert!(
+    e.poll_service_transmit(repl, v4_due, &mut tight)
+      .unwrap()
+      .is_some()
+  );
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    v4_due,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::Accepted { at: v4_due },
+  );
+  assert!(
+    e.service(repl).unwrap().has_pending_rescue(),
+    "IPv6-only delivery of standalone NSEC must NOT drop IPv4's NSEC obligation"
+  );
+
+  // 7. At the retry deadline (still before `now + 1000 ms` expiry), IPv4
+  // accepts the standalone NSEC follow-up, clearing the obligation and keeping
+  // both SRV and NSEC alive in `v4_peer`.
+  let retry_due = e
+    .poll_service_timeout(repl)
+    .expect("IPv4 NSEC follow-up retry must be scheduled strictly past v4_due");
+  assert!(retry_due > v4_due);
+  let tx_v4_nsec = e
+    .poll_service_transmit(repl, retry_due, &mut tight)
+    .unwrap()
+    .expect("standalone NSEC retry must fit in tight buffer");
+  let _ = v4_peer
+    .handle(
+      retry_due,
+      Received::new(
+        peer_src_v4,
+        &tight[..tx_v4_nsec.size()],
+        Provenance::NotFromUs,
+      ),
+    )
+    .unwrap();
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    retry_due,
+    FamilyAttempt::Accepted { at: retry_due },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    !e.service(repl).unwrap().has_pending_rescue(),
+    "IPv4 NSEC confirmation must complete the split-packet rescue"
+  );
+
+  let after = retry_due
     .checked_add_duration(core::time::Duration::from_secs(2))
     .unwrap();
   v4_peer.cache.sweep_expired(after);
@@ -6473,7 +6571,13 @@ fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
     v4_peer
       .cache
       .contains(&inst, ResourceType::Srv, ResourceClass::In),
-    "IPv4 peer must keep live replacement after same-family goodbye race"
+    "IPv4 peer must keep live replacement SRV after same-family goodbye race"
+  );
+  assert!(
+    v4_peer
+      .cache
+      .contains(&inst, ResourceType::Nsec, ResourceClass::In),
+    "IPv4 peer must keep live replacement NSEC after split-packet IPv4 follow-up"
   );
 }
 

@@ -425,15 +425,61 @@ cfg_heap! {
 
 cfg_heap! {
   /// Pending RFC 6762 §10.1 goodbye rescue reassertion scheduled on this live
-  /// service. Tracks the exact records still needing reassertion, optional
-  /// per-family delivery obligations for same-family races, the paced emission
-  /// instant, and the hard upper bound of the rescue window.
+  /// service. Splits obligations into records that must reach AT LEAST ONE
+  /// transport (`any_family`, for cross-family dual-stack shared-cache rescue)
+  /// and records that must reach a SPECIFIC transport (`per_family: [v4, v6]`,
+  /// for same-family races), so split-packet or partial emissions only clear
+  /// the exact records confirmed on the required transport.
   #[derive(Debug, Clone)]
   struct PendingRescue<I> {
-    records: RescueRecords,
-    must_deliver_on: [bool; 2],
+    any_family: RescueRecords,
+    per_family: [RescueRecords; 2],
     due: I,
     until: I,
+  }
+
+  impl<I> PendingRescue<I> {
+    fn is_empty(&self) -> bool {
+      let [ref p4, ref p6] = self.per_family;
+      self.any_family.is_empty() && p4.is_empty() && p6.is_empty()
+    }
+
+    fn union_records(&self) -> RescueRecords {
+      let [ref p4, ref p6] = self.per_family;
+      let mut out = self.any_family.clone();
+      out.merge(p4.clone());
+      out.merge(p6.clone());
+      out
+    }
+
+    fn subtract(
+      &mut self,
+      records: &ServiceRecords,
+      emitted: &respond::EmittedRecords,
+      delivered_on: [bool; 2],
+      no_socket: [bool; 2],
+    ) -> bool {
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let mut shrank = false;
+      if d4 || d6 {
+        shrank |= self.any_family.subtract_emitted(records, emitted);
+      }
+      let [p4, p6] = &mut self.per_family;
+      if ns4 && !p4.is_empty() {
+        *p4 = RescueRecords::default();
+        shrank = true;
+      } else if d4 {
+        shrank |= p4.subtract_emitted(records, emitted);
+      }
+      if ns6 && !p6.is_empty() {
+        *p6 = RescueRecords::default();
+        shrank = true;
+      } else if d6 {
+        shrank |= p6.subtract_emitted(records, emitted);
+      }
+      shrank
+    }
   }
 
   /// Advance strictly past `now` by `gap`, clamped to `ceiling`, or fall back
@@ -1254,96 +1300,80 @@ where
     self.pending_rescue.is_some()
   }
 
-  /// Whether this service's multicast PTR emission is still unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast PTR
+  /// emission is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_ptr(&self, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_ptr(&self, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_ptr(now, ttl)
+    self.mcast_freshness.unexpired_ptr_by_family(now, ttl)
   }
 
-  /// Whether this service's multicast SRV emission is still unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast SRV
+  /// emission is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_srv(&self, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_srv(&self, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_srv(now, ttl)
+    self.mcast_freshness.unexpired_srv_by_family(now, ttl)
   }
 
-  /// Whether this service's multicast TXT emission is still unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast TXT
+  /// emission is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_txt(&self, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_txt(&self, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_txt(now, ttl)
+    self.mcast_freshness.unexpired_txt_by_family(now, ttl)
   }
 
-  /// Whether this service's multicast NSEC emission is still unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast NSEC
+  /// emission is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_nsec(&self, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_nsec(&self, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_nsec(now, ttl)
+    self.mcast_freshness.unexpired_nsec_by_family(now, ttl)
   }
 
-  /// Whether this service's multicast subtype PTR emission for `sub` is still
-  /// unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast subtype PTR
+  /// emission for `sub` is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_subtype(&self, sub: &crate::Name, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_subtype(&self, sub: &crate::Name, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
     self
       .mcast_freshness
-      .unexpired_subtype(self.records.subtype_names(), sub, now, ttl)
+      .unexpired_subtype_by_family(self.records.subtype_names(), sub, now, ttl)
   }
 
-  /// Whether this service's multicast host A emission for `ip` is still
-  /// unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast host A
+  /// emission for `ip` is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_a(&self, ip: core::net::Ipv4Addr, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_a(&self, ip: core::net::Ipv4Addr, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_a(ip, now, ttl)
+    self.mcast_freshness.unexpired_a_by_family(ip, now, ttl)
   }
 
-  /// Whether this service's multicast host AAAA emission for `ip` is still
-  /// unexpired at `now`.
+  /// Per-family mask `[v4, v6]` of whether this service's multicast host AAAA
+  /// emission for `ip` is still unexpired at `now`.
   #[inline]
-  pub(crate) fn has_unexpired_multicast_aaaa(&self, ip: core::net::Ipv6Addr, now: I) -> bool {
+  pub(crate) fn unexpired_multicast_aaaa(&self, ip: core::net::Ipv6Addr, now: I) -> [bool; 2] {
     let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    self.mcast_freshness.unexpired_aaaa(ip, now, ttl)
+    self.mcast_freshness.unexpired_aaaa_by_family(ip, now, ttl)
   }
 
-  /// Per-family mask `[v4, v6]` of whether this service has unexpired multicast
-  /// exposure for any record listed in `need` at `now`.
-  #[inline]
-  pub(crate) fn has_unexpired_multicast_for_need(&self, need: &RescueRecords, now: I) -> [bool; 2] {
-    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
-    let [t4, t6] = self.mcast_freshness.last_sent_for_need(need);
-    let fresh = |ts: Option<I>| {
-      ts.is_some_and(|at| {
-        now
-          .checked_duration_since(at)
-          .is_some_and(|age| age < ttl)
-      })
-    };
-    [fresh(t4), fresh(t6)]
-  }
-
-  /// Schedule a targeted, RFC 6762 §6-paced multicast rescue reassertion for
-  /// `need` within RFC 6762 §10.1's 1-second goodbye rescue window.
+  /// Schedule a targeted, RFC 6762 §6-paced multicast rescue reassertion within
+  /// RFC 6762 §10.1's 1-second goodbye rescue window.
   ///
-  /// `must_deliver_on` marks any transport family `[v4, v6]` where a same-family
-  /// goodbye raced with an unexpired multicast emission on that family, so a
-  /// rescue delivered only on the opposite family while that family was
-  /// `GateShut` still follows up once the family's 1-second gap elapses.
-  ///
-  /// Only the specific affected records in `need` are emitted, coalesced across
-  /// repeated goodbye rounds and paced against each record's last confirmed
-  /// multicast emission so consecutive multicasts obey RFC 6762 §6's 1-second
-  /// per-interface floor while rescuing dual-stack shared-cache peers before
-  /// the 1-second clamp expires.
+  /// `any_need` lists records needing reassertion on at least one transport
+  /// (cross-family dual-stack shared-cache rescue), while `per_family_need`
+  /// (`[v4, v6]`) lists records that must reach that specific transport
+  /// (same-family goodbye races). Each obligation clears independently only
+  /// when the exact records are confirmed emitted on a qualifying transport.
   pub(crate) fn schedule_goodbye_rescue(
     &mut self,
     now: I,
-    need: RescueRecords,
-    must_deliver_on: [bool; 2],
+    any_need: RescueRecords,
+    per_family_need: [RescueRecords; 2],
   ) {
-    if need.is_empty()
+    let [pf_v4, pf_v6] = per_family_need;
+    if (any_need.is_empty() && pf_v4.is_empty() && pf_v6.is_empty())
       || !matches!(
         self.state,
         ServiceState::Announcing(_) | ServiceState::Established
@@ -1351,19 +1381,32 @@ where
     {
       return;
     }
-    let (mut records, prev_must, existing_due, existing_until) = match self.pending_rescue.take() {
-      Some(prev) => (
-        prev.records,
-        prev.must_deliver_on,
-        Some(prev.due),
-        Some(prev.until),
-      ),
-      None => (RescueRecords::default(), [false, false], None, None),
+    let (mut any_family, mut per_family, existing_due, existing_until) =
+      match self.pending_rescue.take() {
+        Some(prev) => (
+          prev.any_family,
+          prev.per_family,
+          Some(prev.due),
+          Some(prev.until),
+        ),
+        None => (
+          RescueRecords::default(),
+          [RescueRecords::default(), RescueRecords::default()],
+          None,
+          None,
+        ),
+      };
+    any_family.merge(any_need);
+    let [p4, p6] = &mut per_family;
+    p4.merge(pf_v4);
+    p6.merge(pf_v6);
+
+    let union = {
+      let mut u = any_family.clone();
+      u.merge(p4.clone());
+      u.merge(p6.clone());
+      u
     };
-    records.merge(need);
-    let [pm4, pm6] = prev_must;
-    let [nm4, nm6] = must_deliver_on;
-    let merged_must = [pm4 || nm4, pm6 || nm6];
 
     use rand_core::Rng as _;
     let jitter_ms = 20u32.saturating_add(self.rng.next_u32() % 101); // [20, 120]
@@ -1373,7 +1416,7 @@ where
     let clamp_margin = now
       .checked_add_duration(Duration::from_millis(950))
       .unwrap_or(now);
-    let [last_v4, last_v6] = self.mcast_freshness.last_sent_for_need(&records);
+    let [last_v4, last_v6] = self.mcast_freshness.last_sent_for_need(&union);
     let floor_v4 = last_v4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
     let floor_v6 = last_v6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
     let max_floor = match (floor_v4, floor_v6) {
@@ -1384,23 +1427,38 @@ where
       (Some(a), Some(b)) => Some(a.min(b)),
       _ => None,
     };
-    let due = match max_floor {
-      None => jittered,
-      Some(f) if f <= jittered => jittered,
-      Some(f) if f <= clamp_margin => f,
-      Some(_) => match min_floor {
-        Some(earliest) if earliest > jittered => earliest,
-        _ => jittered,
-      },
+
+    let only_v4 = any_family.is_empty() && p6.is_empty() && !p4.is_empty();
+    let only_v6 = any_family.is_empty() && p4.is_empty() && !p6.is_empty();
+    let due = if only_v4 {
+      floor_v4.map_or(jittered, |f| f.max(jittered))
+    } else if only_v6 {
+      floor_v6.map_or(jittered, |f| f.max(jittered))
+    } else {
+      match max_floor {
+        None => jittered,
+        Some(f) if f <= jittered => jittered,
+        Some(f) if f <= clamp_margin => f,
+        Some(_) => match min_floor {
+          Some(earliest) if earliest > jittered => earliest,
+          _ => jittered,
+        },
+      }
+    };
+    let pace_floor = if only_v4 {
+      floor_v4
+    } else if only_v6 {
+      floor_v6
+    } else {
+      max_floor
     };
     let merged_due = match existing_due {
-      Some(prev) if prev <= due && max_floor.is_none_or(|f| prev >= f) => prev,
+      Some(prev) if prev <= due && pace_floor.is_none_or(|f| prev >= f) => prev,
       _ => due,
     };
-    let base_until = clamp_margin;
-    let until = match max_floor {
-      Some(f) => base_until.max(f),
-      None => base_until,
+    let until = match pace_floor {
+      Some(f) => clamp_margin.max(f),
+      None => clamp_margin,
     }
     .max(merged_due);
     let merged_until = match existing_until {
@@ -1408,8 +1466,8 @@ where
       _ => until,
     };
     self.pending_rescue = Some(PendingRescue {
-      records,
-      must_deliver_on: merged_must,
+      any_family,
+      per_family,
       due: merged_due,
       until: merged_until,
     });
@@ -3292,19 +3350,20 @@ where
       && let Some(ref rescue) = self.pending_rescue
       && now >= rescue.due
     {
-      if rescue.records.is_empty() {
+      if rescue.is_empty() {
         self.pending_rescue = None;
       } else {
+        let union = rescue.union_records();
         let (n, emitted) = respond::write_rescue(
           &self.records,
           buf,
-          rescue.records.ptr,
-          rescue.records.srv,
-          rescue.records.txt,
-          &rescue.records.subtypes,
-          &rescue.records.a,
-          &rescue.records.aaaa,
-          rescue.records.nsec,
+          union.ptr,
+          union.srv,
+          union.txt,
+          &union.subtypes,
+          &union.a,
+          &union.aaaa,
+          union.nsec,
         )
         .map_err(|_| {
           TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
@@ -3317,8 +3376,8 @@ where
         // positive rescue carries no record from the positive datagram, so it
         // uses a zero driver gap whenever NSEC itself was not multicast within
         // the last second.
-        let min_gap = if rescue.records.is_nsec_only() {
-          let [n4, n6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
+        let min_gap = if union.is_nsec_only() {
+          let [n4, n6] = self.mcast_freshness.last_sent_for_need(&union);
           let recent = |ts: Option<I>| {
             ts.is_some_and(|at| {
               now

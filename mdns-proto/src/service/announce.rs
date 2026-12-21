@@ -355,20 +355,9 @@ where
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
         self.mcast_freshness.record(&emitted, accepted_at);
         if let Some(ref mut rescue) = self.pending_rescue {
-          let [d4, d6] = delivery.delivered_on();
-          let [ns4, ns6] = no_socket;
-          let [m4, m6] = &mut rescue.must_deliver_on;
-          if d4 || ns4 {
-            *m4 = false;
-          }
-          if d6 || ns6 {
-            *m6 = false;
-          }
-          if rescue.must_deliver_on == [false, false] {
-            rescue.records.subtract_emitted(&self.records, &emitted);
-            if rescue.records.is_empty() {
-              self.pending_rescue = None;
-            }
+          let _ = rescue.subtract(&self.records, &emitted, delivery.delivered_on(), no_socket);
+          if rescue.is_empty() {
+            self.pending_rescue = None;
           }
         }
         // …and this generation has now claimed the name, which is what the
@@ -503,50 +492,45 @@ where
           if matches!(class, SendClass::Multicast) {
             self.mcast_freshness.record(&emitted, accepted_at);
             if let Some(ref mut rescue) = self.pending_rescue {
-              let [d4, d6] = delivery.delivered_on();
-              let [ns4, ns6] = no_socket;
-              let [m4, m6] = &mut rescue.must_deliver_on;
-              if d4 || ns4 {
-                *m4 = false;
-              }
-              if d6 || ns6 {
-                *m6 = false;
-              }
-              let still_owes_family = rescue.must_deliver_on != [false, false];
-              let shrank = if !still_owes_family {
-                rescue.records.subtract_emitted(&self.records, &emitted)
-              } else {
-                false
-              };
-              if rescue.records.is_empty() {
+              let shrank =
+                rescue.subtract(&self.records, &emitted, delivery.delivered_on(), no_socket);
+              if rescue.is_empty() {
                 self.pending_rescue = None;
               } else if was_rescue {
-                // Record-aware settlement: if a tight buffer emitted positive
-                // records while rolling back NSEC, keep `rescue` alive for a
-                // compact follow-up (at `now` when `rescue` strictly shrank and
-                // remaining records are not §6-blocked; otherwise strictly
+                // Record-aware per-family settlement: if a tight buffer emitted
+                // positive records while rolling back NSEC, `rescue` still holds
+                // the exact omitted records per required transport and schedules
+                // a compact follow-up (at `now` when `rescue` strictly shrank
+                // and remaining records are not §6-blocked; otherwise strictly
                 // advancing past `now` up to `rescue.until`).
-                let [f4, f6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
-                let floor_v4 = f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-                let floor_v6 = f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-                let max_floor = match (floor_v4, floor_v6) {
-                  (Some(a), Some(b)) => Some(a.max(b)),
-                  (a, b) => a.or(b),
+                let union = rescue.union_records();
+                let [f4, f6] = self.mcast_freshness.last_sent_for_need(&union);
+                let floor_v4 =
+                  f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+                let floor_v6 =
+                  f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+                let [ref p4, ref p6] = rescue.per_family;
+                let target_floor = if rescue.any_family.is_empty() {
+                  let fv4 = (!p4.is_empty()).then_some(floor_v4).flatten();
+                  let fv6 = (!p6.is_empty()).then_some(floor_v6).flatten();
+                  match (fv4, fv6) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                  }
+                } else {
+                  match (floor_v4, floor_v6) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                  }
                 };
-                if shrank && max_floor.is_none_or(|f| f <= now) {
+                if shrank && target_floor.is_none_or(|f| f <= now) {
                   rescue.due = now;
                 } else {
-                  let min_step = if still_owes_family {
-                    let [om4, om6] = rescue.must_deliver_on;
-                    let target_floor = match (om4.then_some(floor_v4).flatten(), om6.then_some(floor_v6).flatten()) {
-                      (Some(a), Some(b)) => Some(a.min(b)),
-                      (a, b) => a.or(b),
-                    };
-                    target_floor.filter(|&f| f > now && f <= rescue.until)
-                  } else {
-                    max_floor.filter(|&f| f > now && f <= rescue.until)
-                  }
-                  .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
+                  let min_step = target_floor
+                    .filter(|&f| f > now && f <= rescue.until)
+                    .or_else(|| {
+                      next_strict_deadline(now, Duration::from_millis(100), rescue.until)
+                    });
                   match min_step {
                     Some(next_due) => rescue.due = next_due,
                     None => self.pending_rescue = None,
@@ -564,27 +548,40 @@ where
           // `now` up to `rescue.until` (respecting a §6 gate floor when a
           // family reported `GateShut`) so coarse clocks can never spin at a
           // fixed `now`.
-          let gate_floor = if any_gate_shut {
-            let [f4, f6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
-            let floor_v4 = f4
-              .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
-              .filter(|&f| f > now);
-            let floor_v6 = f6
-              .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
-              .filter(|&f| f > now);
-            match (floor_v4, floor_v6) {
-              (Some(a), Some(b)) => Some(a.min(b)),
-              (a, b) => a.or(b),
-            }
-            .filter(|&f| f <= rescue.until)
+          let [ns4, ns6] = no_socket;
+          let [p4, p6] = &mut rescue.per_family;
+          if ns4 {
+            *p4 = RescueRecords::default();
+          }
+          if ns6 {
+            *p6 = RescueRecords::default();
+          }
+          if rescue.is_empty() {
+            self.pending_rescue = None;
           } else {
-            None
-          };
-          let next_due = gate_floor
-            .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
-          match next_due {
-            Some(due) => rescue.due = due,
-            None => self.pending_rescue = None,
+            let union = rescue.union_records();
+            let gate_floor = if any_gate_shut {
+              let [f4, f6] = self.mcast_freshness.last_sent_for_need(&union);
+              let floor_v4 = f4
+                .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+                .filter(|&f| f > now);
+              let floor_v6 = f6
+                .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+                .filter(|&f| f > now);
+              match (floor_v4, floor_v6) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+              }
+              .filter(|&f| f <= rescue.until)
+            } else {
+              None
+            };
+            let next_due = gate_floor
+              .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
+            match next_due {
+              Some(due) => rescue.due = due,
+              None => self.pending_rescue = None,
+            }
           }
         }
       }

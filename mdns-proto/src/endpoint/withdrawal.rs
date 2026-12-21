@@ -1059,22 +1059,6 @@ where
     /// the TTL=0 goodbye.
     ///
     /// No-op for an unknown token.
-    fn record_outstanding_withdrawal_offer(
-      &mut self,
-      token: WithdrawalToken,
-      offer: OutstandingWithdrawalOffer<I>,
-    ) {
-      if let Some((_, slot)) = self
-        .outstanding_withdrawal_offers
-        .iter_mut()
-        .find(|(t, _)| *t == token)
-      {
-        *slot = offer;
-      } else {
-        self.outstanding_withdrawal_offers.push((token, offer));
-      }
-    }
-
     pub fn note_withdrawal_result(
       &mut self,
       token: WithdrawalToken,
@@ -1157,23 +1141,33 @@ where
       }
     }
 
+    fn record_outstanding_withdrawal_offer(
+      &mut self,
+      token: WithdrawalToken,
+      offer: OutstandingWithdrawalOffer<I>,
+    ) {
+      if let Some((_, slot)) = self
+        .outstanding_withdrawal_offers
+        .iter_mut()
+        .find(|(t, _)| *t == token)
+      {
+        *slot = offer;
+      } else {
+        self.outstanding_withdrawal_offers.push((token, offer));
+      }
+    }
+
     /// Schedule targeted, RFC 6762 §6-paced §10.1 goodbye rescue reassertions
     /// for any live route holding unexpired multicast exposure of an identical
     /// record that `offer` just transmitted with TTL=0.
     ///
-    /// Covers both:
-    /// - cross-family withdrawals (a live sibling or replacement advertised the
-    ///   identical record on the opposite transport family, and a dual-stack
-    ///   shared-cache peer would expire it in 1 second); and
-    /// - intervening-reclaim races (a replacement confirmed an identical record
-    ///   between `poll_withdrawal_transmit` and `note_withdrawal_result`,
-    ///   clearing or deleting the `WithdrawalItem` before the already-encoded
-    ///   TTL=0 packet went on the wire).
-    ///
-    /// Host-address rescues pick at most ONE live sibling per address so
-    /// multiple services sharing one host do not amplify duplicate packets, and
-    /// expired exposure (e.g. `with_re_announce(false)` past TTL) schedules no
-    /// unsolicited reassertion.
+    /// Records whose unexpired exposure sits on the OPPOSITE transport from the
+    /// goodbye enter the `any_family` bucket (rescuing dual-stack shared-cache
+    /// peers), while records whose unexpired exposure sits on the SAME
+    /// transport as the goodbye (intervening-reclaim race between
+    /// `poll_withdrawal_transmit` and `note_withdrawal_result`) enter that
+    /// transport's `per_family` bucket so each record is cleared only once
+    /// confirmed on that transport.
     fn schedule_goodbye_rescues_for_offer(
       &mut self,
       offer: &OutstandingWithdrawalOffer<I>,
@@ -1181,6 +1175,14 @@ where
       now: I,
     ) {
       let [sent_v4, sent_v6] = sent_on;
+      let classify = |fresh: [bool; 2]| -> (bool, bool, bool) {
+        let [f4, f6] = fresh;
+        let need_v4 = sent_v4 && f4;
+        let need_v6 = sent_v6 && f6;
+        let need_any = (sent_v4 && f6 && !f4) || (sent_v6 && f4 && !f6);
+        (need_any, need_v4, need_v6)
+      };
+
       match offer.route {
         Some(handle) => {
           if offer.lane != WithdrawalLane::Primary {
@@ -1190,58 +1192,88 @@ where
             // Prefer a live sibling that already has a pending rescue so
             // multiple addresses on one shared host coalesce into one packet.
             let mut chosen_key = None;
+            let mut chosen_flags = (false, false, false);
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle
                 || !r.host().same_owner(offer.records.host())
-                || !r.proto.has_unexpired_multicast_a(*ip, now)
               {
+                continue;
+              }
+              let flags = classify(r.proto.unexpired_multicast_a(*ip, now));
+              if !flags.0 && !flags.1 && !flags.2 {
                 continue;
               }
               if r.proto.has_pending_rescue() {
                 chosen_key = Some(key);
+                chosen_flags = flags;
                 break;
               }
               if chosen_key.is_none() {
                 chosen_key = Some(key);
+                chosen_flags = flags;
               }
             }
             if let Some(key) = chosen_key
               && let Some(r) = self.services.get_mut(key)
             {
-              let [adv4, adv6] = r.advertised_a();
-              let must = [sent_v4 && adv4.contains(ip), sent_v6 && adv6.contains(ip)];
-              let mut need = crate::service::RescueRecords::default();
-              need.a.push(*ip);
-              r.proto.schedule_goodbye_rescue(now, need, must);
+              let (need_any, need_v4, need_v6) = chosen_flags;
+              let mut any_rec = crate::service::RescueRecords::default();
+              let mut v4_rec = crate::service::RescueRecords::default();
+              let mut v6_rec = crate::service::RescueRecords::default();
+              if need_any {
+                any_rec.a.push(*ip);
+              }
+              if need_v4 {
+                v4_rec.a.push(*ip);
+              }
+              if need_v6 {
+                v6_rec.a.push(*ip);
+              }
+              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
             }
           }
           for ip in &offer.retracted_aaaa {
             let mut chosen_key = None;
+            let mut chosen_flags = (false, false, false);
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle
                 || !r.host().same_owner(offer.records.host())
-                || !r.proto.has_unexpired_multicast_aaaa(*ip, now)
               {
+                continue;
+              }
+              let flags = classify(r.proto.unexpired_multicast_aaaa(*ip, now));
+              if !flags.0 && !flags.1 && !flags.2 {
                 continue;
               }
               if r.proto.has_pending_rescue() {
                 chosen_key = Some(key);
+                chosen_flags = flags;
                 break;
               }
               if chosen_key.is_none() {
                 chosen_key = Some(key);
+                chosen_flags = flags;
               }
             }
             if let Some(key) = chosen_key
               && let Some(r) = self.services.get_mut(key)
             {
-              let [adv4, adv6] = r.advertised_aaaa();
-              let must = [sent_v4 && adv4.contains(ip), sent_v6 && adv6.contains(ip)];
-              let mut need = crate::service::RescueRecords::default();
-              need.aaaa.push(*ip);
-              r.proto.schedule_goodbye_rescue(now, need, must);
+              let (need_any, need_v4, need_v6) = chosen_flags;
+              let mut any_rec = crate::service::RescueRecords::default();
+              let mut v4_rec = crate::service::RescueRecords::default();
+              let mut v6_rec = crate::service::RescueRecords::default();
+              if need_any {
+                any_rec.aaaa.push(*ip);
+              }
+              if need_v4 {
+                v4_rec.aaaa.push(*ip);
+              }
+              if need_v6 {
+                v6_rec.aaaa.push(*ip);
+              }
+              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
             }
           }
         }
@@ -1250,64 +1282,74 @@ where
             if r.withdrawing || !r.name().same_owner(offer.records.instance()) {
               continue;
             }
-            let (need, must) = {
+            let (any_rec, v4_rec, v6_rec) = {
               let repl_rec = r.proto.records();
-              let mut need = crate::service::RescueRecords::default();
+              let mut any_rec = crate::service::RescueRecords::default();
+              let mut v4_rec = crate::service::RescueRecords::default();
+              let mut v6_rec = crate::service::RescueRecords::default();
               match offer.lane {
                 WithdrawalLane::NsecOnly => {
-                  if r.proto.has_unexpired_multicast_nsec(now)
-                    && crate::service::respond::same_nsec_bitmap(&offer.records, repl_rec)
-                  {
-                    need.nsec = true;
+                  if crate::service::respond::same_nsec_bitmap(&offer.records, repl_rec) {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_nsec(now));
+                    any_rec.nsec |= a;
+                    v4_rec.nsec |= f4;
+                    v6_rec.nsec |= f6;
                   }
                 }
                 WithdrawalLane::Primary => {
                   if offer.emitted.ptr()
-                    && r.proto.has_unexpired_multicast_ptr(now)
                     && offer
                       .records
                       .service_type()
                       .same_owner(repl_rec.service_type())
                   {
-                    need.ptr = true;
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_ptr(now));
+                    any_rec.ptr |= a;
+                    v4_rec.ptr |= f4;
+                    v6_rec.ptr |= f6;
                   }
                   if offer.emitted.srv()
-                    && r.proto.has_unexpired_multicast_srv(now)
                     && crate::service::respond::same_srv_rdata(&offer.records, repl_rec)
                   {
-                    need.srv = true;
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_srv(now));
+                    any_rec.srv |= a;
+                    v4_rec.srv |= f4;
+                    v6_rec.srv |= f6;
                   }
                   if offer.emitted.txt()
-                    && r.proto.has_unexpired_multicast_txt(now)
                     && crate::service::respond::same_txt_rdata(&offer.records, repl_rec)
                   {
-                    need.txt = true;
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_txt(now));
+                    any_rec.txt |= a;
+                    v4_rec.txt |= f4;
+                    v6_rec.txt |= f6;
                   }
                   if offer.emitted.nsec()
-                    && r.proto.has_unexpired_multicast_nsec(now)
                     && crate::service::respond::same_nsec_bitmap(&offer.records, repl_rec)
                   {
-                    need.nsec = true;
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_nsec(now));
+                    any_rec.nsec |= a;
+                    v4_rec.nsec |= f4;
+                    v6_rec.nsec |= f6;
                   }
                   for sub in resolved_subtypes(&offer.records, offer.emitted.emitted_subtypes()) {
-                    if r.proto.has_unexpired_multicast_subtype(sub, now)
-                      && !need.subtypes.iter().any(|s| s.same_owner(sub))
-                    {
-                      need.subtypes.push(sub.clone());
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_subtype(sub, now));
+                    if a && !any_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      any_rec.subtypes.push(sub.clone());
+                    }
+                    if f4 && !v4_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      v4_rec.subtypes.push(sub.clone());
+                    }
+                    if f6 && !v6_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      v6_rec.subtypes.push(sub.clone());
                     }
                   }
                 }
               }
-              let must = if need.is_empty() {
-                [false, false]
-              } else {
-                let [h4, h6] = r.proto.has_unexpired_multicast_for_need(&need, now);
-                [sent_v4 && h4, sent_v6 && h6]
-              };
-              (need, must)
+              (any_rec, v4_rec, v6_rec)
             };
-            if !need.is_empty() {
-              r.proto.schedule_goodbye_rescue(now, need, must);
+            if !any_rec.is_empty() || !v4_rec.is_empty() || !v6_rec.is_empty() {
+              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
             }
           }
         }

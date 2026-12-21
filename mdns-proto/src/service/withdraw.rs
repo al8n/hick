@@ -534,7 +534,7 @@ fn merge_family_times<I: Instant>(dst: &mut [Option<I>; 2], src: [Option<I>; 2])
   max_instant_opt(d6, s6);
 }
 
-fn any_unexpired<I: Instant>(times: [Option<I>; 2], now: I, ttl: Duration) -> bool {
+fn per_family_unexpired<I: Instant>(times: [Option<I>; 2], now: I, ttl: Duration) -> [bool; 2] {
   let [t4, t6] = times;
   let fresh = |ts: Option<I>| {
     ts.is_some_and(|at| {
@@ -543,7 +543,7 @@ fn any_unexpired<I: Instant>(times: [Option<I>; 2], now: I, ttl: Duration) -> bo
         .is_some_and(|age| age < ttl)
     })
   };
-  fresh(t4) || fresh(t6)
+  [fresh(t4), fresh(t6)]
 }
 
 impl<I: Instant> MulticastFreshness<I> {
@@ -610,53 +610,67 @@ impl<I: Instant> MulticastFreshness<I> {
     }
   }
 
-  pub(super) fn unexpired_ptr(&self, now: I, ttl: Duration) -> bool {
-    any_unexpired(self.ptr, now, ttl)
+  pub(super) fn unexpired_ptr_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.ptr, now, ttl)
   }
 
-  pub(super) fn unexpired_srv(&self, now: I, ttl: Duration) -> bool {
-    any_unexpired(self.srv, now, ttl)
+  pub(super) fn unexpired_srv_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.srv, now, ttl)
   }
 
-  pub(super) fn unexpired_txt(&self, now: I, ttl: Duration) -> bool {
-    any_unexpired(self.txt, now, ttl)
+  pub(super) fn unexpired_txt_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.txt, now, ttl)
   }
 
-  pub(super) fn unexpired_nsec(&self, now: I, ttl: Duration) -> bool {
-    any_unexpired(self.nsec, now, ttl)
+  pub(super) fn unexpired_nsec_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.nsec, now, ttl)
   }
 
-  pub(super) fn unexpired_subtype(
+  pub(super) fn unexpired_subtype_by_family(
     &self,
     configured: &[crate::Name],
     sub: &crate::Name,
     now: I,
     ttl: Duration,
-  ) -> bool {
+  ) -> [bool; 2] {
     if !configured.iter().any(|c| c.same_owner(sub)) {
-      return false;
+      return [false, false];
     }
     let mut times = self.subtypes_all;
     if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
       merge_family_times(&mut times, *each);
     }
-    any_unexpired(times, now, ttl)
+    per_family_unexpired(times, now, ttl)
   }
 
-  pub(super) fn unexpired_a(&self, ip: core::net::Ipv4Addr, now: I, ttl: Duration) -> bool {
+  pub(super) fn unexpired_a_by_family(
+    &self,
+    ip: core::net::Ipv4Addr,
+    now: I,
+    ttl: Duration,
+  ) -> [bool; 2] {
     self
       .a
       .iter()
       .find(|(x, _)| *x == ip)
-      .is_some_and(|(_, times)| any_unexpired(*times, now, ttl))
+      .map_or([false, false], |(_, times)| {
+        per_family_unexpired(*times, now, ttl)
+      })
   }
 
-  pub(super) fn unexpired_aaaa(&self, ip: core::net::Ipv6Addr, now: I, ttl: Duration) -> bool {
+  pub(super) fn unexpired_aaaa_by_family(
+    &self,
+    ip: core::net::Ipv6Addr,
+    now: I,
+    ttl: Duration,
+  ) -> [bool; 2] {
     self
       .aaaa
       .iter()
       .find(|(x, _)| *x == ip)
-      .is_some_and(|(_, times)| any_unexpired(*times, now, ttl))
+      .map_or([false, false], |(_, times)| {
+        per_family_unexpired(*times, now, ttl)
+      })
   }
 
   /// Latest confirmed multicast timestamp on `[v4, v6]` across ONLY the
