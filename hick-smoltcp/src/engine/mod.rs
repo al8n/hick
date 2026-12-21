@@ -2145,6 +2145,18 @@ where
       }
     }
 
+    // Release accepted pending goodbye metadata once a family's live goodbye
+    // credits have retired (claimed, superseded, or expired past
+    // `RECENT_SEND_TTL`), even after the last service exits and no future
+    // service transmit will run.
+    let clear_v4 = !self.tx.has_goodbye_candidates(Family::V4, now);
+    let clear_v6 = !self.tx.has_goodbye_candidates(Family::V6, now);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+    }
+
     let deadline = self.poll_deadline();
     if rx_capped {
       // A capped RX drain left datagrams buffered: wake immediately (no later than

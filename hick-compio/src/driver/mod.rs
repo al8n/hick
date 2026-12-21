@@ -1857,7 +1857,16 @@ pub(crate) async fn run(
     //
     // It takes no instant: the anchor is read inside the call, after the expiry
     // sweep it performs first.
-    inner.state.borrow_mut().selfsend.seal();
+    {
+      let mut s = inner.state.borrow_mut();
+      s.selfsend.seal();
+      let clear_v4 = !s.selfsend.has_goodbye_candidates(Family::V4);
+      let clear_v6 = !s.selfsend.has_goodbye_candidates(Family::V6);
+      if clear_v4 || clear_v6 {
+        s.endpoint
+          .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+      }
+    }
 
     // 1b'. fire one-shot wakes for queries that just transitioned to `errored`
     //      (un-encodable question, see `QueryCtx::errored`). Such a query has no

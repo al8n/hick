@@ -5423,3 +5423,43 @@ fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
   assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::Current);
   assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::None);
 }
+
+#[test]
+fn pump_clears_goodbye_candidates_after_last_service_exits_without_another_service_transmit() {
+  let mut engine: TestEngine = Engine::new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    StdRng::seed_from_u64(1224),
+  );
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let mut t = 0u64;
+
+  let handle = engine.register_service(sample_spec(), at(t)).unwrap();
+  for _ in 0..8 {
+    t += 200_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
+  }
+  while engine.poll_service_update(handle).is_some() {}
+
+  // Unregister the sole service and drain all 3 withdrawal rounds.
+  engine.unregister_service(handle, at(t));
+  for _ in 0..10 {
+    t += 250_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
+    while engine.poll_service_update(handle).is_some() {}
+  }
+  assert!(engine.services.is_empty(), "sole service must be GC'd");
+  assert!(
+    engine.tx.has_goodbye_candidates(Family::V4, at(t))
+      && engine.tx.has_goodbye_candidates(Family::V6, at(t)),
+    "goodbye credits are still live immediately after draining"
+  );
+
+  // Advance past RECENT_SEND_TTL (5 s) and run one pump with zero services:
+  // pump's end-of-iteration sync must prune expired goodbye candidates and
+  // clear endpoint pending goodbye metadata with zero further service transmits.
+  t += 6_000_000;
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  assert!(!engine.tx.has_goodbye_candidates(Family::V4, at(t)));
+  assert!(!engine.tx.has_goodbye_candidates(Family::V6, at(t)));
+}

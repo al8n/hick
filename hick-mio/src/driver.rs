@@ -530,6 +530,13 @@ impl Mdns {
     // from nothing earlier or later — so it is read inside the seal, after the
     // sweep that precedes it, rather than handed in from here.
     self.selfsend.seal();
+    let clear_v4 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V4);
+    let clear_v6 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V6);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+    }
     let folded_at = self.drain_recv();
     self.sweep();
     // THE TICK'S PROTOCOL INSTANT, raised to whatever stage 1 already folded.

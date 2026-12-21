@@ -72,9 +72,20 @@ cfg_heap! {
   /// Upper bound on concurrently tracked unconfirmed withdrawal transmit offers.
   const MAX_IN_FLIGHT_GOODBYE_OFFERS: usize = 128;
 
+  /// Upper bound on compact evicted unresolved-offer tokens tracked until
+  /// delayed `note_withdrawal_result` outcomes resolve.
+  const MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS: usize = 1024;
+
   /// Upper bound per transport family on accepted goodbye identities awaiting
   /// reconfirmation by a live multicast transmission.
   const MAX_PENDING_GOODBYE_IDENTITIES: usize = 256;
+
+  /// Upper bound per transport family on retained bytes in
+  /// [`Endpoint::pending_goodbye_reconfirm`] (16 KiB across both families,
+  /// matching bounded-memory send logs). Exceeding this cap evicts oldest
+  /// entries into the per-family overflow fallback rather than retaining
+  /// unbounded TXT/SRV payload clones.
+  const MAX_PENDING_GOODBYE_BYTES_PER_FAMILY: usize = 8 * 1024;
 
   /// Steady-state capacity floor retained for [`Endpoint::route_query_scratch`]
   /// before shrinking after a transient burst of matching queries.
@@ -112,6 +123,28 @@ cfg_heap! {
   }
 
   impl PendingGoodbyeIdentity {
+    /// Approximate heap bytes retained by this identity (names + canonical rdata).
+    pub(crate) fn approx_bytes(&self) -> usize {
+      match self {
+        Self::HostA { host, .. } => host.as_str().len().saturating_add(4),
+        Self::HostAaaa { host, .. } => host.as_str().len().saturating_add(16),
+        Self::InstancePtr {
+          service_type,
+          instance,
+        } => service_type
+          .as_str()
+          .len()
+          .saturating_add(instance.as_str().len()),
+        Self::SubtypePtr { subtype, instance } => subtype
+          .as_str()
+          .len()
+          .saturating_add(instance.as_str().len()),
+        Self::InstanceSrv { instance, rdata } | Self::InstanceTxt { instance, rdata } => {
+          instance.as_str().len().saturating_add(rdata.len())
+        }
+      }
+    }
+
     pub(crate) fn same_identity(&self, other: &Self) -> bool {
       match (self, other) {
         (Self::HostA { host: a, addr: ip1 }, Self::HostA { host: b, addr: ip2 }) => {
@@ -898,15 +931,32 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// accepted identities into [`Self::pending_goodbye_reconfirm`].
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   in_flight_goodbye_offers: std::vec::Vec<(WithdrawalToken, PendingGoodbyeOffer)>,
+  /// Compact `(token, offered)` records for unresolved offers evicted past
+  /// [`MAX_IN_FLIGHT_GOODBYE_OFFERS`]. Tracked separately from
+  /// [`Self::pending_goodbye_overflow`] so clearing an empty driver tracker
+  /// cannot discard protection for still-unresolved offers; resolved into
+  /// [`Self::pending_goodbye_overflow`] when `note_withdrawal_result` reports
+  /// acceptance.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  evicted_in_flight_goodbye_offers: std::vec::Vec<(WithdrawalToken, [bool; 2])>,
+  /// Conservative per-family fallback `[v4, v6]` armed only if unresolved
+  /// offers also exceed [`MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  sticky_in_flight_goodbye_overflow: [bool; 2],
   /// Concrete TTL=0 goodbye identities accepted on `[v4, v6]` that have not yet
   /// been reconfirmed by a subsequent live multicast transmit on that family.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeIdentity>; 2],
+  /// Retained approximate payload bytes in [`Self::pending_goodbye_reconfirm`]
+  /// per family `[v4, v6]`, bounded by [`MAX_PENDING_GOODBYE_BYTES_PER_FAMILY`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pending_goodbye_bytes: [usize; 2],
   /// Per-family overflow flag `[v4, v6]` armed when
-  /// [`Self::pending_goodbye_reconfirm`] or [`Self::in_flight_goodbye_offers`]
-  /// evicts a live entry. While `true`, confirmed multicast transmits on that
-  /// family include their actual emitted records in [`PublicationDelta`] until
-  /// the driver reports that family's live goodbye credits have retired via
+  /// [`Self::pending_goodbye_reconfirm`] evicts an entry by count or byte cap
+  /// or when an evicted unresolved offer reports acceptance. While `true`,
+  /// confirmed multicast transmits on that family include their actual emitted
+  /// records in [`PublicationDelta`] until the driver reports that family's
+  /// live goodbye credits have retired via
   /// [`Self::clear_pending_goodbye_reconfirm`].
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   pending_goodbye_overflow: [bool; 2],
@@ -993,7 +1043,13 @@ where
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       in_flight_goodbye_offers: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      evicted_in_flight_goodbye_offers: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      sticky_in_flight_goodbye_overflow: [false, false],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       pending_goodbye_reconfirm: [std::vec::Vec::new(), std::vec::Vec::new()],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      pending_goodbye_bytes: [0, 0],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       pending_goodbye_overflow: [false, false],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

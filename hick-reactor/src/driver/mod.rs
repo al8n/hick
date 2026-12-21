@@ -534,6 +534,13 @@ impl<N: Net> DriverState<N> {
   /// entered and fail on correct sealing.
   fn seal_after_records(&mut self) {
     self.selfsend.seal();
+    let clear_v4 = !self.selfsend.has_goodbye_candidates(Family::V4);
+    let clear_v6 = !self.selfsend.has_goodbye_candidates(Family::V6);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+    }
     #[cfg(debug_assertions)]
     {
       self.sealed_generation_at_park = None;

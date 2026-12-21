@@ -1754,4 +1754,18 @@ fn supersede_goodbyes_where_demotes_only_targeted_goodbye_credits_and_skips_posi
     SelfSendMatch::Ordered,
     "newer current credit must take precedence over older targeted tombstone"
   );
+  assert!(!t.has_goodbye_candidates(Family::V4));
+  assert!(!t.has_goodbye_candidates(Family::V6));
+
+  // Verify `has_goodbye_candidates` tracks per-family presence across record,
+  // targeted supersede, and global supersede (including unsealed credits).
+  t.record(Family::V4, &goodbye_xy, later);
+  t.record(Family::V6, &goodbye_xy, later);
+  assert!(t.has_goodbye_candidates(Family::V4));
+  assert!(t.has_goodbye_candidates(Family::V6));
+  t.supersede_goodbyes_where(Family::V4, |_| true);
+  assert!(!t.has_goodbye_candidates(Family::V4));
+  assert!(t.has_goodbye_candidates(Family::V6));
+  t.supersede();
+  assert!(!t.has_goodbye_candidates(Family::V6));
 }

@@ -778,28 +778,61 @@ where
     /// for any transport family whose driver self-send tracker currently holds
     /// no live unsuperseded TTL=0 goodbye credits.
     ///
-    /// Leaves in-flight goodbye offers untouched so a pipelined goodbye whose
-    /// send outcome has not yet been reported via
-    /// [`Self::note_withdrawal_result`] still promotes cleanly when confirmed.
+    /// Releases retained heap buffers when a family's credits have retired and
+    /// leaves unresolved in-flight goodbye offers (including any compact evicted
+    /// offer records awaiting delayed outcomes) untouched so pipelined goodbyes
+    /// still promote cleanly when confirmed via [`Self::note_withdrawal_result`].
     pub fn clear_pending_goodbye_reconfirm(&mut self, clear_v4: bool, clear_v6: bool) {
       let [p4, p6] = &mut self.pending_goodbye_reconfirm;
+      let [b4, b6] = &mut self.pending_goodbye_bytes;
       let [ov4, ov6] = &mut self.pending_goodbye_overflow;
       if clear_v4 {
-        p4.clear();
+        if !p4.is_empty() || p4.capacity() > 0 {
+          p4.clear();
+          p4.shrink_to(0);
+        }
+        *b4 = 0;
         *ov4 = false;
       }
       if clear_v6 {
-        p6.clear();
+        if !p6.is_empty() || p6.capacity() > 0 {
+          p6.clear();
+          p6.shrink_to(0);
+        }
+        *b6 = 0;
         *ov6 = false;
       }
     }
 
-    /// Arm per-family overflow fallback when bounded tracking evicts a live
-    /// goodbye offer or pending identity on `family_idx`.
+    /// Arm per-family accepted-credit overflow fallback on `family_idx`.
     fn note_pending_goodbye_overflow(&mut self, family_idx: usize) {
       if let Some(slot) = self.pending_goodbye_overflow.get_mut(family_idx) {
         *slot = true;
       }
+    }
+
+    /// Track a compact unresolved `(token, offered)` pair evicted past
+    /// [`MAX_IN_FLIGHT_GOODBYE_OFFERS`] until its delayed
+    /// [`Self::note_withdrawal_result`] resolves.
+    fn record_evicted_in_flight_offer(&mut self, token: WithdrawalToken, offered: [bool; 2]) {
+      if let Some((_, existing)) = self
+        .evicted_in_flight_goodbye_offers
+        .iter_mut()
+        .find(|(t, _)| *t == token)
+      {
+        let [e4, e6] = existing;
+        let [o4, o6] = offered;
+        *e4 |= o4;
+        *e6 |= o6;
+        return;
+      }
+      if self.evicted_in_flight_goodbye_offers.len() >= MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS {
+        let (_, [o4, o6]) = self.evicted_in_flight_goodbye_offers.remove(0);
+        let [s4, s6] = &mut self.sticky_in_flight_goodbye_overflow;
+        *s4 |= o4;
+        *s6 |= o6;
+      }
+      self.evicted_in_flight_goodbye_offers.push((token, offered));
     }
 
     /// Record the concrete identities encoded for `token` until
@@ -818,20 +851,15 @@ where
         return;
       }
       if self.in_flight_goodbye_offers.len() >= MAX_IN_FLIGHT_GOODBYE_OFFERS {
-        let (_, evicted) = self.in_flight_goodbye_offers.remove(0);
-        let [ev4, ev6] = evicted.offered;
-        if ev4 {
-          self.note_pending_goodbye_overflow(0);
-        }
-        if ev6 {
-          self.note_pending_goodbye_overflow(1);
-        }
+        let (ev_tok, evicted) = self.in_flight_goodbye_offers.remove(0);
+        self.record_evicted_in_flight_offer(ev_tok, evicted.offered);
       }
       self.in_flight_goodbye_offers.push((token, offer));
     }
 
     /// Record an accepted goodbye identity for `family_idx` (deduplicated, MRU
-    /// order, bounded by [`MAX_PENDING_GOODBYE_IDENTITIES`]). If eviction is
+    /// order, bounded by [`MAX_PENDING_GOODBYE_IDENTITIES`] and
+    /// [`MAX_PENDING_GOODBYE_BYTES_PER_FAMILY`]). If count or byte eviction is
     /// required, arms the per-family overflow fallback so no live driver
     /// goodbye credit can escape invalidation until the driver clears it via
     /// [`Self::clear_pending_goodbye_reconfirm`].
@@ -840,17 +868,32 @@ where
       family_idx: usize,
       identity: PendingGoodbyeIdentity,
     ) {
+      let id_bytes = identity.approx_bytes();
+      if id_bytes > MAX_PENDING_GOODBYE_BYTES_PER_FAMILY {
+        self.note_pending_goodbye_overflow(family_idx);
+        return;
+      }
       let mut overflowed = false;
-      if let Some(list) = self.pending_goodbye_reconfirm.get_mut(family_idx) {
+      if let (Some(list), Some(bytes)) = (
+        self.pending_goodbye_reconfirm.get_mut(family_idx),
+        self.pending_goodbye_bytes.get_mut(family_idx),
+      ) {
         if let Some(pos) = list
           .iter()
           .position(|existing| existing.same_identity(&identity))
         {
-          let _ = list.remove(pos);
-        } else if list.len() >= MAX_PENDING_GOODBYE_IDENTITIES {
-          let _ = list.remove(0);
+          let removed = list.remove(pos);
+          *bytes = bytes.saturating_sub(removed.approx_bytes());
+        }
+        while !list.is_empty()
+          && (list.len() >= MAX_PENDING_GOODBYE_IDENTITIES
+            || bytes.saturating_add(id_bytes) > MAX_PENDING_GOODBYE_BYTES_PER_FAMILY)
+        {
+          let evicted = list.remove(0);
+          *bytes = bytes.saturating_sub(evicted.approx_bytes());
           overflowed = true;
         }
+        *bytes = bytes.saturating_add(id_bytes);
         list.push(identity);
       }
       if overflowed {
@@ -940,6 +983,18 @@ where
               self.record_pending_goodbye_identity(1, identity);
             }
           }
+        }
+      } else if let Some(pos) = self
+        .evicted_in_flight_goodbye_offers
+        .iter()
+        .position(|(t, _)| *t == token)
+      {
+        let (_, [off4, off6]) = self.evicted_in_flight_goodbye_offers.remove(pos);
+        if off4 && matches!(v4, FamilyAttempt::Accepted { .. }) {
+          self.note_pending_goodbye_overflow(0);
+        }
+        if off6 && matches!(v6, FamilyAttempt::Accepted { .. }) {
+          self.note_pending_goodbye_overflow(1);
         }
       }
 

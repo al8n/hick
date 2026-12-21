@@ -1241,7 +1241,15 @@ where
       let Self {
         services,
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        in_flight_goodbye_offers,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        evicted_in_flight_goodbye_offers,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        sticky_in_flight_goodbye_overflow,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         pending_goodbye_reconfirm,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_bytes,
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         pending_goodbye_overflow,
         ..
@@ -1251,12 +1259,36 @@ where
       };
       let is_live = !route.withdrawing;
       let collect_delta = want_delta && is_live;
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      let (in_flight_fam, evicted_in_flight_fam) = if collect_delta {
+        let mut inf = [false, false];
+        for (_, offer) in in_flight_goodbye_offers.iter() {
+          let [o4, o6] = offer.offered;
+          let [i4, i6] = &mut inf;
+          *i4 |= o4;
+          *i6 |= o6;
+        }
+        let mut evf = *sticky_in_flight_goodbye_overflow;
+        for (_, [o4, o6]) in evicted_in_flight_goodbye_offers.iter().copied() {
+          let [e4, e6] = &mut evf;
+          *e4 |= o4;
+          *e6 |= o6;
+        }
+        (inf, evf)
+      } else {
+        ([false, false], [false, false])
+      };
       let (confirm, transition) = if collect_delta {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         let capture_emitted = {
           let [ref p4, ref p6] = *pending_goodbye_reconfirm;
           let [ov4, ov6] = *pending_goodbye_overflow;
-          [ov4 || !p4.is_empty(), ov6 || !p6.is_empty()]
+          let [if4, if6] = in_flight_fam;
+          let [ef4, ef6] = evicted_in_flight_fam;
+          [
+            ov4 || ef4 || if4 || !p4.is_empty(),
+            ov6 || ef6 || if6 || !p6.is_empty(),
+          ]
         };
         #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
         let capture_emitted = [false, false];
@@ -1348,9 +1380,16 @@ where
         if let Some((ref emitted, [on4, on6], include_instance)) = transition.reconfirm_emitted {
           let records = route.proto.records();
           let [p4, p6] = pending_goodbye_reconfirm;
+          let [b4, b6] = pending_goodbye_bytes;
           let [ov4, ov6] = *pending_goodbye_overflow;
-          for (family_idx, (delivered, pending, overflow_active)) in
-            [(on4, p4, ov4), (on6, p6, ov6)].into_iter().enumerate()
+          let [if4, if6] = in_flight_fam;
+          let [ef4, ef6] = evicted_in_flight_fam;
+          for (family_idx, (delivered, pending, bytes, has_in_flight, overflow_active)) in [
+            (on4, p4, b4, if4, ov4 || ef4),
+            (on6, p6, b6, if6, ov6 || ef6),
+          ]
+          .into_iter()
+          .enumerate()
           {
             if !delivered {
               continue;
@@ -1362,9 +1401,21 @@ where
               }) {
                 if reconfirmed {
                   let matched = pending.remove(i);
+                  *bytes = bytes.saturating_sub(matched.approx_bytes());
                   delta.merge_pending_identity(family_idx, records, matched);
                 } else {
                   i = i.saturating_add(1);
+                }
+              }
+            }
+            if has_in_flight {
+              for (_, offer) in in_flight_goodbye_offers.iter() {
+                if offer.offered.get(family_idx).copied().unwrap_or(false) {
+                  for id in &offer.identities {
+                    if pending_identity_reconfirmed(id, records, emitted, include_instance) {
+                      delta.merge_pending_identity(family_idx, records, id.clone());
+                    }
+                  }
                 }
               }
             }
