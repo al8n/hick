@@ -16,8 +16,8 @@ use futures::{FutureExt, pin_mut, select_biased};
 use hick_udp::{
   Family,
   onlink::{
-    BoundLink, DestinationWitness, IfaceWitness, admits_ingress, collect_local_subnets,
-    is_loopback_interface,
+    DestinationWitness, IfaceWitness, admits_ingress, bound_link_from_snapshot,
+    collect_local_subnets_checked, is_loopback_interface,
   },
   selfsend::{ClockPair, RxDatagram, SelfSendMatch, SelfSendTracker},
 };
@@ -289,6 +289,9 @@ struct DriverState<N: Net> {
   /// and so REFUSES a global source — see
   /// [`hick_udp::onlink::collect_local_subnets`].
   local_subnets: Vec<(IpAddr, u8)>,
+  /// Per-family enumeration status for `local_subnets`, keeping IPv4 and IPv6
+  /// independent when one family's lookup fails.
+  local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// The interface index this endpoint is bound to, and the link every inbound
   /// datagram is measured against: both mDNS sockets are wildcard bound, so on a
   /// multi-homed host every NIC's port-5353 traffic reaches them and only this
@@ -323,6 +326,7 @@ impl<N: Net> DriverState<N> {
     let bound_interface = sockets.interface_index;
     #[cfg(feature = "stats")]
     let stats = endpoint.stats_handle();
+    let (local_subnets, local_subnets_known) = collect_local_subnets_checked(bound_interface);
     Self {
       endpoint,
       services: HashMap::new(),
@@ -339,7 +343,8 @@ impl<N: Net> DriverState<N> {
       // scope the §11 source-subnet fallback to the BOUND
       // interface only — not every local NIC (per-packet interface index for
       // delivered PKTINFO is handled separately in recv_with_meta).
-      local_subnets: collect_local_subnets(bound_interface),
+      local_subnets,
+      local_subnets_known,
       bound_interface,
       bound_is_loopback: is_loopback_interface(bound_interface),
       subnets_refreshed_at: StdInstant::now(),
@@ -626,19 +631,21 @@ impl<N: Net> DriverState<N> {
     // §11 compares against the interface's configuration as it is, so the
     // snapshot is re-read once it ages past the shared interval. One clock read
     // per datagram; one enumeration per interval at most.
-    hick_udp::onlink::refresh_subnets_if_stale(
+    hick_udp::onlink::refresh_subnet_snapshot_if_stale(
       self.bound_interface,
       &mut self.local_subnets,
+      &mut self.local_subnets_known,
       &mut self.subnets_refreshed_at,
     );
     let verdict = admits_ingress(
       pkt.src,
       pkt.destination,
       pkt.delivery,
-      BoundLink::new(
+      bound_link_from_snapshot(
         self.bound_interface,
         self.bound_is_loopback,
         &self.local_subnets,
+        self.local_subnets_known,
       ),
       pkt.iface,
     );

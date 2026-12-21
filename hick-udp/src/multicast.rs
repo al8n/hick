@@ -41,7 +41,7 @@ use crate::platform;
 /// enumeration and an addressless interface arrive at every caller as "that
 /// interface does not exist", which is a claim neither one supports.
 #[derive(Debug)]
-enum InterfaceLookup<T> {
+pub(crate) enum InterfaceLookup<T> {
   /// The interface exists and reports at least one address of the family asked
   /// for; the payload is whatever the caller needed out of that list.
   Found(T),
@@ -59,7 +59,7 @@ enum InterfaceLookup<T> {
 /// `select` returns `None` for a family with no addresses, which becomes
 /// [`InterfaceLookup::Addressless`]: every caller here wants an empty list read
 /// as an absence rather than as a payload it then has to re-check.
-fn lookup_interface<T>(
+pub(crate) fn lookup_interface<T>(
   idx: u32,
   select: impl FnOnce(&getifs::Interface) -> std::io::Result<Option<T>>,
 ) -> InterfaceLookup<T> {
@@ -269,6 +269,7 @@ pub struct MulticastOptionsV4 {
   interface_index: u32,
   multicast_loop: bool,
   ttl: u8,
+  require_recv_timestamp: bool,
 }
 impl MulticastOptionsV4 {
   /// Build options targeting the interface with the given index.
@@ -277,6 +278,7 @@ impl MulticastOptionsV4 {
       interface_index,
       multicast_loop: true,
       ttl: 255,
+      require_recv_timestamp: false,
     }
   }
   /// The interface index.
@@ -294,6 +296,12 @@ impl MulticastOptionsV4 {
   pub const fn ttl(&self) -> u8 {
     self.ttl
   }
+  /// Whether enabling and verifying kernel receive timestamps is required for
+  /// binding to succeed.
+  #[inline(always)]
+  pub const fn require_recv_timestamp(&self) -> bool {
+    self.require_recv_timestamp
+  }
   /// Override the multicast-loop flag.
   #[must_use]
   pub const fn with_multicast_loop(mut self, on: bool) -> Self {
@@ -306,6 +314,19 @@ impl MulticastOptionsV4 {
     self.ttl = ttl;
     self
   }
+  /// Require kernel receive timestamps (`SO_TIMESTAMPNS` / `SO_TIMESTAMP`) to
+  /// be supported, enabled, and verified on read-back.
+  ///
+  /// When `false` (the default), a missing or unverified timestamp degrades the
+  /// socket cleanly (`BoundUdpSocket::recv_timestamp_enabled() == false`) and
+  /// logs a warning when a supported platform fails to enable or verify it.
+  /// When `true`, bind fails with [`BindError::RecvTimestampNotEnabled`] or
+  /// [`BindError::Io`].
+  #[must_use]
+  pub const fn with_require_recv_timestamp(mut self, require: bool) -> Self {
+    self.require_recv_timestamp = require;
+    self
+  }
 }
 
 /// Options for binding an IPv6 mDNS multicast socket.
@@ -314,6 +335,7 @@ pub struct MulticastOptionsV6 {
   interface_index: u32,
   multicast_loop: bool,
   hops: u8,
+  require_recv_timestamp: bool,
 }
 impl MulticastOptionsV6 {
   /// Build options targeting the interface with the given index.
@@ -322,6 +344,7 @@ impl MulticastOptionsV6 {
       interface_index,
       multicast_loop: true,
       hops: 255,
+      require_recv_timestamp: false,
     }
   }
   /// The interface index.
@@ -339,6 +362,12 @@ impl MulticastOptionsV6 {
   pub const fn hops(&self) -> u8 {
     self.hops
   }
+  /// Whether enabling and verifying kernel receive timestamps is required for
+  /// binding to succeed.
+  #[inline(always)]
+  pub const fn require_recv_timestamp(&self) -> bool {
+    self.require_recv_timestamp
+  }
   /// Override the multicast-loop flag.
   #[must_use]
   pub const fn with_multicast_loop(mut self, on: bool) -> Self {
@@ -350,6 +379,52 @@ impl MulticastOptionsV6 {
   pub const fn with_hops(mut self, hops: u8) -> Self {
     self.hops = hops;
     self
+  }
+  /// Require kernel receive timestamps (`SO_TIMESTAMPNS` / `SO_TIMESTAMP`) to
+  /// be supported, enabled, and verified on read-back.
+  ///
+  /// When `false` (the default), a missing or unverified timestamp degrades the
+  /// socket cleanly (`BoundUdpSocket::recv_timestamp_enabled() == false`) and
+  /// logs a warning when a supported platform fails to enable or verify it.
+  /// When `true`, bind fails with [`BindError::RecvTimestampNotEnabled`] or
+  /// [`BindError::Io`].
+  #[must_use]
+  pub const fn with_require_recv_timestamp(mut self, require: bool) -> Self {
+    self.require_recv_timestamp = require;
+    self
+  }
+}
+
+/// A bound mDNS multicast UDP socket together with best-effort socket-option
+/// outcome metadata.
+#[derive(Debug)]
+pub struct BoundUdpSocket {
+  socket: UdpSocket,
+  recv_timestamp_enabled: bool,
+}
+
+impl BoundUdpSocket {
+  /// Borrow the underlying bound [`UdpSocket`].
+  #[inline(always)]
+  pub const fn socket(&self) -> &UdpSocket {
+    &self.socket
+  }
+
+  /// Whether kernel receive timestamps (`SO_TIMESTAMPNS` / `SO_TIMESTAMP`)
+  /// were enabled and verified on this socket.
+  ///
+  /// `false` means the target does not support kernel receive timestamps or
+  /// enabling/verifying them failed in best-effort mode; self-send matching
+  /// degrades to content-only for the life of this socket.
+  #[inline(always)]
+  pub const fn recv_timestamp_enabled(&self) -> bool {
+    self.recv_timestamp_enabled
+  }
+
+  /// Consume this wrapper and return the underlying [`UdpSocket`].
+  #[inline(always)]
+  pub fn into_socket(self) -> UdpSocket {
+    self.socket
   }
 }
 
@@ -633,12 +708,19 @@ impl RecvMeta {
 /// interface is set via `IP_MULTICAST_IF` so that sends leave on the caller's
 /// chosen interface rather than the OS default.
 pub fn try_bind_v4(opts: MulticastOptionsV4) -> Result<UdpSocket, BindError> {
+  try_bind_v4_with_info(opts).map(BoundUdpSocket::into_socket)
+}
+
+/// Bind an IPv4 mDNS multicast UDP socket and return [`BoundUdpSocket`] so
+/// callers can observe whether kernel receive timestamps were enabled and
+/// verified without changing best-effort bind semantics.
+pub fn try_bind_v4_with_info(opts: MulticastOptionsV4) -> Result<BoundUdpSocket, BindError> {
   try_bind_v4_inner(opts).inspect_err(|_e| {
     hick_trace::warn!(error = %_e, "try_bind_v4 failed");
   })
 }
 
-fn try_bind_v4_inner(opts: MulticastOptionsV4) -> Result<UdpSocket, BindError> {
+fn try_bind_v4_inner(opts: MulticastOptionsV4) -> Result<BoundUdpSocket, BindError> {
   // Resolve the requested egress interface (if any) to an IPv4 address for
   // IP_MULTICAST_IF. Every state that yields no address is a hard error here,
   // and the reason is mechanical: the address IS the `setsockopt` payload —
@@ -698,40 +780,11 @@ fn try_bind_v4_inner(opts: MulticastOptionsV4) -> Result<UdpSocket, BindError> {
   platform::set_multicast_ttl_v4(&std_sock, ttl_to_apply)?;
   #[cfg(unix)]
   verify_multicast_ttl_v4(&std_sock, opts.ttl())?;
-  // NOT best-effort where the option exists — and NOT because a silent failure
-  // would make this socket deaf. It would do the opposite, which is exactly why
-  // it has to fail HERE: `admits_ingress` passes a `Declined` witness the same
-  // way it passes `Blind`, so the socket keeps answering and simply stops being
-  // able to REFUSE, for its whole life, with no error and no return code.
-  //
-  // Which refusal it stops being able to make depends on which option is
-  // missing, and the two enables below differ in exactly that. `IP_PKTINFO` is
-  // ONE cmsg carrying both facts, so losing it costs the interface stage
-  // (`Refuse::ForeignLink`) and the whole destination partition
-  // (`ForeignGroup`, `BroadcastAddressed`, `DestinationNotHeld`, …) together.
-  // The BSD pair is TWO cmsgs the kernel allocates separately and
-  // `parse_dstaddr_recvif_v4` reports independently, so losing one costs one:
-  // no `IP_RECVDSTADDR` leaves `ForeignLink` working and the destination
-  // partition gone; no `IP_RECVIF` leaves the destination partition working and
-  // `ForeignLink` unreachable for IPv4. Either is half the trust boundary, which
-  // is reason enough for `?`.
-  //
-  // What is NOT lost is worth stating so this comment does not overclaim, and it
-  // is enumerated per delivery class rather than summarised, because a general
-  // sentence here has been wrong three times. With the destination `Declined`,
-  // `admits_ingress` decides on the kernel's coarse `LinkDelivery` alone:
-  //
-  //   Some(Broadcast)  refused, `BroadcastDelivery`   (OpenBSD/NetBSD only)
-  //   Some(Multicast)  ADMITTED, `BlindMulticastDelivery` — names no group, and
-  //                    the source arm never runs, so an out-of-prefix multicast
-  //                    source is admitted and `SourceOffLink` has no say
-  //                                                     (OpenBSD/NetBSD only)
-  //   Some(Unicast)    source arm — `SourceOffLink` refuses out-of-prefix
-  //                                                     (OpenBSD/NetBSD only)
-  //   None             source arm — same, on every other supported target
-  //
-  // An IPv6 peer's scope id remains a second interface witness, and every
-  // degraded admission is counted on `ingress_witness_declined`.
+  // NOT best-effort where the option exists: losing the destination/interface
+  // metadata leaves the corresponding witness `Declined` for the life of the
+  // socket instead of refusing foreign traffic. See `hick_onlink::admits_ingress`
+  // for the authoritative admission rules under `Declined` witnesses and
+  // `LinkDelivery`.
   //
   // Exactly one of the two enables below does anything on any given target —
   // `IP_PKTINFO` on Linux/Android/Apple/Windows, the `IP_RECVDSTADDR` +
@@ -744,30 +797,23 @@ fn try_bind_v4_inner(opts: MulticastOptionsV4) -> Result<UdpSocket, BindError> {
   // with no CI runner are the reason.
   #[cfg(has_ip_dstaddr_recvif)]
   verify_rx_dstaddr_recvif_v4(&std_sock)?;
-  // Best-effort: enabling kernel receive timestamps must not fail the bind on
-  // platforms that lack the sockopt — a missing timestamp just leaves
-  // RecvMeta::rx_time as None on every future receive. Unlike `set_recv_ttl_v4`
-  // below, that is not a harmless diagnostic gap: `selfsend.rs`'s
-  // `SelfSendTracker` degrades to content-only matching for the life of this
-  // socket without it, so a failed enable is reported rather than swallowed.
-  // No counter: try_bind_v4/try_bind_v6 are free functions with no
-  // per-endpoint `Stats` in reach — see the CHANGELOG for why that is
-  // deferred rather than solved with a process-wide counter here.
-  if let Err(_e) = platform::set_recv_timestamp(&std_sock) {
-    hick_trace::warn!(
-      interface_index = opts.interface_index(),
-      family = "IPv4",
-      error = %_e,
-      error_kind = ?_e.kind(),
-      "failed to enable kernel receive timestamps; self-send matching degrades \
-       to content-only for the life of this socket"
-    );
-  }
+  // Enable and read back kernel receive timestamps. Best-effort by default
+  // (warns and reports `recv_timestamp_enabled == false` so callers can count
+  // degraded sockets); strict when `opts.require_recv_timestamp()` is set.
+  let recv_timestamp_enabled = configure_recv_timestamp(
+    &std_sock,
+    opts.interface_index(),
+    "IPv4",
+    opts.require_recv_timestamp(),
+  )?;
   // Best-effort: enabling IP_RECVTTL surfaces the inbound TTL as a diagnostic on
   // `RecvMeta::hop_limit`. No admission decision reads it — §11's receive test
   // is about the destination address — so a missing value costs nothing.
   let _ = platform::set_recv_ttl_v4(&std_sock);
-  Ok(std_sock)
+  Ok(BoundUdpSocket {
+    socket: std_sock,
+    recv_timestamp_enabled,
+  })
 }
 
 /// Bind an IPv6 mDNS multicast UDP socket with reuse options set BEFORE bind.
@@ -779,6 +825,13 @@ fn try_bind_v4_inner(opts: MulticastOptionsV4) -> Result<UdpSocket, BindError> {
 /// interface is set via `IPV6_MULTICAST_IF` so that sends leave on the caller's
 /// chosen interface rather than the OS default.
 pub fn try_bind_v6(opts: MulticastOptionsV6) -> Result<UdpSocket, BindError> {
+  try_bind_v6_with_info(opts).map(BoundUdpSocket::into_socket)
+}
+
+/// Bind an IPv6 mDNS multicast UDP socket and return [`BoundUdpSocket`] so
+/// callers can observe whether kernel receive timestamps were enabled and
+/// verified without changing best-effort bind semantics.
+pub fn try_bind_v6_with_info(opts: MulticastOptionsV6) -> Result<BoundUdpSocket, BindError> {
   try_bind_v6_inner(opts).inspect_err(|_e| {
     hick_trace::warn!(error = %_e, "try_bind_v6 failed");
   })
@@ -1048,17 +1101,15 @@ thread_local! {
 /// diagnosable [`BindError`] instead of letting the bind silently return a
 /// socket configured differently than the caller asked for.
 ///
-/// One of two sockopt read-backs in this crate, and the two exist for different
-/// reasons — see `verify_rx_dstaddr_recvif_v4` above for the other. This one
-/// chases a KNOWN DEFECT: see `crate::platform::unix::set_multicast_hops_v6`
-/// for the rustix wrong-protocol-level bug, which landed on Linux's unrelated
-/// `IP_PASSSEC` boolean and reported success while the real hop limit stayed at
-/// its default of 1, violating the 255 RFC 6762 §11 requires. No other option
-/// these two functions set has a comparable history: the `IP_PKTINFO` enabler
-/// does fail the bind (see its call site), but on a plain error return, which no
-/// known defect turns into a false success; the timestamp and TTL enablers
-/// degrade legitimately and stay best-effort. Re-reading any of those would add
-/// a syscall without adding safety.
+/// One of the sockopt read-backs in this crate, and they exist for different
+/// reasons — see `verify_rx_dstaddr_recvif_v4` above and
+/// `configure_recv_timestamp` below. This one chases a KNOWN DEFECT: see
+/// `crate::platform::unix::set_multicast_hops_v6` for the rustix
+/// wrong-protocol-level bug, which landed on Linux's unrelated `IP_PASSSEC`
+/// boolean and reported success while the real hop limit stayed at its default
+/// of 1, violating the 255 RFC 6762 §11 requires. The `IP_PKTINFO` enabler
+/// fails the bind on a plain error return, and the TTL enabler is diagnostic
+/// best-effort.
 ///
 /// Unix-only: the read-back chokepoint (`get_int_sockopt`) only exists on
 /// this platform. Windows sets this option through `socket2`, which passes
@@ -1101,7 +1152,121 @@ thread_local! {
   static FORCE_APPLIED_HOPS_V6: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-fn try_bind_v6_inner(opts: MulticastOptionsV6) -> Result<UdpSocket, BindError> {
+/// Observation from enabling and reading back kernel receive timestamps.
+enum RecvTimestampProbe {
+  /// Target does not support kernel receive timestamps.
+  Unsupported,
+  /// `setsockopt` failed.
+  SetFailed(std::io::Error),
+  /// `getsockopt` read-back failed.
+  ReadBackFailed(std::io::Error),
+  /// `getsockopt` read-back returned a raw value (`0` = disabled, non-zero =
+  /// enabled; Linux returns `1`, BSD/macOS may return the `SO_TIMESTAMP`
+  /// bitmask).
+  ReadBack(i32),
+}
+
+// Test-only seam for `configure_recv_timestamp`: overrides the raw `getsockopt`
+// read-back value so tests can exercise zero (disabled) and non-zero bitmask
+// read-backs through the real `try_bind_v4_with_info` / `try_bind_v6_with_info`
+// call sequence. Reset before asserting so `--test-threads=1` runs stay isolated.
+#[cfg(test)]
+thread_local! {
+  static FORCE_RECV_TIMESTAMP_READBACK: std::cell::Cell<Option<i32>> =
+    const { std::cell::Cell::new(None) };
+}
+
+/// Decide the bind outcome from a receive-timestamp probe result.
+fn decide_recv_timestamp(
+  probe: RecvTimestampProbe,
+  interface_index: u32,
+  family: &'static str,
+  require: bool,
+) -> Result<bool, BindError> {
+  match probe {
+    RecvTimestampProbe::Unsupported => {
+      if require {
+        Err(BindError::RecvTimestampNotEnabled(
+          crate::error::RecvTimestampNotEnabledDetail::new(0),
+        ))
+      } else {
+        Ok(false)
+      }
+    }
+    RecvTimestampProbe::SetFailed(e) => {
+      if require {
+        return Err(BindError::Io(e));
+      }
+      hick_trace::warn!(
+        interface_index,
+        family,
+        error = %e,
+        error_kind = ?e.kind(),
+        "failed to enable kernel receive timestamps; self-send matching degrades \
+         to content-only for the life of this socket"
+      );
+      Ok(false)
+    }
+    RecvTimestampProbe::ReadBackFailed(e) => {
+      if require {
+        return Err(BindError::Io(e));
+      }
+      hick_trace::warn!(
+        interface_index,
+        family,
+        error = %e,
+        error_kind = ?e.kind(),
+        "failed to read back kernel receive timestamp option; treating receive \
+         timestamps as degraded for the life of this socket"
+      );
+      Ok(false)
+    }
+    RecvTimestampProbe::ReadBack(0) => {
+      if require {
+        return Err(BindError::RecvTimestampNotEnabled(
+          crate::error::RecvTimestampNotEnabledDetail::new(0),
+        ));
+      }
+      hick_trace::warn!(
+        interface_index,
+        family,
+        observed = 0_i32,
+        "kernel receive timestamp read-back reported disabled (0); self-send \
+         matching degrades to content-only for the life of this socket"
+      );
+      Ok(false)
+    }
+    RecvTimestampProbe::ReadBack(_) => Ok(true),
+  }
+}
+
+/// Enable and read back kernel receive timestamps on `sock`.
+fn configure_recv_timestamp(
+  sock: &UdpSocket,
+  interface_index: u32,
+  family: &'static str,
+  require: bool,
+) -> Result<bool, BindError> {
+  let probe = if !platform::supports_recv_timestamp() {
+    RecvTimestampProbe::Unsupported
+  } else if let Err(e) = platform::set_recv_timestamp(sock) {
+    RecvTimestampProbe::SetFailed(e)
+  } else {
+    match platform::get_recv_timestamp(sock) {
+      Ok(val) => {
+        #[cfg(test)]
+        let val = FORCE_RECV_TIMESTAMP_READBACK
+          .with(|cell| cell.get())
+          .unwrap_or(val);
+        RecvTimestampProbe::ReadBack(val)
+      }
+      Err(e) => RecvTimestampProbe::ReadBackFailed(e),
+    }
+  };
+  decide_recv_timestamp(probe, interface_index, family, require)
+}
+
+fn try_bind_v6_inner(opts: MulticastOptionsV6) -> Result<BoundUdpSocket, BindError> {
   // Resolve the requested egress interface (if any) before committing to it.
   // Only ONE of the three things that look-up can report fails the bind: an
   // index that names no interface, which is the deterministic negative and
@@ -1167,31 +1332,24 @@ fn try_bind_v6_inner(opts: MulticastOptionsV6) -> Result<UdpSocket, BindError> {
   // scope id survives it as a second interface witness for link-local sources;
   // nothing survives it for the destination.
   platform::set_recv_pktinfo_v6(&std_sock)?;
-  // Best-effort: enabling kernel receive timestamps must not fail the bind on
-  // platforms that lack the sockopt — a missing timestamp just leaves
-  // RecvMeta::rx_time as None on every future receive. Unlike
-  // `set_recv_hoplimit_v6` below, that is not a harmless diagnostic gap:
-  // `selfsend.rs`'s `SelfSendTracker` degrades to content-only matching for
-  // the life of this socket without it, so a failed enable is reported rather
-  // than swallowed. No counter: try_bind_v4/try_bind_v6 are free functions
-  // with no per-endpoint `Stats` in reach — see the CHANGELOG for why that is
-  // deferred rather than solved with a process-wide counter here.
-  if let Err(_e) = platform::set_recv_timestamp(&std_sock) {
-    hick_trace::warn!(
-      interface_index = opts.interface_index(),
-      family = "IPv6",
-      error = %_e,
-      error_kind = ?_e.kind(),
-      "failed to enable kernel receive timestamps; self-send matching degrades \
-       to content-only for the life of this socket"
-    );
-  }
+  // Enable and read back kernel receive timestamps. Best-effort by default
+  // (warns and reports `recv_timestamp_enabled == false` so callers can count
+  // degraded sockets); strict when `opts.require_recv_timestamp()` is set.
+  let recv_timestamp_enabled = configure_recv_timestamp(
+    &std_sock,
+    opts.interface_index(),
+    "IPv6",
+    opts.require_recv_timestamp(),
+  )?;
   // Best-effort: enabling IPV6_RECVHOPLIMIT surfaces the inbound hop limit as a
   // diagnostic on `RecvMeta::hop_limit`. No admission decision reads it — §11's
   // receive test is about the destination address — so a missing value costs
   // nothing.
   let _ = platform::set_recv_hoplimit_v6(&std_sock);
-  Ok(std_sock)
+  Ok(BoundUdpSocket {
+    socket: std_sock,
+    recv_timestamp_enabled,
+  })
 }
 
 /// Join the IPv4 mDNS multicast group on a specific interface.
@@ -2591,6 +2749,111 @@ mod r4_f5_tests {
     assert!(
       s2.only_v6().unwrap(),
       "the IPv6 mDNS socket must be bound IPV6_V6ONLY"
+    );
+  }
+
+  #[test]
+  fn decide_recv_timestamp_covers_all_probe_outcomes() {
+    use std::io;
+
+    assert!(
+      !decide_recv_timestamp(RecvTimestampProbe::Unsupported, 0, "IPv4", false).unwrap(),
+      "unsupported target degrades under best-effort mode"
+    );
+    let err = decide_recv_timestamp(RecvTimestampProbe::Unsupported, 0, "IPv4", true).unwrap_err();
+    assert!(err.is_recv_timestamp_not_enabled());
+    assert_eq!(
+      err
+        .try_unwrap_recv_timestamp_not_enabled()
+        .unwrap()
+        .observed(),
+      0
+    );
+
+    assert!(
+      !decide_recv_timestamp(
+        RecvTimestampProbe::SetFailed(io::Error::from(io::ErrorKind::PermissionDenied)),
+        1,
+        "IPv4",
+        false,
+      )
+      .unwrap(),
+      "setsockopt error degrades under best-effort mode"
+    );
+    let err = decide_recv_timestamp(
+      RecvTimestampProbe::SetFailed(io::Error::from(io::ErrorKind::PermissionDenied)),
+      1,
+      "IPv4",
+      true,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BindError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+
+    assert!(
+      !decide_recv_timestamp(
+        RecvTimestampProbe::ReadBackFailed(io::Error::from(io::ErrorKind::PermissionDenied)),
+        1,
+        "IPv6",
+        false,
+      )
+      .unwrap(),
+      "getsockopt read-back error degrades under best-effort mode"
+    );
+    let err = decide_recv_timestamp(
+      RecvTimestampProbe::ReadBackFailed(io::Error::from(io::ErrorKind::PermissionDenied)),
+      1,
+      "IPv6",
+      true,
+    )
+    .unwrap_err();
+    assert!(matches!(err, BindError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+
+    assert!(
+      !decide_recv_timestamp(RecvTimestampProbe::ReadBack(0), 2, "IPv4", false).unwrap(),
+      "zero read-back degrades under best-effort mode"
+    );
+    let err = decide_recv_timestamp(RecvTimestampProbe::ReadBack(0), 2, "IPv4", true).unwrap_err();
+    assert!(err.is_recv_timestamp_not_enabled());
+    assert_eq!(
+      err
+        .try_unwrap_recv_timestamp_not_enabled()
+        .unwrap()
+        .observed(),
+      0
+    );
+
+    assert!(
+      decide_recv_timestamp(RecvTimestampProbe::ReadBack(1), 2, "IPv4", true).unwrap(),
+      "Linux-style read-back 1 verifies enabled"
+    );
+    assert!(
+      decide_recv_timestamp(RecvTimestampProbe::ReadBack(0x0400), 2, "IPv6", true).unwrap(),
+      "BSD/macOS-style non-zero bitmask read-back verifies enabled"
+    );
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn windows_recv_timestamp_options_degrade_or_fail_strict() {
+    let strict =
+      try_bind_v4_with_info(MulticastOptionsV4::new(0).with_require_recv_timestamp(true));
+    if let Err(BindError::Io(ref e)) = strict
+      && is_environment_refusal(e)
+    {
+      return;
+    }
+    let err = strict.unwrap_err();
+    assert!(err.is_recv_timestamp_not_enabled());
+
+    let Some(bound) = expect_bind_or_skip(
+      "windows_recv_timestamp_options_degrade_or_fail_strict",
+      try_bind_v4_with_info(MulticastOptionsV4::new(0)),
+    ) else {
+      return;
+    };
+    assert!(
+      !bound.recv_timestamp_enabled(),
+      "Windows does not support kernel receive timestamps"
     );
   }
 }

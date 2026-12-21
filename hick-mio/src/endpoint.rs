@@ -18,7 +18,7 @@ use mio::{Registry, Token};
 use rand::{SeedableRng, rngs::StdRng};
 
 use hick_udp::{
-  onlink::{collect_local_subnets, is_loopback_interface},
+  onlink::{collect_local_subnets_checked, is_loopback_interface},
   selfsend::SelfSendTracker,
 };
 
@@ -167,6 +167,9 @@ pub struct Mdns {
   /// to the bound interface only, so an unrelated NIC's subnet cannot widen the
   /// trust boundary.
   pub(crate) local_subnets: Vec<(IpAddr, u8)>,
+  /// Per-family enumeration status for [`Self::local_subnets`], keeping IPv4
+  /// and IPv6 independent when one family's lookup fails.
+  pub(crate) local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// The interface both sockets are scoped to, and the link every inbound
   /// datagram is measured against.
   pub(crate) bound_interface: u32,
@@ -369,6 +372,7 @@ impl Mdns {
       stats.clone(),
     )?;
     let bound_interface = sockets.interface_index();
+    let (local_subnets, local_subnets_known) = collect_local_subnets_checked(bound_interface);
     Ok(Self {
       endpoint,
       services: HashMap::new(),
@@ -378,7 +382,8 @@ impl Mdns {
       selfsend: SelfSendTracker::new(),
       send_health: SendHealth::new(),
       events: EventQueue::new(),
-      local_subnets: collect_local_subnets(bound_interface),
+      local_subnets,
+      local_subnets_known,
       bound_interface,
       bound_is_loopback: is_loopback_interface(bound_interface),
       subnets_refreshed_at: std::time::Instant::now(),

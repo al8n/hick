@@ -13,7 +13,7 @@ use core::{
 };
 use hick_trace::*;
 use hick_udp::{
-  onlink::{BoundLink, admits_ingress},
+  onlink::{admits_ingress, bound_link_from_snapshot},
   selfsend::{ClockPair, RxDatagram, SelfSendMatch, SelfSendTracker},
 };
 use mdns_proto::{
@@ -263,6 +263,9 @@ pub(crate) struct State {
   /// other NIC's prefix can widen the gate; empty when enumeration failed, which
   /// the arm reads as no on-link evidence and so REFUSES a global source.
   pub(crate) local_subnets: Vec<(IpAddr, u8)>,
+  /// Per-family enumeration status for [`Self::local_subnets`], keeping IPv4
+  /// and IPv6 independent when one family's lookup fails.
+  pub(crate) local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// Max datagram size; used to size the scratch buffer for the encode/send
   /// path. Sourced from [`crate::ServerOptions::max_payload_size`].
   pub(crate) max_payload: usize,
@@ -320,6 +323,7 @@ impl State {
       bound_is_loopback: false,
       subnets_refreshed_at: StdInstant::now(),
       local_subnets: Vec::new(),
+      local_subnets_known: hick_udp::onlink::FamilyEnumeration::both(false),
       max_payload,
       max_recv,
       #[cfg(feature = "stats")]
@@ -1261,9 +1265,10 @@ impl State {
     // §11 compares against the interface's configuration as it is, so the
     // snapshot is re-read once it ages past the shared interval. One clock read
     // per datagram; one enumeration per interval at most.
-    hick_udp::onlink::refresh_subnets_if_stale(
+    hick_udp::onlink::refresh_subnet_snapshot_if_stale(
       self.bound_interface,
       &mut self.local_subnets,
+      &mut self.local_subnets_known,
       &mut self.subnets_refreshed_at,
     );
     // Both facts §11 selects its arms by are WITNESSES minted by THIS crate's
@@ -1276,10 +1281,11 @@ impl State {
       meta.peer(),
       destination,
       meta.delivery(),
-      BoundLink::new(
+      bound_link_from_snapshot(
         self.bound_interface,
         self.bound_is_loopback,
         &self.local_subnets,
+        self.local_subnets_known,
       ),
       iface,
     );

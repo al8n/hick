@@ -537,6 +537,7 @@ fn ingress_admits(a: Arrival, subnets: &[(IpAddr, u8)], bound_is_loopback: bool)
   // hold index 5 on the host running this, so neither its subnets nor its
   // loopback flag may be allowed to decide these cases.
   s.local_subnets = subnets.to_vec();
+  s.local_subnets_known = hick_udp::onlink::FamilyEnumeration::both(!subnets.is_empty());
   s.bound_is_loopback = bound_is_loopback;
 
   let body = vec![0u8; 12];

@@ -167,6 +167,25 @@ impl RxDestinationNotEnabledDetail {
   }
 }
 
+/// Detail for [`BindError::RecvTimestampNotEnabled`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
+#[display("kernel receive timestamps not enabled (observed {observed}; must be non-zero)")]
+pub struct RecvTimestampNotEnabledDetail {
+  observed: i32,
+}
+impl RecvTimestampNotEnabledDetail {
+  /// Build a new detail payload.
+  #[inline(always)]
+  pub(crate) const fn new(observed: i32) -> Self {
+    Self { observed }
+  }
+  /// What `getsockopt` reported (`0` when unsupported or not held by the kernel).
+  #[inline(always)]
+  pub const fn observed(&self) -> i32 {
+    self.observed
+  }
+}
+
 /// Detail for [`ParseRecvMetaError::BufferTooShort`].
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, thiserror::Error)]
 #[display("cmsg buffer too short: needed {needed} bytes, had {have}")]
@@ -248,50 +267,17 @@ pub enum BindError {
   ///
   /// Raised only on the four BSDs, where those two options are how
   /// `recv_with_meta` witnesses an IPv4 datagram's destination and receiving
-  /// interface. Unlike `IP_PKTINFO`, they are TWO cmsgs the kernel allocates
-  /// separately, and `multicast::parse_dstaddr_recvif_v4` reports each witness on
-  /// its own — it fails only when NEITHER arrived. So a socket that holds one
-  /// option and not the other is a real state, and it loses one isolation
-  /// dimension while keeping the other:
-  ///
-  /// * `IP_RECVDSTADDR` not held — the destination is `Declined` on every
-  ///   datagram, so the whole destination partition goes with it
-  ///   ([`Refuse::ForeignGroup`](hick_onlink::Refuse::ForeignGroup),
-  ///   [`BroadcastAddressed`](hick_onlink::Refuse::BroadcastAddressed),
-  ///   [`DestinationNotHeld`](hick_onlink::Refuse::DestinationNotHeld) and the
-  ///   rest). The interface is still `Witnessed`, so
-  ///   [`ForeignLink`](hick_onlink::Refuse::ForeignLink) still refuses a
-  ///   datagram from another link;
-  /// * `IP_RECVIF` not held — the mirror image. The interface is `Declined`, so
-  ///   `ForeignLink` is unreachable for IPv4, while the destination is still
-  ///   `Witnessed` and every refusal in the destination partition still fires.
-  ///
-  /// Neither half is "isolating nothing", and neither is silent: the drivers count
-  /// a degraded admission on `ingress_witness_declined`. What survives on the
-  /// destination side once it is `Declined` is decided ENTIRELY by the kernel's
-  /// coarse [`LinkDelivery`](hick_onlink::LinkDelivery), so it is enumerated
-  /// rather than summarised:
-  ///
-  /// * `Some(Broadcast)` — refused,
-  ///   [`BroadcastDelivery`](hick_onlink::Refuse::BroadcastDelivery). OpenBSD and
-  ///   NetBSD only, the two targets `libc` binds `MSG_BCAST` for;
-  /// * `Some(Multicast)` — **admitted**,
-  ///   [`BlindMulticastDelivery`](hick_onlink::Admit::BlindMulticastDelivery). It
-  ///   names no group and the source arm NEVER RUNS, so an out-of-prefix
-  ///   multicast source is admitted and
-  ///   [`SourceOffLink`](hick_onlink::Refuse::SourceOffLink) has no say. OpenBSD
-  ///   and NetBSD only;
-  /// * `Some(Unicast)` — the source arm runs, so `SourceOffLink` refuses an
-  ///   out-of-prefix source. OpenBSD and NetBSD only;
-  /// * `None` — every other supported target, which binds neither flag: the
-  ///   source arm runs and `SourceOffLink` refuses an out-of-prefix source.
-  ///
-  /// What justifies failing the bind is narrower than any of that and still
-  /// sufficient: losing EITHER witness dimension is a permanent, per-socket loss
-  /// of half the trust boundary that no return code reported, and the read-back is
-  /// the only thing that sees it.
+  /// interface. Losing either witness dimension turns that witness `Declined`
+  /// for the life of the socket; see [`hick_onlink::admits_ingress`] for the
+  /// exact admission rules under `Declined` witnesses and [`hick_onlink::LinkDelivery`].
   #[error(transparent)]
   RxDestinationNotEnabled(RxDestinationNotEnabledDetail),
+
+  /// The caller requested strict kernel receive timestamps
+  /// (`with_require_recv_timestamp(true)`), but the platform does not support
+  /// them or the read-back showed the kernel did not enable the option.
+  #[error(transparent)]
+  RecvTimestampNotEnabled(RecvTimestampNotEnabledDetail),
 
   /// An I/O error occurred.
   #[error(transparent)]
