@@ -12,7 +12,8 @@
 //!   freshness policy the three hosted drivers share, and it needs a monotonic
 //!   clock;
 //! * [`reports_rx_interface`] answers the capability question for THIS crate's
-//!   own [`recv_with_meta`](crate::recv_with_meta) — and for nothing else.
+//!   own `recv_with_meta` (Unix) / `resolve_recv_with_meta` (Windows) — and for
+//!   nothing else.
 //!
 //! The split is not cosmetic. A rule that read a clock or an interface table
 //! could not run on the bare-metal drivers, which have neither; and a driver
@@ -34,7 +35,8 @@ pub use hick_onlink::{
 
 use crate::multicast::{InterfaceLookup, lookup_interface};
 
-/// Whether **this crate's own** [`recv_with_meta`](crate::recv_with_meta)
+/// Whether **this crate's own** `recv_with_meta` (Unix) or
+/// `resolve_recv_with_meta` (Windows)
 /// reports the interface a datagram from `src`'s address family arrived on. The
 /// family is the peer's because the sockets are `IPV6_V6ONLY`, so a peer's
 /// family is always the receiving socket's.

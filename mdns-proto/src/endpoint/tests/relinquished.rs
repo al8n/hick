@@ -52,7 +52,6 @@ fn a_draining_predecessors_echo_does_not_retire_the_replacement_at_its_host() {
   );
 }
 
-
 /// THE DEFECT, after the goodbye has COMPLETED — round 3's exact scenario.
 ///
 /// The withdrawing route is gone by the time the echo lands: `drain_completed_
@@ -78,7 +77,11 @@ fn a_completed_withdrawals_echo_does_not_retire_the_replacement_at_its_host() {
   // Drain it to completion: the route is freed and the item removed, so the
   // relinquished set survives only in the retention list.
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   // The name is free again, so the replacement can even reuse `A`'s INSTANCE
   // name — the sharpest form of the takeover.
@@ -110,7 +113,6 @@ fn a_completed_withdrawals_echo_does_not_retire_the_replacement_at_its_host() {
      assert exactly our relinquished rdata, it does not suppress it forever"
   );
 }
-
 
 /// The DROP above is now counted, not merely silent. Same setup as
 /// [`a_completed_withdrawals_echo_does_not_retire_the_replacement_at_its_host`]:
@@ -179,7 +181,6 @@ fn dropping_a_labelled_host_match_increments_relinquished_host_conflicts_suppres
   );
 }
 
-
 /// THE SECTION, and the serious half of the pair: a CONFORMING responder
 /// reaches this with ORDINARY TRAFFIC.
 ///
@@ -215,7 +216,11 @@ fn an_address_in_a_section_we_never_wrote_one_in_is_not_our_echo() {
   let snap = announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[a1]);
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   let b_handle = register_with_addr_sets(
     &mut e,
@@ -262,7 +267,6 @@ fn an_address_in_a_section_we_never_wrote_one_in_is_not_our_echo() {
   );
 }
 
-
 /// THE CACHE-FLUSH BIT. `rclass()` masks it off and `cache_flush()` preserves
 /// it, and neither tier of the screen used to read either.
 ///
@@ -289,7 +293,11 @@ fn a_record_without_the_cache_flush_bit_is_not_our_echo() {
   let snap = announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[a1]);
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   let b_handle = register_with_addr_sets(
     &mut e,
@@ -320,7 +328,6 @@ fn a_record_without_the_cache_flush_bit_is_not_our_echo() {
   );
 }
 
-
 /// …and the section rule is PER RRTYPE, not "the answer section".
 ///
 /// The RFC 6762 §6.1 instance NSEC is the one identity this crate transmits in
@@ -340,7 +347,11 @@ fn the_instance_nsec_is_screened_in_the_section_it_was_written_in_and_no_other()
   let snap = announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[addr]);
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   // The successor reuses the vacated instance name, so the NSEC routes to it.
   let b_handle = register_with_addr_sets(
@@ -374,7 +385,6 @@ fn the_instance_nsec_is_screened_in_the_section_it_was_written_in_and_no_other()
      additional one, and an answer-section NSEC is no echo of ours"
   );
 }
-
 
 /// The INSTANCE half of the same defect: same-name reuse with changed SRV rdata
 /// reaches a false RFC 6762 §8.1 probe defeat by the same route.
@@ -415,7 +425,11 @@ fn a_relinquished_instances_echo_does_not_defeat_the_probe_of_its_successor() {
   let snap = announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[addr]);
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   // The successor takes the same instance name on a different port.
   let mut recs = ServiceRecords::new(
@@ -426,12 +440,7 @@ fn a_relinquished_instances_echo_does_not_defeat_the_probe_of_its_successor() {
     120,
   );
   recs.add_a(addr);
-  let b_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   // The predecessor's own SRV (port 631) — rdata `B` does not hold.
@@ -453,7 +462,6 @@ fn a_relinquished_instances_echo_does_not_defeat_the_probe_of_its_successor() {
     "SRV rdata this endpoint never asserted at this instance is a real conflict"
   );
 }
-
 
 /// THE USURPATION, end to end — the scenario the history screen used to allow.
 ///
@@ -531,7 +539,9 @@ fn a_relinquished_echo_defers_the_successors_probe_rather_than_renaming_it() {
     "…after waiting one second exactly"
   );
   assert!(
-    !drain_updates(&mut e, b_handle).iter().any(ServiceUpdate::is_renamed),
+    !drain_updates(&mut e, b_handle)
+      .iter()
+      .any(ServiceUpdate::is_renamed),
     "…and it is NOT a rename: §8.1's defeat is what renames, and this defeat is \
      not yet known to be one"
   );
@@ -586,7 +596,6 @@ fn a_relinquished_echo_defers_the_successors_probe_rather_than_renaming_it() {
      than never, which is the whole of what the deferral costs"
   );
 }
-
 
 /// The GHOST half of the same deferral: nothing answers the retry, so the name
 /// is claimed.
@@ -673,11 +682,12 @@ fn a_ghosts_echo_costs_the_successor_one_second_and_not_the_name() {
      nothing else"
   );
   assert!(
-    !drain_updates(&mut e, b_handle).iter().any(ServiceUpdate::is_renamed),
+    !drain_updates(&mut e, b_handle)
+      .iter()
+      .any(ServiceUpdate::is_renamed),
     "…and no rename was ever queued"
   );
 }
-
 
 /// THE USURPATION SURVIVING THE PROBE — packet loss lets the successor finish,
 /// so the incumbent's next response arrives in row C instead of row B.
@@ -778,11 +788,12 @@ fn an_incumbents_response_reverts_a_successor_that_established_inside_the_window
      that can tell a live incumbent from our own ghost"
   );
   assert!(
-    !drain_updates(&mut e, b_handle).iter().any(ServiceUpdate::is_renamed),
+    !drain_updates(&mut e, b_handle)
+      .iter()
+      .any(ServiceUpdate::is_renamed),
     "…so nothing is renamed on the evidence of one response"
   );
 }
-
 
 /// THE SAME USURPATION, REACHED THROUGH THE HOST ROLE — when the instance name
 /// and the host name are ONE name.
@@ -848,7 +859,9 @@ fn an_incumbents_labelled_defence_defers_a_successor_whose_instance_is_its_host(
        which EVENT this record becomes, not whether it is a conflict — dropped \
        here, B probes and announces over a peer that is defending correctly"
     );
-    at = at.checked_add(core::time::Duration::from_millis(10)).unwrap();
+    at = at
+      .checked_add(core::time::Duration::from_millis(10))
+      .unwrap();
     e.handle_service_timeout(b_handle, at).unwrap();
     assert_ne!(
       svc_state(&e, b_handle),
@@ -871,7 +884,9 @@ fn an_incumbents_labelled_defence_defers_a_successor_whose_instance_is_its_host(
      test proves nothing about a SUSTAINED defence"
   );
   assert!(
-    !drain_updates(&mut e, b_handle).iter().any(ServiceUpdate::is_renamed),
+    !drain_updates(&mut e, b_handle)
+      .iter()
+      .any(ServiceUpdate::is_renamed),
     "…and no rename was queued for any of them"
   );
 
@@ -886,7 +901,6 @@ fn an_incumbents_labelled_defence_defers_a_successor_whose_instance_is_its_host(
      terminal: role precedence over the event is exactly what did not change"
   );
 }
-
 
 /// THE SAME NAME, THE SAME PEER, ONE LIFECYCLE STATE LATER — and the record used
 /// to vanish.
@@ -960,10 +974,9 @@ fn an_incumbents_labelled_address_reverts_a_successor_whose_instance_is_its_host
     "precondition: the loss let the successor finish probing and announce"
   );
   assert!(
-    at
-      < now
-        .checked_add(EndpointConfig::new().relinquished_retention())
-        .unwrap(),
+    at < now
+      .checked_add(EndpointConfig::new().relinquished_retention())
+      .unwrap(),
     "precondition: and it got there INSIDE the retention window, so the \
      incumbent's next defence still carries the label"
   );
@@ -993,7 +1006,9 @@ fn an_incumbents_labelled_address_reverts_a_successor_whose_instance_is_its_host
      claiming nothing while it runs"
   );
   assert!(
-    !drain_updates(&mut e, b_handle).iter().any(ServiceUpdate::is_renamed),
+    !drain_updates(&mut e, b_handle)
+      .iter()
+      .any(ServiceUpdate::is_renamed),
     "…so nothing is renamed on the evidence of one response"
   );
   assert!(
@@ -1004,7 +1019,6 @@ fn an_incumbents_labelled_address_reverts_a_successor_whose_instance_is_its_host
      carries the host rule's AUTHORITY, never its verdict"
   );
 }
-
 
 /// …and the host role it now carries is read by the identical-rdata precondition
 /// too, which is the other half of the same correction.
@@ -1070,7 +1084,6 @@ fn a_labelled_address_this_service_publishes_is_no_conflict_at_a_shared_name() {
     "…and the name is untouched either way"
   );
 }
-
 
 /// A UNICAST-ONLY GENERATION DISOWNS NOTHING, because no multicast copy of its
 /// bytes ever existed.
@@ -1154,7 +1167,10 @@ fn a_unicast_only_generation_does_not_screen_a_genuine_peer_conflict() {
   // …and is torn down, snapshot and all.
   let snap = e.service_withdrawal_snapshot_for_test(a_handle);
   assert!(
-    !crate::transmit::Family::V4.pick_ref(&snap.owned).a_slice().is_empty(),
+    !crate::transmit::Family::V4
+      .pick_ref(&snap.owned)
+      .a_slice()
+      .is_empty(),
     "precondition: the goodbye's half DOES own the host address — the legacy \
      querier caches it, so a §10.1 goodbye must retract it"
   );
@@ -1187,7 +1203,6 @@ fn a_unicast_only_generation_does_not_screen_a_genuine_peer_conflict() {
      strength of a datagram addressed to one ephemeral port"
   );
 }
-
 
 /// The RFC 6762 §9 RENAME is the other point a record set stops being published,
 /// and its detached goodbye is not enough on its own: a SURVIVING rename's
@@ -1241,12 +1256,7 @@ fn a_renamed_away_instances_echo_does_not_conflict_after_its_goodbye_is_reclaime
     120,
   );
   recs.add_a(addr);
-  let b_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
   e.note_service_announced_for_test(b_handle, true, &[addr], &[]);
   assert!(
     e.detached_withdrawal_owed_for(&old).is_none(),
@@ -1263,7 +1273,6 @@ fn a_renamed_away_instances_echo_does_not_conflict_after_its_goodbye_is_reclaime
      re-probing, never a drop it cannot"
   );
 }
-
 
 /// FORCE-REMOVAL relinquishes too, so it retains too.
 ///
@@ -1303,12 +1312,7 @@ fn a_force_removed_services_echo_does_not_retire_its_replacement() {
     120,
   );
   recs.add_a(a2);
-  let b_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let n = build_host_a_response(&mut buf, &host, a1);
@@ -1334,7 +1338,6 @@ fn a_force_removed_services_echo_does_not_retire_its_replacement() {
   );
 }
 
-
 /// The same duty for a force-removal that lands MID-GOODBYE: dropping the
 /// route-attached withdrawal item removes the last resident copy of a set this
 /// endpoint transmitted, which is the same relinquishment
@@ -1348,7 +1351,11 @@ fn force_removing_a_draining_service_retains_the_item_it_drops() {
   let a2 = Ipv4Addr::new(192, 168, 1, 9);
 
   let a_handle = register_service_with_a(&mut e, "A._ipp._tcp.local.", "shared-host.local.", a1);
-  e.begin_withdrawal(a_handle, announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[a1]), now);
+  e.begin_withdrawal(
+    a_handle,
+    announced_snapshot(&e.service(a_handle).unwrap().records().clone(), &[a1]),
+    now,
+  );
   assert!(
     e.route_withdrawal_owed(a_handle).is_some(),
     "the goodbye is still draining"
@@ -1383,7 +1390,6 @@ fn force_removing_a_draining_service_retains_the_item_it_drops() {
   );
 }
 
-
 /// THE OPPOSITE ERROR, and the more serious one: a relinquishment that
 /// TRANSMITTED NOTHING must screen nothing.
 ///
@@ -1410,12 +1416,19 @@ fn a_never_transmitted_withdrawal_does_not_screen_a_genuine_peer_conflict() {
   let a_handle = register_service_with_a(&mut e, "Printer._ipp._tcp.local.", "h.local.", a1);
   let snap = e.service_withdrawal_snapshot_for_test(a_handle);
   assert!(
-    snap.owned.iter().all(crate::service::EmittedRecords::is_empty),
+    snap
+      .owned
+      .iter()
+      .all(crate::service::EmittedRecords::is_empty),
     "a never-announced service must report no exposure"
   );
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the empty goodbye completes at once");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the empty goodbye completes at once"
+  );
   assert!(
     e.relinquished.is_empty(),
     "a relinquishment with no transmitted record must retain no row: there is \
@@ -1431,12 +1444,7 @@ fn a_never_transmitted_withdrawal_does_not_screen_a_genuine_peer_conflict() {
     120,
   );
   recs.add_a(a2);
-  let b_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // A GENUINE incumbent answers for both names with rdata that happens to match
   // what `A` was configured with — the peer's own address, and the port `A`
@@ -1457,7 +1465,6 @@ fn a_never_transmitted_withdrawal_does_not_screen_a_genuine_peer_conflict() {
      so it is §8.1's defeat and renames"
   );
 }
-
 
 /// `Duration::ZERO` retains nothing that is ever live, so the screen reduces to
 /// the withdrawal items still resident — the documented way to turn the
@@ -1492,14 +1499,17 @@ fn a_zero_retention_window_keeps_only_the_resident_half_of_the_screen() {
   assert!(host_conflicted(&mut e, &buf[..n], now).is_empty());
   // Retention half: disabled, so completing the goodbye reopens the window.
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
   assert_eq!(
     host_conflicted(&mut e, &buf[..n], now),
     std::vec![b_handle],
     "with a zero window nothing is retained past the item"
   );
 }
-
 
 /// PARTIAL-FAMILY DELIVERY MUST NOT BECOME GLOBAL EXPOSURE — the screen half.
 ///
@@ -1524,7 +1534,8 @@ fn a_relinquished_generation_is_disowned_only_on_the_family_that_carried_it() {
   let a2 = Ipv4Addr::new(192, 168, 1, 9);
 
   // `A` announces, IPv4 accepts, IPv6 refuses. Then it is torn down.
-  let a_handle = register_service_with_a(&mut e, "Printer._ipp._tcp.local.", "shared-host.local.", a1);
+  let a_handle =
+    register_service_with_a(&mut e, "Printer._ipp._tcp.local.", "shared-host.local.", a1);
   let snap = crate::service::WithdrawalSnapshot::announced(
     e.service(a_handle).unwrap().records().clone(),
     on_v4_only(
@@ -1543,7 +1554,11 @@ fn a_relinquished_generation_is_disowned_only_on_the_family_that_carried_it() {
   );
   e.begin_withdrawal(a_handle, snap, now);
   let freed = finish_withdrawal(&mut e, a_handle, now);
-  assert_eq!(freed, std::vec![a_handle], "the goodbye must have completed");
+  assert_eq!(
+    freed,
+    std::vec![a_handle],
+    "the goodbye must have completed"
+  );
 
   // The replacement takes both owner names with its own address and port.
   let mut recs = ServiceRecords::new(
@@ -1554,9 +1569,7 @@ fn a_relinquished_generation_is_disowned_only_on_the_family_that_carried_it() {
     120,
   );
   recs.add_a(a2);
-  let b_handle = e
-    .try_register_service(ServiceSpec::new(recs), now)
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let n = build_host_a_response(&mut buf, &host, a1);
@@ -1587,7 +1600,6 @@ fn a_relinquished_generation_is_disowned_only_on_the_family_that_carried_it() {
      probe — IPv6 never heard that SRV from us"
   );
 }
-
 
 /// The same rule for a still-RESIDENT withdrawal item, which is the screen's
 /// first source and answers before any retention row exists.
@@ -1641,7 +1653,6 @@ fn a_draining_withdrawals_exposure_screens_only_the_family_it_reached() {
      peer's"
   );
 }
-
 
 /// HISTORY ASSERTS TRANSMITTED BYTES, NOT CLASSIFIER-ACCEPTED FORMS.
 ///
@@ -1762,7 +1773,6 @@ fn a_conforming_nsec_this_endpoint_never_encoded_is_not_disowned_as_its_own_echo
   );
 }
 
-
 /// THE HISTORY SCREEN IS PER RECORD, NOT PER CANDIDATE SERVICE.
 ///
 /// `Endpoint::relinquished_asserts` is a whole-record answer, but the conflict
@@ -1823,11 +1833,15 @@ fn the_history_screen_runs_once_per_record_however_many_services_match() {
 
   let src: core::net::SocketAddr = "192.168.1.99:5353".parse().unwrap();
   e.history_screens = 0;
-  let conflicts = route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::NotFromUs))
-    .into_iter()
-    .filter_map(Result::ok)
-    .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_host_conflict()))
-    .count();
+  let conflicts = route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::NotFromUs),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_host_conflict()))
+  .count();
   assert_eq!(
     conflicts,
     RECORDS * SERVICES,
@@ -1841,7 +1855,6 @@ fn the_history_screen_runs_once_per_record_however_many_services_match() {
      hostile packet's receive cost by the fan-out width"
   );
 }
-
 
 /// PARTIAL-FAMILY DELIVERY MUST NOT BECOME GLOBAL EXPOSURE — the goodbye half,
 /// which is independent of the screen.
@@ -1918,7 +1931,6 @@ fn a_family_that_carried_nothing_owes_no_goodbye() {
     "a renamed-away name IPv6 never carried owes IPv6 no goodbye either"
   );
 }
-
 
 /// THE CAPACITY REGRESSION: reaching the retention ceiling must cost a cheaper
 /// REPRESENTATION, never this endpoint's willingness to adjudicate.
@@ -2066,7 +2078,6 @@ fn the_relinquished_ceiling_spills_to_identities_rather_than_disabling_the_endpo
   );
 }
 
-
 /// The compact tier has a ceiling of its own, and reaching IT costs only the
 /// identities that did not fit.
 ///
@@ -2095,8 +2106,8 @@ fn the_compact_relinquished_ceiling_costs_only_what_did_not_fit() {
   // Enough distinct generations to fill both tiers. Each contributes one address
   // identity plus its SRV / TXT / NSEC forms, so the compact ceiling is reached
   // well before this many.
-  let generations =
-    super::super::relinquished::MAX_RELINQUISHED_RRSETS + super::super::relinquished::MAX_RELINQUISHED_IDENTITIES;
+  let generations = super::super::relinquished::MAX_RELINQUISHED_RRSETS
+    + super::super::relinquished::MAX_RELINQUISHED_IDENTITIES;
   for i in 0..generations {
     retain_generation(
       &mut e,
@@ -2130,11 +2141,8 @@ fn the_compact_relinquished_ceiling_costs_only_what_did_not_fit() {
     120,
   );
   successor.add_a(Ipv4Addr::new(10, 0, 0, 7));
-  e.try_register_service(
-    ServiceSpec::new(successor),
-    at,
-  )
-  .unwrap();
+  e.try_register_service(ServiceSpec::new(successor), at)
+    .unwrap();
   let mut buf = [0u8; 512];
   let n = build_host_a_response(
     &mut buf,
@@ -2155,7 +2163,6 @@ fn the_compact_relinquished_ceiling_costs_only_what_did_not_fit() {
     "both tiers full is still not a reason to stop adjudicating"
   );
 }
-
 
 /// THE COMPACT TIER'S SECOND PER-FAMILY COLLAPSE: an identity two generations
 /// transmitted on DIFFERENT families must expire on EACH FAMILY'S OWN window.
@@ -2278,7 +2285,6 @@ fn a_merged_compact_identity_expires_on_each_familys_own_window() {
   );
 }
 
-
 /// RAPID SAME-OWNER REUSE: `R1 → R2 → R3` at ONE instance/host pair.
 ///
 /// The list used to be keyed by owner pair, so relinquishing a second rdata
@@ -2314,11 +2320,7 @@ fn every_relinquished_generation_of_one_owner_pair_screens_to_its_own_expiry() {
     );
     e.retain_relinquished(
       recs,
-      on_both(
-        emitted.clone(),
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(emitted.clone(), std::vec::Vec::new(), std::vec::Vec::new()),
       now + core::time::Duration::from_millis(i as u64),
     );
   }
@@ -2336,12 +2338,7 @@ fn every_relinquished_generation_of_one_owner_pair_screens_to_its_own_expiry() {
     9999,
     120,
   );
-  let b_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let b_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   for port in [631u16, 632, 633] {
@@ -2361,7 +2358,6 @@ fn every_relinquished_generation_of_one_owner_pair_screens_to_its_own_expiry() {
     "rdata no generation ever carried is a real conflict"
   );
 }
-
 
 /// An IDENTICAL generation relinquished twice is ONE row whose window takes the
 /// LATER expiry — the merge that is safe, because the identity set is the same
@@ -2391,20 +2387,12 @@ fn an_identical_relinquished_generation_merges_by_extending_its_window() {
   let later = now + core::time::Duration::from_secs(1);
   e.retain_relinquished(
     recs.clone(),
-    on_both(
-      emitted.clone(),
-      std::vec::Vec::new(),
-      std::vec::Vec::new(),
-    ),
+    on_both(emitted.clone(), std::vec::Vec::new(), std::vec::Vec::new()),
     now,
   );
   e.retain_relinquished(
     recs,
-    on_both(
-      emitted,
-      std::vec::Vec::new(),
-      std::vec::Vec::new(),
-    ),
+    on_both(emitted, std::vec::Vec::new(), std::vec::Vec::new()),
     later,
   );
   assert_eq!(e.relinquished.len(), 1, "the same generation is one row");
@@ -2414,4 +2402,3 @@ fn an_identical_relinquished_generation_merges_by_extending_its_window() {
     "and it screens to the LATER of the two windows"
   );
 }
-

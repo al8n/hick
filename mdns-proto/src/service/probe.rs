@@ -34,10 +34,7 @@ where
       && self.pending_transmits.iter().all(Option::is_none)
       && self.awaiting_confirm.is_none()
       && !self.probe_on_wire
-      && matches!(
-        self.state,
-        ServiceState::Init | ServiceState::Probing(_)
-      )
+      && matches!(self.state, ServiceState::Init | ServiceState::Probing(_))
   }
 
   /// THE one way this service re-enters RFC 6762 §8's startup steps.

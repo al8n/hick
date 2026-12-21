@@ -141,7 +141,11 @@ pub(super) enum PeerRdata {
 
 impl PeerRdata {
   pub(super) const fn from_identical(identical: bool) -> Self {
-    if identical { Self::Identical } else { Self::Different }
+    if identical {
+      Self::Identical
+    } else {
+      Self::Different
+    }
   }
 }
 
@@ -304,7 +308,6 @@ where
     self.probe_defeated || self.tiebreak_lost
   }
 
-
   /// Whether this name is still PRE-AUTHORITATIVE: rows A and B of the §8
   /// conflict matrix on [`Service::handle_preauthoritative_conflict`].
   ///
@@ -323,9 +326,7 @@ where
   pub(super) fn is_preauthoritative(&self) -> bool {
     match self.state {
       ServiceState::Init | ServiceState::Probing(_) => true,
-      ServiceState::Announcing(0) => {
-        !self.generation_advertised && self.awaiting_confirm.is_none()
-      }
+      ServiceState::Announcing(0) => !self.generation_advertised && self.awaiting_confirm.is_none(),
       _ => false,
     }
   }

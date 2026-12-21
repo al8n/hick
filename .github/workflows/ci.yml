@@ -103,6 +103,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
 
+  # Native execution on Windows so `hick-udp`'s `WSARecvMsg` receive path and
+  # the hosted drivers' loopback suites are actually executed, not merely
+  # compiled and linted, and `hick-udp`'s Windows rustdoc is verified under
+  # `-D warnings`.
+  windows-test:
+    name: Test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build hick-udp documentation on Windows (default features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p hick-udp --no-deps
+      - name: Build hick-udp documentation on Windows (all features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p hick-udp --all-features --no-deps
+      - run: cargo test -p hick-udp --all-features --no-fail-fast
+      - run: cargo test -p hick-mio --all-features --no-fail-fast
+      - run: cargo test -p hick-reactor --features tokio,stats --no-fail-fast
+      - run: cargo test -p hick-test-support --no-fail-fast
+
   # Cross-compile-check the supported non-host targets so a libc-constant /
   # cfg-availability regression is caught before release.
   # FreeBSD covers freebsdlike (incl. DragonFly); NetBSD covers netbsdlike (incl.
@@ -794,6 +821,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings --cfg docsrs
         run: cargo doc --workspace --all-features --no-deps
+      - name: Build documentation (mdns-proto bare no-default-features)
+        env:
+          RUSTDOCFLAGS: -D warnings --cfg docsrs
+        run: cargo doc -p mdns-proto --no-default-features --no-deps
       - name: Documentation checks (private intra-doc links, snapshots, callees)
         run: cargo run -p xtask -- doc-check --require-all
       - name: Unsafe-code policy and allowlist check

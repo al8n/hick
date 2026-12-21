@@ -40,8 +40,7 @@ pub(crate) const CONFLICT_BURST_LEN: usize = 15;
 /// The period [`CONFLICT_BURST_LEN`] conflicts must fall inside for §8.1's flood
 /// limit to apply — and, once it applies, the span of total quiet that releases
 /// it again.
-pub(crate) const CONFLICT_BURST_WINDOW: core::time::Duration =
-  core::time::Duration::from_secs(10);
+pub(crate) const CONFLICT_BURST_WINDOW: core::time::Duration = core::time::Duration::from_secs(10);
 
 /// The floor §8.1 puts under the start of each successive probe sequence once
 /// [`CONFLICT_BURST_LEN`] conflicts have fallen inside one

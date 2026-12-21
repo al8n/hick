@@ -1,3 +1,4 @@
+mod changelog_check;
 mod doc_check;
 mod miri_test;
 mod quote_check;
@@ -30,6 +31,16 @@ fn run() -> Result<(), Error> {
   };
 
   match command.as_str() {
+    "changelog-check" => {
+      let mut require_tags = false;
+      for arg in args {
+        match arg.as_str() {
+          "--require-tags" => require_tags = true,
+          other => return Err(format!("unexpected changelog-check argument: {other}").into()),
+        }
+      }
+      changelog_check::run(require_tags)?;
+    }
     "quote-check" => {
       let mut fetch = false;
       let mut include_ignored = false;
@@ -125,6 +136,7 @@ fn print_help() {
   println!(
     "\
 Usage:
+  cargo run -p xtask -- changelog-check [--require-tags]
   cargo run -p xtask -- quote-check [--fetch] [--include-ignored] [<spec-dir>]
   cargo run -p xtask -- doc-check [--require-all] [--bless]
   cargo run -p xtask -- shim-check
@@ -132,6 +144,10 @@ Usage:
   cargo run -p xtask -- miri-test --borrows <stacked|tree> [--canary <feature>] <crate> [test-name-filter]
   cargo run -p xtask -- unsafe-check
   cargo run -p xtask -- gate-crates [--miri]
+
+`changelog-check` verifies `CHANGELOG.md` heading structure and checks that
+released entries do not claim versions ahead of the repository's `v*` git tags.
+Pass `--require-tags` to fail if no `v*` git tags are present locally.
 
 `quote-check` verifies RFC quotations in workspace `.rs` and `.md` comments
 against cached RFC texts in `{}` (pass `--fetch` to download missing RFCs).

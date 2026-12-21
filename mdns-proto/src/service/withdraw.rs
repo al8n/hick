@@ -197,9 +197,7 @@ impl RecordExposure {
           };
           let was_all = *slot;
           *slot = true;
-          if !was_all
-            && let Some(out_subs) = out.subtypes.get_mut(family_idx)
-          {
+          if !was_all && let Some(out_subs) = out.subtypes.get_mut(family_idx) {
             for sub in configured_subtypes {
               let was_each = self
                 .subtypes_each
@@ -468,7 +466,12 @@ pub(super) struct GoodbyeOwnership {
 impl GoodbyeOwnership {
   /// Latch what a confirmed send emitted into `all`, and into `multicast` only
   /// when the datagram was actually multicast.
-  pub(super) fn record_emitted(&mut self, e: &respond::EmittedRecords, on: [bool; 2], class: SendClass) {
+  pub(super) fn record_emitted(
+    &mut self,
+    e: &respond::EmittedRecords,
+    on: [bool; 2],
+    class: SendClass,
+  ) {
     self.all.record_emitted(e, on);
     if matches!(class, SendClass::Multicast) {
       self.multicast.record_emitted(e, on);

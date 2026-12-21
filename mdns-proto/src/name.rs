@@ -1,8 +1,8 @@
 //! Owned, canonical DNS name.
 //!
-//! [`Name`] stores names in **canonical lowercase form** (mDNS is
+//! `Name` stores names in **canonical lowercase form** (mDNS is
 //! case-insensitive per RFC 6762 §16) with a feature-conditional backing:
-//! [`smol_str::SmolStr`] under `alloc`/`std`, or `portable_atomic_util::Arc<str>`
+//! `smol_str::SmolStr` under `alloc`/`std`, or `portable_atomic_util::Arc<str>`
 //! under `no-atomic` (cores without native atomic CAS).
 //!
 //! Under bare `--no-default-features` (none of `alloc`/`std`/`no-atomic`) the
@@ -70,7 +70,7 @@ impl NameTooLongDetail {
   }
 }
 
-/// Reasons a string cannot be accepted as a [`Name`].
+/// Reasons a string cannot be accepted as a `Name`.
 #[derive(
   Debug, Clone, Copy, Eq, PartialEq, Hash, IsVariant, Unwrap, TryUnwrap, thiserror::Error,
 )]

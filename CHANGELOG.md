@@ -1,5 +1,11 @@
 # UNRELEASED
 
+> **Release status:** Nothing in this section has been published to crates.io.
+> Published crates.io versions currently stop at `v0.2.0` (`mdns-proto` 0.3.0,
+> `hick` / `hick-reactor` / `hick-compio` / `hick-smoltcp` / `hick-embassy`
+> 0.2.0, `hick-udp` / `hick-trace` 0.1.0); workspace manifests ahead of those
+> versions are staged for the next release.
+
 ## §8.1's five seconds now run from the instant the limit ENGAGED
 
 - `mdns-proto`: the floor was anchored to the probe sequence's own start alone,

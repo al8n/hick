@@ -31,10 +31,12 @@ fn cache_goodbye_matches_differently_encoded_and_cased_ptr() {
   insert.extend_from_slice(&120u32.to_be_bytes()); // positive TTL
   insert.extend_from_slice(&7u16.to_be_bytes()); // RDLENGTH
   insert.extend_from_slice(&[4, b'i', b'n', b's', b't', 0xC0, 0x0C]);
-  let _ = e.handle(
-    now,
-    Received::new(src, &insert, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, &insert, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
   assert!(
     e.cache
       .contains(&owner, ResourceType::Ptr, ResourceClass::In),
@@ -52,10 +54,12 @@ fn cache_goodbye_matches_differently_encoded_and_cased_ptr() {
   goodbye.extend_from_slice(&[
     4, b'I', b'N', b'S', b'T', 3, b'S', b'V', b'C', 5, b'L', b'O', b'C', b'A', b'L', 0,
   ]);
-  let _ = e.handle(
-    now,
-    Received::new(src, &goodbye, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, &goodbye, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
   // a TTL=0 goodbye does NOT delete immediately — it clamps the
   // matched entry to a 1-second rescue window. The MATCH (canonicalization
   // worked across compression + case) is proven by the entry expiring after
@@ -69,7 +73,6 @@ fn cache_goodbye_matches_differently_encoded_and_cased_ptr() {
     "a differently-encoded/-cased TTL=0 goodbye must match and expire the cached PTR within the §10.1 rescue window"
   );
 }
-
 
 // ── TTL=0 goodbye records are not collected ──────────────────
 
@@ -105,7 +108,10 @@ fn query_ignores_ttl_zero_goodbye_records() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        now,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -128,7 +134,10 @@ fn query_ignores_ttl_zero_goodbye_records() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        now,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -142,7 +151,6 @@ fn query_ignores_ttl_zero_goodbye_records() {
   );
   e.cancel_query(h).unwrap();
 }
-
 
 // `cancel_query` on an unknown handle returns
 // `CancelQueryError::QueryNotFound`; covered alongside the basic
@@ -164,10 +172,7 @@ fn begin_withdrawal_holds_the_name_and_keeps_services_active() {
   let host = Name::try_from_str("printer-host.local.").unwrap();
   let recs = ServiceRecords::new(st, inst.clone(), host, 631, 120);
   let handle = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
 
   let before = ep.stats().services_active;
@@ -186,16 +191,12 @@ fn begin_withdrawal_holds_the_name_and_keeps_services_active() {
   let inst2 = inst; // same name
   let host2 = Name::try_from_str("printer-host.local.").unwrap();
   let recs2 = ServiceRecords::new(st2, inst2, host2, 631, 120);
-  let result = ep.try_register_service(
-    ServiceSpec::new(recs2),
-    now,
-  );
+  let result = ep.try_register_service(ServiceSpec::new(recs2), now);
   assert!(
     matches!(result, Err(RegisterServiceError::NameAlreadyRegistered(_))),
     "same-name re-registration must be rejected while withdrawal route is held"
   );
 }
-
 
 /// `begin_withdrawal` with an unknown handle is a silent no-op.
 #[test]
@@ -208,16 +209,12 @@ fn begin_withdrawal_unknown_handle_is_noop() {
   let host = Name::try_from_str("ghost-host.local.").unwrap();
   let recs = ServiceRecords::new(st, inst, host, 631, 120);
   let _ = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
   // Use a handle that was never registered.
   let bogus = ServiceHandle::from_raw(0xDEAD);
   ep.unregister_service(bogus, now); // must not panic
 }
-
 
 /// `poll_withdrawal_transmit` encodes the snapshot's TTL=0 goodbye and RETAINS
 /// a host address that a live same-host sibling still ADVERTISES, while
@@ -246,10 +243,7 @@ fn poll_withdrawal_emits_ttl0_and_retains_sibling_host_addr() {
   recs_a.add_subtype("_printer").unwrap();
   let sub = Name::try_from_str("_printer._sub._ipp._tcp.local.").unwrap();
   let a_handle = ep
-    .try_register_service(
-      ServiceSpec::new(recs_a.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_a.clone()), now)
     .unwrap();
 
   // Service B (SAME host h) advertises ONLY the shared address.
@@ -266,10 +260,7 @@ fn poll_withdrawal_emits_ttl0_and_retains_sibling_host_addr() {
   recs_b.add_a(shared);
   recs_b.add_a(unique);
   let b_handle = ep
-    .try_register_service(
-      ServiceSpec::new(recs_b),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_b), now)
     .unwrap();
   // B has CONFIRMED-ADVERTISED only the shared address (its announce was
   // delivered), so the route's advertised set is non-empty — otherwise
@@ -346,7 +337,6 @@ fn poll_withdrawal_emits_ttl0_and_retains_sibling_host_addr() {
   );
 }
 
-
 /// Regression: a withdrawing service MUST withdraw a host
 /// address when the only same-host sibling holding it CONFIGURED but NEVER
 /// ADVERTISED it. The old scan keyed on configured `a_addrs`, so the real
@@ -399,7 +389,6 @@ fn withdrawal_withdraws_addr_when_sibling_never_advertised() {
   );
 }
 
-
 /// A host address a LIVE same-host sibling has actually ADVERTISED is RETAINED
 /// (not withdrawn) by the withdrawing service, while its unique address is
 /// withdrawn. This is the correct-retention counterpart of the regression.
@@ -450,7 +439,6 @@ fn withdrawal_retains_addr_advertised_by_live_sibling() {
     "A's unique addr must be withdrawn"
   );
 }
-
 
 /// Regression: two same-host services withdrawing TOGETHER must
 /// EACH withdraw the shared address. The old scan did not exclude withdrawing
@@ -517,7 +505,6 @@ fn simultaneous_same_host_withdrawals_each_withdraw_shared_addr() {
   );
 }
 
-
 /// `note_withdrawal_result` spends a resend round per family that `Sent`; a
 /// round where neither family sent (both `Retry`) re-arms at the short backoff
 /// WITHOUT spending either family's budget.
@@ -533,10 +520,7 @@ fn note_withdrawal_delivered_spends_failed_rearms() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   // A NON-empty snapshot (owns PTR/SRV/TXT) so the resend budget is non-zero
   // and the spend/backoff schedule is actually exercised.
@@ -569,7 +553,10 @@ fn note_withdrawal_delivered_spends_failed_rearms() {
   );
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "a no-send round must not spend either family's resend budget"
   );
   let backoff_at = ep.route_withdrawal_next_at(h).unwrap();
@@ -597,7 +584,10 @@ fn note_withdrawal_delivered_spends_failed_rearms() {
   );
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS - 1, super::super::WITHDRAWAL_SENDS - 1]),
+    Some([
+      super::super::WITHDRAWAL_SENDS - 1,
+      super::super::WITHDRAWAL_SENDS - 1
+    ]),
     "a dual-stack delivered round spends exactly one per family"
   );
   assert_eq!(
@@ -617,7 +607,10 @@ fn note_withdrawal_delivered_spends_failed_rearms() {
   );
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS - 2, super::super::WITHDRAWAL_SENDS - 1]),
+    Some([
+      super::super::WITHDRAWAL_SENDS - 2,
+      super::super::WITHDRAWAL_SENDS - 1
+    ]),
     "a v4-only round spends only v4's budget; v6 keeps its debt"
   );
   assert_eq!(
@@ -628,7 +621,6 @@ fn note_withdrawal_delivered_spends_failed_rearms() {
     "a round with >= 1 Sent re-arms at the full interval"
   );
 }
-
 
 /// Every [`super::super::WithdrawalSend`] variant has a canonical lowercase slug (and
 /// `Display` renders it), per the workspace unit-only-enum convention.
@@ -642,7 +634,6 @@ fn withdrawal_send_as_str_slug_for_every_variant() {
     "write_off"
   );
 }
-
 
 /// regression: a withdrawal is NOT freed until EVERY reachable
 /// family has sent the goodbye. Pump WITHDRAWAL_SENDS rounds with `v4 = Sent,
@@ -663,10 +654,7 @@ fn withdrawal_not_freed_until_every_family_sent() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   // Owns instance records (PTR/SRV/TXT), so the withdrawal has a real goodbye.
   let snap = crate::service::WithdrawalSnapshot::announced(
@@ -722,10 +710,7 @@ fn withdrawal_not_freed_until_every_family_sent() {
   );
   assert!(
     matches!(
-      ep.try_register_service(
-        ServiceSpec::new(dup),
-        now,
-      ),
+      ep.try_register_service(ServiceSpec::new(dup), now,),
       Err(RegisterServiceError::NameAlreadyRegistered(_))
     ),
     "the name must stay held while v6's goodbye debt is unpaid"
@@ -760,15 +745,11 @@ fn withdrawal_not_freed_until_every_family_sent() {
     120,
   );
   assert!(
-    ep.try_register_service(
-      ServiceSpec::new(recs2),
-      now,
-    )
-    .is_ok(),
+    ep.try_register_service(ServiceSpec::new(recs2), now,)
+      .is_ok(),
     "the withdrawn name is re-registerable once all families have sent"
   );
 }
-
 
 /// The round a driver is handed NAMES the families it is for.
 ///
@@ -795,10 +776,7 @@ fn a_withdrawal_round_names_the_families_that_still_owe() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -839,7 +817,9 @@ fn a_withdrawal_round_names_the_families_that_still_owe() {
       super::super::WithdrawalSend::Sent,
       super::super::WithdrawalSend::Retry,
     );
-    t = t.checked_add_duration(super::super::WITHDRAWAL_INTERVAL).unwrap();
+    t = t
+      .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap();
   }
   assert_eq!(
     ep.route_withdrawal_owed(h),
@@ -875,14 +855,17 @@ fn a_withdrawal_round_names_the_families_that_still_owe() {
   );
   assert_eq!(
     ep.route_withdrawal_next_at(h).unwrap(),
-    t.checked_add_duration(super::super::WITHDRAWAL_INTERVAL).unwrap(),
+    t.checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap(),
     "v6 made real progress, so the item re-arms at the §10.1 interval"
   );
 
   // The round that produced the storm: v6 fails too, so nothing is spent and the
   // item re-arms on the short backoff — which is exactly the cadence a redundant
   // v4 datagram would then have been emitted at.
-  t = t.checked_add_duration(super::super::WITHDRAWAL_INTERVAL).unwrap();
+  t = t
+    .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+    .unwrap();
   let round = ep
     .poll_withdrawal_transmit(t, &mut buf)
     .expect("v6 still owes");
@@ -909,7 +892,6 @@ fn a_withdrawal_round_names_the_families_that_still_owe() {
   );
 }
 
-
 /// a family reported `WriteOff` (no socket / permanent error) has its debt
 /// zeroed, so the withdrawal can complete via the OTHER family alone — a down
 /// family has no reachable peers to withdraw from, so it must not pin the name.
@@ -926,10 +908,7 @@ fn withdrawal_writeoff_family_completes() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -986,7 +965,6 @@ fn withdrawal_writeoff_family_completes() {
   );
 }
 
-
 /// regression: an already-PAID family's redundant `Sent`
 /// must NOT count as withdrawal progress. Drivers fan every round to BOTH
 /// families, so once v4's debt is 0 it keeps reporting `Sent`; if that counted
@@ -1008,10 +986,7 @@ fn withdrawal_retries_owed_family_at_backoff_when_other_is_paid() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -1104,7 +1079,6 @@ fn withdrawal_retries_owed_family_at_backoff_when_other_is_paid() {
   );
 }
 
-
 /// regression: an encode-failing withdrawal must NOT
 /// head-of-line block a sibling. Two due withdrawals share one `scratch`: A
 /// (first in the vec) owns a goodbye too large for the buffer (many host A
@@ -1133,10 +1107,7 @@ fn encode_failing_withdrawal_does_not_block_a_sibling() {
   // register the addresses on the route.
   let big_a: std::vec::Vec<Ipv4Addr> = (0..60u8).map(|i| Ipv4Addr::new(10, 0, 0, i)).collect();
   let a = ep
-    .try_register_service(
-      ServiceSpec::new(recs_a.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_a.clone()), now)
     .unwrap();
   let snap_a = crate::service::WithdrawalSnapshot::announced(
     recs_a,
@@ -1166,10 +1137,7 @@ fn encode_failing_withdrawal_does_not_block_a_sibling() {
     120,
   );
   let b = ep
-    .try_register_service(
-      ServiceSpec::new(recs_b.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_b.clone()), now)
     .unwrap();
   let snap_b = crate::service::WithdrawalSnapshot::announced(
     recs_b,
@@ -1221,11 +1189,13 @@ fn encode_failing_withdrawal_does_not_block_a_sibling() {
   );
   assert_eq!(
     ep.route_withdrawal_owed(a),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "an encode failure must NOT spend A's resend budget"
   );
 }
-
 
 /// Regression: a teardown DURING a still-draining §9 conflict-rename
 /// goodbye must withdraw BOTH the OLD instance name AND the CURRENT
@@ -1260,10 +1230,7 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
   recs_b.add_a(host_v4);
   recs_b.add_aaaa(host_v6);
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs_b.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_b.clone()), now)
     .unwrap();
 
   // The OLD name A's still-in-flight rename goodbye (instance-only: PTR+SRV;
@@ -1286,11 +1253,7 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -1317,12 +1280,18 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
   // instance + host) and the detached item for A.
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "the route-attached current-name (B) item owes a full budget"
   );
   assert_eq!(
     ep.detached_withdrawal_owed_for(&old_name),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "the detached old-name (A) item owes a full budget independently"
   );
 
@@ -1419,16 +1388,21 @@ fn teardown_during_rename_goodbye_withdraws_old_and_new_name() {
   // debt, and vice versa.
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS - 1, super::super::WITHDRAWAL_SENDS - 1]),
+    Some([
+      super::super::WITHDRAWAL_SENDS - 1,
+      super::super::WITHDRAWAL_SENDS - 1
+    ]),
     "B's route item spent exactly one round of its own budget"
   );
   assert_eq!(
     ep.detached_withdrawal_owed_for(&old_name),
-    Some([super::super::WITHDRAWAL_SENDS - 1, super::super::WITHDRAWAL_SENDS - 1]),
+    Some([
+      super::super::WITHDRAWAL_SENDS - 1,
+      super::super::WITHDRAWAL_SENDS - 1
+    ]),
     "A's detached item spent exactly one round of its own budget"
   );
 }
-
 
 /// a rename-COLLISION old-name goodbye (enqueued with holds_name =
 /// true) must HOLD its instance name against fresh `try_register_service` reuse
@@ -1459,11 +1433,7 @@ fn collision_old_name_holds_against_reregister_until_goodbye_completes() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     true,
@@ -1474,10 +1444,7 @@ fn collision_old_name_holds_against_reregister_until_goodbye_completes() {
   let recs = ServiceRecords::new(stype.clone(), old_name.clone(), host.clone(), 631, 120);
   assert!(
     matches!(
-      ep.try_register_service(
-        ServiceSpec::new(recs),
-        now
-      ),
+      ep.try_register_service(ServiceSpec::new(recs), now),
       Err(RegisterServiceError::NameAlreadyRegistered(_))
     ),
     "a HELD collision old-name must block re-registration until its goodbye completes"
@@ -1511,15 +1478,11 @@ fn collision_old_name_holds_against_reregister_until_goodbye_completes() {
   // Now the name is free: re-registration succeeds (retract-before-reuse done).
   let recs2 = ServiceRecords::new(stype, old_name, host, 631, 120);
   assert!(
-    ep.try_register_service(
-      ServiceSpec::new(recs2),
-      now
-    )
-    .is_ok(),
+    ep.try_register_service(ServiceSpec::new(recs2), now)
+      .is_ok(),
     "once the held goodbye completes, the old name is reusable"
   );
 }
-
 
 /// Contrast to the collision hold: a SURVIVING rename's detached old name
 /// (holds_name = false) stays RECLAIMABLE — a fresh registration of the vacated
@@ -1547,11 +1510,7 @@ fn surviving_rename_old_name_is_reclaimable_on_announce() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -1563,10 +1522,7 @@ fn surviving_rename_old_name_is_reclaimable_on_announce() {
   // A fresh registration of the vacated name SUCCEEDS immediately (not blocked)...
   let recs = ServiceRecords::new(stype, old_name.clone(), host, 631, 120);
   let handle = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .expect("a surviving rename's old name must be reclaimable, not blocked");
   // ...but registration alone must NOT cancel the goodbye — it keeps draining
   // until the reclaiming service confirms advertising the name.
@@ -1576,16 +1532,12 @@ fn surviving_rename_old_name_is_reclaimable_on_announce() {
   );
 
   // The reclaiming service CONFIRMS advertising its name → cancel-on-announce.
-  ep.note_service_announced_for_test(handle, true,
-    &[Ipv4Addr::new(192, 168, 1, 10)],
-    &[],
-  );
+  ep.note_service_announced_for_test(handle, true, &[Ipv4Addr::new(192, 168, 1, 10)], &[]);
   assert!(
     ep.detached_withdrawal_owed_for(&old_name).is_none(),
     "the reclaimable goodbye is cancelled when the new service announces the name"
   );
 }
-
 
 /// cancel-on-announce must NOT fire on a PROBE. `note_service_transmit_outcome`
 /// is called after EVERY delivered service transmit (including probes); the
@@ -1625,10 +1577,7 @@ fn probe_does_not_cancel_reclaimed_goodbye_only_a_confirmed_advertise_does() {
   );
   let recs = ServiceRecords::new(stype, old_name.clone(), host, 631, 120);
   let handle = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
 
   // A delivered PROBE reports fully_announced=false (no instance records
@@ -1650,7 +1599,6 @@ fn probe_does_not_cancel_reclaimed_goodbye_only_a_confirmed_advertise_does() {
   );
 }
 
-
 /// Commit 2: a §9 rename enqueues the OLD name's goodbye as an INDEPENDENT
 /// DETACHED withdrawal item via [`Endpoint::enqueue_rename_withdrawal`] (the
 /// handoff the driver takes from `Service::take_rename_goodbye_handoff`). The
@@ -1670,10 +1618,7 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
   // name). The rename produced a handoff for the OLD name's instance goodbye.
   let recs = ServiceRecords::new(stype.clone(), new_name.clone(), host.clone(), 631, 120);
   let _h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
 
   // No detached item yet.
@@ -1697,11 +1642,7 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -1710,7 +1651,10 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
   // A detached item now owns the OLD name with a full per-family budget.
   assert_eq!(
     ep.detached_withdrawal_owed_for(&old_name),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "the rename enqueues a detached item owning the old name with a full budget"
   );
 
@@ -1802,11 +1746,7 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       empty_records,
-      on_both(
-        empty_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(empty_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -1817,7 +1757,6 @@ fn rename_enqueues_a_detached_withdrawal_for_the_old_name() {
     "an empty-ownership handoff is a no-op (nothing for peers to evict)"
   );
 }
-
 
 /// Regression: a RENAME-ONLY withdrawal snapshot — empty current
 /// ownership and no host addresses, but a pending OLD-name rename goodbye — must
@@ -1841,10 +1780,7 @@ fn rename_only_withdrawal_emits_old_name_goodbye() {
   // ownership and no host addresses.
   let cur_recs = ServiceRecords::new(stype.clone(), cur_name, host.clone(), 631, 120);
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(cur_recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(cur_recs.clone()), now)
     .unwrap();
 
   // The OLD name's still-in-flight rename goodbye (instance-only PTR+SRV).
@@ -1865,11 +1801,7 @@ fn rename_only_withdrawal_emits_old_name_goodbye() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -1902,7 +1834,10 @@ fn rename_only_withdrawal_emits_old_name_goodbye() {
   );
   assert_eq!(
     ep.detached_withdrawal_owed_for(&old_name),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "the detached old-name item owes a full per-family budget"
   );
 
@@ -1973,7 +1908,6 @@ fn rename_only_withdrawal_emits_old_name_goodbye() {
   );
 }
 
-
 /// Regression: `unregister_service` is a force-remove, NO-goodbye
 /// primitive — it must ALSO drop the handle's ROUTE-attached withdrawal item.
 /// Otherwise removing the route (and its name guard) lets the same name be
@@ -1989,10 +1923,7 @@ fn unregister_service_drops_route_attached_withdrawal_no_stale_goodbye() {
 
   let recs = ServiceRecords::new(stype.clone(), inst.clone(), host, 631, 120);
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
 
   // Begin a ROUTE-attached withdrawal: a goodbye item now owes for `inst`.
@@ -2047,7 +1978,6 @@ fn unregister_service_drops_route_attached_withdrawal_no_stale_goodbye() {
   );
 }
 
-
 /// Regression: a renamed-away old name held by an in-flight
 /// DETACHED withdrawal item is RECLAIMED by a new registration rather than the
 /// name being rejected (rejecting would needlessly fail a legitimate reuse and,
@@ -2065,10 +1995,7 @@ fn reclaiming_a_detached_name_cancels_its_goodbye() {
 
   let cur_recs = ServiceRecords::new(stype.clone(), cur_name, host.clone(), 631, 120);
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(cur_recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(cur_recs.clone()), now)
     .unwrap();
 
   // Teardown during a rename window: the rename enqueued a DETACHED item owning
@@ -2088,11 +2015,7 @@ fn reclaiming_a_detached_name_cancels_its_goodbye() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -2128,10 +2051,7 @@ fn reclaiming_a_detached_name_cancels_its_goodbye() {
     120,
   );
   let dup_h = ep
-    .try_register_service(
-      ServiceSpec::new(dup),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(dup), now)
     .expect("reclaiming a detached-reserved name succeeds (not rejected)");
   // Registration alone does NOT cancel the goodbye — it keeps draining until the
   // reclaiming service confirms advertising the name (cancel-on-announce,
@@ -2150,7 +2070,6 @@ fn reclaiming_a_detached_name_cancels_its_goodbye() {
     "the detached old-name goodbye is cancelled when the reclaiming service announces"
   );
 }
-
 
 /// THE SUBTYPE PTR A REPLACEMENT'S ANNOUNCEMENT CANNOT SUPERSEDE.
 ///
@@ -2231,10 +2150,7 @@ fn a_reclaim_keeps_the_goodbye_a_dropped_subtype_still_needs() {
   let mut new_records = ServiceRecords::new(stype, name.clone(), host, 631, 120);
   new_records.add_subtype("_kept").unwrap();
   let new_h = ep
-    .try_register_service(
-      ServiceSpec::new(new_records),
-      t,
-    )
+    .try_register_service(ServiceSpec::new(new_records), t)
     .expect("reclaiming a detached-reserved name succeeds");
   ep.note_service_announced_for_test(new_h, true, &[], &[]);
 
@@ -2270,7 +2186,10 @@ fn a_reclaim_keeps_the_goodbye_a_dropped_subtype_still_needs() {
           "a surviving PTR still points at the old instance name"
         );
         saw_kept_sub |= names_match(&kept_sub, &rec.name());
-        saw_type_ptr |= names_match(&Name::try_from_str("_ipp._tcp.local.").unwrap(), &rec.name());
+        saw_type_ptr |= names_match(
+          &Name::try_from_str("_ipp._tcp.local.").unwrap(),
+          &rec.name(),
+        );
         ptr_owners.push(names_match(&removed_sub, &rec.name()));
       }
       crate::wire::ResourceType::Srv | crate::wire::ResourceType::Txt => saw_unique = true,
@@ -2318,7 +2237,6 @@ fn a_reclaim_keeps_the_goodbye_a_dropped_subtype_still_needs() {
   );
 }
 
-
 /// A reclaim whose replacement publishes EVERY subtype the old name did still
 /// cancels the goodbye outright — the narrowing is what survives supersession,
 /// not a new reason to keep an item alive.
@@ -2362,10 +2280,7 @@ fn a_reclaim_that_supersedes_every_shared_record_still_cancels_outright() {
   let mut new_records = ServiceRecords::new(stype, name.clone(), host, 631, 120);
   new_records.add_subtype("_kept").unwrap();
   let new_h = ep
-    .try_register_service(
-      ServiceSpec::new(new_records),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(new_records), now)
     .unwrap();
   ep.note_service_announced_for_test(new_h, true, &[], &[]);
   assert!(
@@ -2373,7 +2288,6 @@ fn a_reclaim_that_supersedes_every_shared_record_still_cancels_outright() {
     "nothing survives the supersession, so the item is cancelled whole"
   );
 }
-
 
 /// an auto-rename onto a HELD (collision) detached name must be
 /// REJECTED — the held goodbye must complete (retract the dead service's records)
@@ -2399,28 +2313,27 @@ fn rename_onto_a_held_detached_name_is_rejected_reclaimable_is_not() {
     120,
   );
   let s = ep
-    .try_register_service(
-      ServiceSpec::new(s_recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(s_recs), now)
     .unwrap();
 
-  let mk = |name: &Name| crate::service::RenameGoodbyeHandoff::announced(
-    ServiceRecords::new(stype.clone(), name.clone(), host.clone(), 631, 120),
-    on_both(
-      crate::service::EmittedRecords::new(
-        true,
-        true,
-        true,
+  let mk = |name: &Name| {
+    crate::service::RenameGoodbyeHandoff::announced(
+      ServiceRecords::new(stype.clone(), name.clone(), host.clone(), 631, 120),
+      on_both(
+        crate::service::EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          false,
+          false,
+        ),
         std::vec::Vec::new(),
         std::vec::Vec::new(),
-        false,
-        false,
       ),
-      std::vec::Vec::new(),
-      std::vec::Vec::new(),
-    ),
-  );
+    )
+  };
   // A HELD (collision) detached goodbye for `held`, and a RECLAIMABLE one.
   ep.enqueue_rename_withdrawal(mk(&held), now, true);
   ep.enqueue_rename_withdrawal(mk(&reclaimable), now, false);
@@ -2447,7 +2360,6 @@ fn rename_onto_a_held_detached_name_is_rejected_reclaimable_is_not() {
   );
 }
 
-
 /// regression: a family that recovers in the FINAL window
 /// before the ceiling (because the last backoff overshot `ceiling_at`) must
 /// still get ONE last goodbye attempt before the route is force-freed.
@@ -2473,10 +2385,7 @@ fn owed_family_gets_a_final_attempt_at_ceiling() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      t0,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), t0)
     .unwrap();
   // Owns instance records, so the withdrawal has a real goodbye to emit.
   let snap = crate::service::WithdrawalSnapshot::announced(
@@ -2496,7 +2405,9 @@ fn owed_family_gets_a_final_attempt_at_ceiling() {
     ),
   );
   ep.begin_withdrawal(h, snap, t0);
-  let ceiling = t0.checked_add_duration(super::super::WITHDRAWAL_CEILING).unwrap();
+  let ceiling = t0
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING)
+    .unwrap();
 
   // Pay v4 fully; v6 is busy each round. v4's debt drains to 0, v6 still owes.
   for _ in 0..super::super::WITHDRAWAL_SENDS {
@@ -2567,15 +2478,11 @@ fn owed_family_gets_a_final_attempt_at_ceiling() {
     120,
   );
   assert!(
-    ep.try_register_service(
-      ServiceSpec::new(recs2),
-      ceiling,
-    )
-    .is_ok(),
+    ep.try_register_service(ServiceSpec::new(recs2), ceiling,)
+      .is_ok(),
     "the withdrawn name is re-registerable after the route is force-freed"
   );
 }
-
 
 /// before the ceiling-attempt fix, a withdrawal past its ceiling with debt
 /// still owed but no final attempt must NOT be force-completed — it is held for
@@ -2593,10 +2500,7 @@ fn past_ceiling_owed_withdrawal_is_held_until_final_attempt() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      t0,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), t0)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -2615,7 +2519,9 @@ fn past_ceiling_owed_withdrawal_is_held_until_final_attempt() {
     ),
   );
   ep.begin_withdrawal(h, snap, t0);
-  let ceiling = t0.checked_add_duration(super::super::WITHDRAWAL_CEILING).unwrap();
+  let ceiling = t0
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING)
+    .unwrap();
 
   // A drain PAST the ceiling, with v6 still owed and NO final attempt yet made,
   // must NOT free the route — the owed family is still entitled to its last try.
@@ -2639,7 +2545,6 @@ fn past_ceiling_owed_withdrawal_is_held_until_final_attempt() {
   );
 }
 
-
 /// A withdrawal that spends its whole budget COMPLETES: the route is freed,
 /// `services_active` is decremented, the handle is returned for GC, and the
 /// name is re-registerable.
@@ -2657,10 +2562,7 @@ fn withdrawal_completes_frees_name_and_decrements_active() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
   let before = ep.stats().services_active;
   ep.unregister_service(h, now);
@@ -2698,15 +2600,11 @@ fn withdrawal_completes_frees_name_and_decrements_active() {
     120,
   );
   assert!(
-    ep.try_register_service(
-      ServiceSpec::new(recs2),
-      now,
-    )
-    .is_ok(),
+    ep.try_register_service(ServiceSpec::new(recs2), now,)
+      .is_ok(),
     "the withdrawn name is re-registerable after completion"
   );
 }
-
 
 /// A withdrawal whose families never deliver is force-completed at its ceiling
 /// (anti-pin), so the name is eventually released.
@@ -2722,15 +2620,14 @@ fn withdrawal_force_completes_at_ceiling() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
   ep.unregister_service(h, now);
 
   // Never deliver; advance to the ceiling (now + WITHDRAWAL_CEILING).
-  let at_ceiling = now.checked_add_duration(super::super::WITHDRAWAL_CEILING).unwrap();
+  let at_ceiling = now
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING)
+    .unwrap();
   let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
   ep.drain_completed_withdrawals(at_ceiling, &mut done);
   assert_eq!(
@@ -2739,7 +2636,6 @@ fn withdrawal_force_completes_at_ceiling() {
     "ceiling force-completes a wedged withdrawal"
   );
 }
-
 
 /// Regression: a retained-only withdrawal must NOT head-of-line
 /// block the pump. Two same-time withdrawals: A is retained-only (its single
@@ -2784,10 +2680,7 @@ fn retained_only_withdrawal_completes_and_does_not_block_a_sibling() {
     120,
   );
   let b = ep
-    .try_register_service(
-      ServiceSpec::new(recs_b.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_b.clone()), now)
     .unwrap();
   let snap_b = crate::service::WithdrawalSnapshot::announced(
     recs_b,
@@ -2854,15 +2747,11 @@ fn retained_only_withdrawal_completes_and_does_not_block_a_sibling() {
     120,
   );
   assert!(
-    ep.try_register_service(
-      ServiceSpec::new(recs_a2),
-      now,
-    )
-    .is_ok(),
+    ep.try_register_service(ServiceSpec::new(recs_a2), now,)
+      .is_ok(),
     "A's name is released the moment its retained-only withdrawal completes"
   );
 }
-
 
 /// Regression: a LONE retained-only withdrawal returns `None`
 /// from `poll_withdrawal_transmit` (nothing to emit) but is COMPLETED in place
@@ -2919,7 +2808,6 @@ fn retained_only_withdrawal_completes_immediately() {
   );
 }
 
-
 /// A withdrawing route is NOT routed an incoming question (its service is gone,
 /// only its goodbye is draining), but the route is still present so a same-name
 /// re-registration is rejected.
@@ -2936,12 +2824,7 @@ fn withdrawing_route_is_not_answered_but_still_blocks_reregister() {
     631,
     120,
   );
-  let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
   e.unregister_service(handle, now);
 
   // A question for the (withdrawing) host must NOT route to the service.
@@ -2949,10 +2832,13 @@ fn withdrawing_route_is_not_answered_but_still_blocks_reregister() {
   let local_ip = core::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
   let mut buf = [0u8; 512];
   let n = build_query_for_host(&mut buf, "printer-host.local.");
-  let routed_to_service = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let routed_to_service = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     !routed_to_service,
     "a withdrawing service must not be routed a question"
@@ -2968,16 +2854,12 @@ fn withdrawing_route_is_not_answered_but_still_blocks_reregister() {
   );
   assert!(
     matches!(
-      e.try_register_service(
-        ServiceSpec::new(recs2),
-        now
-      ),
+      e.try_register_service(ServiceSpec::new(recs2), now),
       Err(RegisterServiceError::NameAlreadyRegistered(_))
     ),
     "the withdrawing name must still be held"
   );
 }
-
 
 /// a withdrawing route must receive NO `ToService` dispatch on ANY
 /// path — HostConflict, ProbeConflict, AND the QR=0 meta-PTR known-answer fanout
@@ -3008,12 +2890,7 @@ fn withdrawing_route_receives_no_service_dispatch_but_still_blocks_reregister() 
   // The host must OWN an A RRset for the peer's A at that name to reach it as a
   // §9 HostConflict at all.
   recs.add_a(Ipv4Addr::new(192, 168, 7, 7));
-  let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let src: SocketAddr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 55), 5353));
   let local_ip = core::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
@@ -3063,26 +2940,35 @@ fn withdrawing_route_receives_no_service_dispatch_but_still_blocks_reregister() 
 
   // POSITIVE CONTROL: while LIVE, both conflicts DO route a ToService — so the
   // negative assertions below actually exercise the withdrawing skip.
-  let live_host = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &host_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let live_host = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &host_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     live_host,
     "sanity: a LIVE service must receive the HostConflict dispatch"
   );
-  let live_inst = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &inst_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let live_inst = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &inst_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     live_inst,
     "sanity: a LIVE service must receive the ProbeConflict dispatch"
   );
-  let live_ka = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &ka_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let live_ka = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &ka_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     live_ka,
     "sanity: a LIVE service must receive the meta-PTR KnownAnswer dispatch"
@@ -3092,26 +2978,35 @@ fn withdrawing_route_receives_no_service_dispatch_but_still_blocks_reregister() 
   e.unregister_service(handle, now);
 
   // While WITHDRAWING, neither conflict routes any ToService.
-  let wd_host = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &host_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let wd_host = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &host_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     !wd_host,
     "a withdrawing service must not receive a HostConflict dispatch"
   );
-  let wd_inst = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &inst_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let wd_inst = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &inst_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     !wd_inst,
     "a withdrawing service must not receive a ProbeConflict dispatch"
   );
-  let wd_ka = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &ka_pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
+  let wd_ka = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &ka_pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| matches!(ev, Ok(TestRoute::ToService(_))));
   assert!(
     !wd_ka,
     "a withdrawing service must not receive a KnownAnswer dispatch"
@@ -3128,16 +3023,12 @@ fn withdrawing_route_receives_no_service_dispatch_but_still_blocks_reregister() 
   );
   assert!(
     matches!(
-      e.try_register_service(
-        ServiceSpec::new(recs2),
-        now
-      ),
+      e.try_register_service(ServiceSpec::new(recs2), now),
       Err(RegisterServiceError::NameAlreadyRegistered(_))
     ),
     "the withdrawing name must still be held"
   );
 }
-
 
 /// `poll_timeout` accounts for a due endpoint-owned withdrawal so the driver
 /// wakes to pump it.
@@ -3152,12 +3043,7 @@ fn poll_timeout_accounts_for_due_withdrawal() {
     631,
     120,
   );
-  let h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
   e.unregister_service(h, now);
   assert_eq!(
     e.poll_timeout(),
@@ -3165,7 +3051,6 @@ fn poll_timeout_accounts_for_due_withdrawal() {
     "a due-now withdrawal makes poll_timeout return now"
   );
 }
-
 
 /// A never-announced service (empty withdrawal snapshot) completes on the FIRST
 /// `drain_completed_withdrawals` — no spurious goodbye, no 2 s ceiling wait.
@@ -3182,10 +3067,7 @@ fn empty_withdrawal_completes_immediately() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
   let before = ep.stats().services_active;
   // Never announced → empty snapshot → owed == [0, 0].
@@ -3199,7 +3081,6 @@ fn empty_withdrawal_completes_immediately() {
   );
   assert_eq!(ep.stats().services_active, before - 1);
 }
-
 
 /// Regression: `next_withdrawal_deadline` / `has_pending_withdrawals`
 /// reflect ONLY in-flight withdrawals — excluding cache and query deadlines — so
@@ -3221,10 +3102,7 @@ fn next_withdrawal_deadline_reflects_only_withdrawals() {
   let host = Name::try_from_str("h.local.").unwrap();
   let recs = ServiceRecords::new(stype, inst, host, 631, 120);
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
 
   // A route-attached withdrawal that owns instance records is due NOW.
@@ -3260,7 +3138,6 @@ fn next_withdrawal_deadline_reflects_only_withdrawals() {
   assert!(!ep.has_pending_withdrawals());
 }
 
-
 /// `begin_withdrawal` is idempotent: a second call for an already-withdrawing
 /// handle does not enqueue a duplicate (so the handle is GC-reported once).
 #[test]
@@ -3275,10 +3152,7 @@ fn begin_withdrawal_is_idempotent() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
   ep.unregister_service(h, now);
   // Second retire of the same handle must be a no-op (no duplicate schedule).
@@ -3291,7 +3165,6 @@ fn begin_withdrawal_is_idempotent() {
     "idempotent begin_withdrawal must report the handle exactly once"
   );
 }
-
 
 /// a TTL=0 record in the ADDITIONAL section (a goodbye/withdrawal) must
 /// be skipped by the route-level TTL=0 guard — no ghost answer is surfaced for
@@ -3332,10 +3205,14 @@ fn additional_section_ttl0_withdrawal_skipped_then_later_record_delivered() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let to_query = route_events(&mut e, now, Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter(|r| matches!(r, Ok(TestRoute::ToQuery(_))))
-    .count();
+  let to_query = route_events(
+    &mut e,
+    now,
+    Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter(|r| matches!(r, Ok(TestRoute::ToQuery(_))))
+  .count();
   // Exactly one ToQuery: the TTL=0 record 0 is skipped (no ghost answer), the
   // positive-TTL record 1 is delivered.
   assert_eq!(
@@ -3343,7 +3220,6 @@ fn additional_section_ttl0_withdrawal_skipped_then_later_record_delivered() {
     "a TTL=0 additional must be skipped while the following positive-TTL one is delivered"
   );
 }
-
 
 /// Endpoint conformance for the driver-audit §2.3 reclaim sequence: a reclaiming
 /// service that has announced on only SOME obligated links must NOT cancel the
@@ -3385,10 +3261,7 @@ fn a_partially_announced_reclaim_does_not_cancel_the_old_name_goodbye() {
   let mut recs = ServiceRecords::new(stype, name.clone(), host, 631, 120);
   recs.add_a(Ipv4Addr::new(192, 168, 1, 10));
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs), now)
     .unwrap();
 
   // Drive its §8.1 probes, every one fully delivered. The gate is no longer
@@ -3417,7 +3290,11 @@ fn a_partially_announced_reclaim_does_not_cancel_the_old_name_goodbye() {
   // The first announcement reaches IPv4 only.
   now = ep.poll_service_timeout(h).unwrap_or(now).max(now);
   ep.handle_service_timeout(h, now).unwrap();
-  assert!(ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
+  assert!(
+    ep.poll_service_transmit(h, now, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   ep.note_service_delivery(h, now, TransmitDelivery::V4_ONLY);
   assert!(
     ep.service(h).unwrap().advertises_instance(),
@@ -3432,7 +3309,11 @@ fn a_partially_announced_reclaim_does_not_cancel_the_old_name_goodbye() {
   // IPv6 recovers and the next announcement reaches every obligated link.
   now = ep.poll_service_timeout(h).unwrap_or(now).max(now);
   ep.handle_service_timeout(h, now).unwrap();
-  assert!(ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
+  assert!(
+    ep.poll_service_transmit(h, now, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   ep.note_service_delivery(h, now, TransmitDelivery::ALL);
   assert!(
     ep.detached_withdrawal_owed_for(&name).is_none(),
@@ -3440,7 +3321,6 @@ fn a_partially_announced_reclaim_does_not_cancel_the_old_name_goodbye() {
      announcement supersedes the stale records and the goodbye is cancelled"
   );
 }
-
 
 /// The reclaim-cancel gate reads the ALL-delivered fact off the service ITSELF,
 /// so it cannot be transplanted onto another service's name.
@@ -3529,7 +3409,6 @@ fn a_fully_announced_proof_cancels_only_its_own_services_goodbye() {
   );
 }
 
-
 /// A goodbye that is permanently too large for a family's transport KEEPS that
 /// family's debt.
 ///
@@ -3557,7 +3436,10 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
   );
   assert_eq!(
     ep.route_withdrawal_owed(h),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "a permanent refusal is a bound socket that did not carry the goodbye, so its \
      debt survives for the retry the ceiling still allows"
   );
@@ -3584,7 +3466,6 @@ fn a_permanently_oversized_goodbye_keeps_its_family_debt() {
   );
 }
 
-
 /// Every non-acceptance keeps a bound family's goodbye debt, whatever the reason.
 ///
 /// Stated as a matrix because the rows used to live in each driver, and two of
@@ -3610,13 +3491,15 @@ fn only_an_absent_socket_writes_a_goodbye_debt_off() {
     ep.note_withdrawal_result(token, now, keep, keep);
     assert_eq!(
       ep.route_withdrawal_owed(h),
-      Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+      Some([
+        super::super::WITHDRAWAL_SENDS,
+        super::super::WITHDRAWAL_SENDS
+      ]),
       "{}: the family did not carry the goodbye, but it may yet",
       keep.as_str()
     );
   }
 }
-
 
 /// A family whose returned [`FamilyDebt`] was ZERO has its whole report
 /// discarded.
@@ -3699,7 +3582,6 @@ fn a_zero_debt_family_report_is_masked() {
   }
 }
 
-
 /// And at the retract-before-reuse guard: a rename-COLLISION goodbye still
 /// holding its name blocks reuse of that NAME, not of one spelling of it.
 /// Otherwise the dead service's stale records are never retracted — the held
@@ -3747,16 +3629,12 @@ fn a_held_goodbye_holds_its_name_through_a_trailing_root_dot() {
   );
   assert!(
     matches!(
-      ep.try_register_service(
-        ServiceSpec::new(recs),
-        now
-      ),
+      ep.try_register_service(ServiceSpec::new(recs), now),
       Err(RegisterServiceError::NameAlreadyRegistered(_))
     ),
     "the held goodbye owns this name, however the re-registration spells it"
   );
 }
-
 
 /// A withdrawing service must RETAIN an address a live same-host sibling still
 /// advertises, or its TTL=0 goodbye deletes from every peer's cache a record the
@@ -3776,7 +3654,6 @@ fn sibling_host_retention_sees_through_a_trailing_root_dot() {
     "the sibling shares this host name and still advertises the address"
   );
 }
-
 
 /// Unregistering makes an endpoint-owned service INERT at once, and the
 /// withdrawal's own goodbye still drains.
@@ -3870,7 +3747,6 @@ fn unregistering_makes_the_service_inert_and_the_goodbye_still_drains() {
   );
   assert!(e.service(h).is_none(), "the route is gone");
 }
-
 
 /// A latched RFC 6762 §8.1 defeat must not RENAME the route while its §10.1
 /// goodbye is in flight.
@@ -4372,9 +4248,7 @@ fn late_confirmation_crossing_ceiling_still_allows_one_final_attempt() {
 
   // Poll 10 ms before the 2 s ceiling (non-final poll).
   let t_pre = t0
-    .checked_add_duration(
-      super::super::WITHDRAWAL_CEILING - core::time::Duration::from_millis(10),
-    )
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING - core::time::Duration::from_millis(10))
     .unwrap();
   let pre = ep
     .poll_withdrawal_transmit(t_pre, &mut buf)
@@ -4383,9 +4257,7 @@ fn late_confirmation_crossing_ceiling_still_allows_one_final_attempt() {
 
   // Confirm 1 ms AFTER the ceiling with WouldBlock (late confirmation).
   let t_late = t0
-    .checked_add_duration(
-      super::super::WITHDRAWAL_CEILING + core::time::Duration::from_millis(1),
-    )
+    .checked_add_duration(super::super::WITHDRAWAL_CEILING + core::time::Duration::from_millis(1))
     .unwrap();
   ep.note_withdrawal_result(
     token,
@@ -4451,9 +4323,7 @@ fn ipv4_only_sibling_does_not_cancel_ipv6_host_address_goodbye() {
     120,
   );
   recs2.add_a(shared_ip);
-  let s2 = e
-    .try_register_service(ServiceSpec::new(recs2), t0)
-    .unwrap();
+  let s2 = e.try_register_service(ServiceSpec::new(recs2), t0).unwrap();
 
   // Drive sibling S2 to announce ONLY over IPv4 (no IPv6 socket).
   let mut t = t0;
@@ -4883,7 +4753,8 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
   // - g_xy: TTL=0 {H/X, H/Y}
   // - g_y:  TTL=0 {H/Y} only
   // - pos_x: TTL=120 {H/X}
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let encode_addrs = |addrs: &[(Ipv4Addr, u32)]| {
     let mut buf = std::vec![0u8; 256];
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -4909,9 +4780,7 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
   );
   recs2.add_a(x);
   recs2.add_a(z);
-  let s2 = e
-    .try_register_service(ServiceSpec::new(recs2), t0)
-    .unwrap();
+  let s2 = e.try_register_service(ServiceSpec::new(recs2), t0).unwrap();
 
   let mut t = t0;
   let mut buf = [0u8; 1500];
@@ -4958,7 +4827,9 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
     "positive-TTL announcements are not goodbyes and must stay untouched"
   );
   assert!(
-    second_confirm_delta.expect("second announce observed").is_empty(),
+    second_confirm_delta
+      .expect("second announce observed")
+      .is_empty(),
     "subsequent announces with no new records must emit an empty delta"
   );
 
@@ -4966,18 +4837,21 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
   // Old S1 advertised subtypes {_s1, _s2}; replacement S3 advertises ONLY {_s1}.
   let inst_reclaim = Name::try_from_str("Reclaimed._ipp._tcp.local.").unwrap();
   let host3 = Name::try_from_str("reclaim-host.local.").unwrap();
-  let mut old_recs = ServiceRecords::new(
-    stype.clone(),
-    inst_reclaim.clone(),
-    host3.clone(),
-    633,
-    120,
-  );
+  let mut old_recs =
+    ServiceRecords::new(stype.clone(), inst_reclaim.clone(), host3.clone(), 633, 120);
   old_recs.add_subtype("_s1").unwrap();
   old_recs.add_subtype("_s2").unwrap();
   let sub1 = old_recs.subtype_names()[0].clone();
   let sub2 = old_recs.subtype_names()[1].clone();
-  let full_inst = EmittedRecords::new(true, true, true, std::vec::Vec::new(), std::vec::Vec::new(), true, false);
+  let full_inst = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    true,
+    false,
+  );
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff {
       records: old_recs,
@@ -5069,7 +4943,9 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
   // is queued alongside its partial IPv4 announce so both IPv4 and IPv6
   // goodbyes actually drain before the replacement's retry confirmation.
   let new_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
-  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
+  let h = e
+    .try_register_service(ServiceSpec::new(new_recs), t)
+    .unwrap();
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff {
       records: old_recs,
@@ -5142,7 +5018,10 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
   );
 
   // Subsequent announcement with no intervening goodbye emits an empty delta.
-  t = e.poll_service_timeout(h).expect("next announce scheduled").max(t);
+  t = e
+    .poll_service_timeout(h)
+    .expect("next announce scheduled")
+    .max(t);
   e.handle_service_timeout(h, t).unwrap();
   assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
   let (_, steady_delta) = e.note_service_transmit_outcome_with_delta(
@@ -5200,7 +5079,9 @@ fn single_stack_reclaim_does_not_invalidate_unpublished_family() {
 
   let mut new_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
   new_recs.add_subtype("_color").unwrap();
-  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
+  let h = e
+    .try_register_service(ServiceSpec::new(new_recs), t)
+    .unwrap();
   let mut buf = [0u8; 1500];
   t = e.poll_service_timeout(h).unwrap_or(t).max(t);
   e.handle_service_timeout(h, t).unwrap();
@@ -5216,7 +5097,8 @@ fn single_stack_reclaim_does_not_invalidate_unpublished_family() {
   );
   assert!(e.detached_withdrawal_owed_for(&inst).is_none());
 
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut gbuf = [0u8; 512];
   let glen = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -5273,12 +5155,14 @@ fn publication_delta_requires_matching_canonical_rdata_for_srv_and_txt() {
     FamilyAttempt::NoSocket,
   );
 
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let encode_srv = |port: u16, target: &Name| {
     let mut bbuf = std::vec![0u8; 256];
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
-    b.push_srv_answer(&inst, 0, 0, 0, port, target, true).unwrap();
+    b.push_srv_answer(&inst, 0, 0, 0, port, target, true)
+      .unwrap();
     let len = b.finish().unwrap();
     bbuf.truncate(len);
     bbuf
@@ -5343,7 +5227,10 @@ fn probes_and_single_stack_refreshes_with_subtypes_emit_empty_delta() {
   for _ in 0..32 {
     e.handle_service_timeout(h, t).unwrap();
     while let Ok(Some(_)) = e.poll_service_transmit(h, t, &mut buf) {
-      let probing = matches!(e.service(h).unwrap().state(), crate::ServiceState::Probing(_));
+      let probing = matches!(
+        e.service(h).unwrap().state(),
+        crate::ServiceState::Probing(_)
+      );
       let (_, delta) = e.note_service_transmit_outcome_with_delta(
         h,
         t,
@@ -5572,7 +5459,8 @@ fn kas_filtered_response_retires_only_reconfirmed_goodbye_identities() {
   );
 
   // Build individual PTR / SRV / TXT TTL=0 goodbye test packets.
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let gb_ptr = {
     let mut bbuf = std::vec![0u8; 256];
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -5620,7 +5508,10 @@ fn kas_filtered_response_retires_only_reconfirmed_goodbye_identities() {
     b.finish().unwrap()
   };
   for ev in e
-    .handle(t, Received::new(peer, &q_kas[..q_kas_len], Provenance::NotFromUs))
+    .handle(
+      t,
+      Received::new(peer, &q_kas[..q_kas_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -5793,7 +5684,10 @@ fn pipelined_goodbye_polled_before_sibling_confirm_invalidates_on_next_announce(
   // 4. B's SECOND announcement MUST emit a non-empty delta invalidating A's
   //    delayed goodbye credit on IPv4 (even though B's exposure was already
   //    latched in step 2 and A's withdrawal item was already removed).
-  t = e.poll_service_timeout(b).expect("B second announce due").max(t);
+  t = e
+    .poll_service_timeout(b)
+    .expect("B second announce due")
+    .max(t);
   e.handle_service_timeout(b, t).unwrap();
   assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
   let (_, b_second_delta) = e.note_service_transmit_outcome_with_delta(
@@ -5894,7 +5788,10 @@ fn refused_goodbye_offer_records_no_pending_invalidation() {
 
   // B's second announcement must emit an empty delta because A's refused offer
   // never created a self-send goodbye credit.
-  t = e.poll_service_timeout(b).expect("B second announce due").max(t);
+  t = e
+    .poll_service_timeout(b)
+    .expect("B second announce due")
+    .max(t);
   e.handle_service_timeout(b, t).unwrap();
   assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
   let (_, delta) = e.note_service_transmit_outcome_with_delta(
@@ -5933,7 +5830,13 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   let pred_host = Name::try_from_str("target-host.local.").unwrap();
   let pred_ip = Ipv4Addr::new(10, 0, 9, 1);
 
-  let mut pred_recs = ServiceRecords::new(stype.clone(), pred_inst.clone(), pred_host.clone(), 631, 120);
+  let mut pred_recs = ServiceRecords::new(
+    stype.clone(),
+    pred_inst.clone(),
+    pred_host.clone(),
+    631,
+    120,
+  );
   pred_recs.add_a(pred_ip);
 
   // Replacement registers and announces on IPv4 BEFORE predecessor's non-
@@ -5942,7 +5845,15 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   let repl = e
     .try_register_service(ServiceSpec::new(pred_recs.clone()), t)
     .unwrap();
-  let pred_emitted = EmittedRecords::new(true, true, true, std::vec![pred_ip], std::vec::Vec::new(), false, false);
+  let pred_emitted = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![pred_ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff {
       records: pred_recs,
@@ -5955,7 +5866,11 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   let mut buf = [0u8; 1500];
   t = e.poll_service_timeout(repl).unwrap_or(t).max(t);
   e.handle_service_timeout(repl, t).unwrap();
-  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(repl, t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let _ = e.note_service_transmit_outcome_with_delta(
     repl,
     t,
@@ -5991,12 +5906,25 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   // evicting predecessor's tracked identities while its UDP credit stays live.
   let mut unrelated_goodbye = std::vec::Vec::new();
   for i in 0u16..65 {
-    let ip = Ipv4Addr::new(10, 1, u8::try_from(i / 200).unwrap(), u8::try_from((i % 200) + 1).unwrap());
+    let ip = Ipv4Addr::new(
+      10,
+      1,
+      u8::try_from(i / 200).unwrap(),
+      u8::try_from((i % 200) + 1).unwrap(),
+    );
     let inst = Name::try_from_str(&std::format!("Flood{i}._ipp._tcp.local.")).unwrap();
     let host = Name::try_from_str(&std::format!("flood-{i}.local.")).unwrap();
     let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631 + i, 120);
     recs.add_a(ip);
-    let em = EmittedRecords::new(true, true, true, std::vec![ip], std::vec::Vec::new(), false, false);
+    let em = EmittedRecords::new(
+      true,
+      true,
+      true,
+      std::vec![ip],
+      std::vec::Vec::new(),
+      false,
+      false,
+    );
     e.enqueue_rename_withdrawal(
       RenameGoodbyeHandoff {
         records: recs,
@@ -6037,7 +5965,11 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
     .expect("repl retry announce")
     .max(t + core::time::Duration::from_secs(20));
   e.handle_service_timeout(repl, t).unwrap();
-  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(repl, t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let (_, delta) = e.note_service_transmit_outcome_with_delta(
     repl,
     t,
@@ -6086,7 +6018,11 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
     .expect("repl periodic refresh scheduled")
     .max(t);
   e.handle_service_timeout(repl, t).unwrap();
-  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(repl, t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let (_, steady_delta) = e.note_service_transmit_outcome_with_delta(
     repl,
     t,
@@ -6124,7 +6060,9 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
   // Replacement registers and announces on IPv4 first so its IPv4 exposure is
   // already latched; then a dual-stack detached goodbye is polled (and held
   // unconfirmed while IPv4 retries).
-  let h = e.try_register_service(ServiceSpec::new(recs.clone()), t).unwrap();
+  let h = e
+    .try_register_service(ServiceSpec::new(recs.clone()), t)
+    .unwrap();
   let mut buf = [0u8; 1500];
   t = e.poll_service_timeout(h).unwrap_or(t).max(t);
   e.handle_service_timeout(h, t).unwrap();
@@ -6163,7 +6101,8 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
     .expect("detached goodbye due");
   assert!(wtx.debt().v4_owed() && wtx.debt().v6_owed());
 
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let gb_ptr = {
     let mut bbuf = std::vec![0u8; 256];
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -6244,7 +6183,10 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
       );
     }
   }
-  assert_eq!(e.service(h).unwrap().state(), crate::ServiceState::Established);
+  assert_eq!(
+    e.service(h).unwrap().state(),
+    crate::ServiceState::Established
+  );
 
   let mut recs2 = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
   recs2.add_txt_segment(b"k=v".to_vec());
@@ -6277,7 +6219,10 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
     b.finish().unwrap()
   };
   for ev in e
-    .handle(t, Received::new(peer, &q_kas[..q_kas_len], Provenance::NotFromUs))
+    .handle(
+      t,
+      Received::new(peer, &q_kas[..q_kas_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -6356,7 +6301,15 @@ fn evicted_in_flight_goodbye_offer_survives_empty_tracker_clear_and_resolves_on_
     };
     let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631 + i, 120);
     recs.add_a(ip);
-    let em = EmittedRecords::new(true, false, false, std::vec![ip], std::vec::Vec::new(), false, false);
+    let em = EmittedRecords::new(
+      true,
+      false,
+      false,
+      std::vec![ip],
+      std::vec::Vec::new(),
+      false,
+      false,
+    );
     e.enqueue_rename_withdrawal(
       RenameGoodbyeHandoff {
         records: recs,
@@ -6387,7 +6340,10 @@ fn evicted_in_flight_goodbye_offer_survives_empty_tracker_clear_and_resolves_on_
 
   // Sibling confirms its first IPv4 announcement (latching `shared_ip` before
   // `first_tok`'s delayed acceptance arrives).
-  t = e.poll_service_timeout(sib).unwrap_or(ceiling_t).max(ceiling_t);
+  t = e
+    .poll_service_timeout(sib)
+    .unwrap_or(ceiling_t)
+    .max(ceiling_t);
   e.handle_service_timeout(sib, t).unwrap();
   assert!(e.poll_service_transmit(sib, t, &mut buf).unwrap().is_some());
   let _ = e.note_service_transmit_outcome_with_delta(
@@ -6412,9 +6368,16 @@ fn evicted_in_flight_goodbye_offer_survives_empty_tracker_clear_and_resolves_on_
   assert!(e.pending_goodbye_overflow[0]);
 
   // Sibling's next unchanged IPv4 announcement invalidates `first_goodbye`!
-  let next_t = e.poll_service_timeout(sib).expect("sib next announce").max(t);
+  let next_t = e
+    .poll_service_timeout(sib)
+    .expect("sib next announce")
+    .max(t);
   e.handle_service_timeout(sib, next_t).unwrap();
-  assert!(e.poll_service_transmit(sib, next_t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(sib, next_t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let (_, delta) = e.note_service_transmit_outcome_with_delta(
     sib,
     next_t,
@@ -6460,7 +6423,15 @@ fn pending_goodbye_byte_budget_bounds_retained_txt_and_falls_back_to_merge_emitt
     for seg in 0..5 {
       recs.add_txt_segment(std::format!("s{seg}_{big_kv}").into_bytes());
     }
-    let em = EmittedRecords::new(false, false, true, std::vec::Vec::new(), std::vec::Vec::new(), false, false);
+    let em = EmittedRecords::new(
+      false,
+      false,
+      true,
+      std::vec::Vec::new(),
+      std::vec::Vec::new(),
+      false,
+      false,
+    );
     e.enqueue_rename_withdrawal(
       RenameGoodbyeHandoff {
         records: recs,
@@ -6522,7 +6493,8 @@ fn pending_goodbye_byte_budget_bounds_retained_txt_and_falls_back_to_merge_emitt
   );
   delta.merge_emitted(1, &recs, &em_subset, true);
 
-  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let gb_aaaa = {
     let mut bbuf = std::vec![0u8; 256];
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
@@ -6672,20 +6644,36 @@ fn split_final_rounds_do_not_overwrite_unresolved_goodbye_offer_in_either_order(
     // BEFORE the first split goodbye's send result is reported.
     let sib_t = e.poll_service_timeout(hb).unwrap_or(ceiling).max(ceiling);
     e.handle_service_timeout(hb, sib_t).unwrap();
-    assert!(e.poll_service_transmit(hb, sib_t, &mut buf).unwrap().is_some());
+    assert!(
+      e.poll_service_transmit(hb, sib_t, &mut buf)
+        .unwrap()
+        .is_some()
+    );
     let (sib_v4, sib_v6) = if v6_first {
-      (FamilyAttempt::NoSocket, FamilyAttempt::Accepted { at: sib_t })
+      (
+        FamilyAttempt::NoSocket,
+        FamilyAttempt::Accepted { at: sib_t },
+      )
     } else {
-      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::NoSocket)
+      (
+        FamilyAttempt::Accepted { at: sib_t },
+        FamilyAttempt::NoSocket,
+      )
     };
     let _ = e.note_service_transmit_outcome_with_delta(hb, sib_t, sib_v4, sib_v6);
 
     // Report delayed acceptance of the first split final round -> promotes its
     // identities into `pending_goodbye_reconfirm` and unlocks the second family.
     let (res1_v4, res1_v6) = if v6_first {
-      (FamilyAttempt::GateShut, FamilyAttempt::Accepted { at: sib_t })
+      (
+        FamilyAttempt::GateShut,
+        FamilyAttempt::Accepted { at: sib_t },
+      )
     } else {
-      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::GateShut)
+      (
+        FamilyAttempt::Accepted { at: sib_t },
+        FamilyAttempt::GateShut,
+      )
     };
     e.note_withdrawal_result(first.token(), sib_t, res1_v4, res1_v6);
     assert!(
@@ -6703,9 +6691,15 @@ fn split_final_rounds_do_not_overwrite_unresolved_goodbye_offer_in_either_order(
     }
     assert!(e.poll_withdrawal_transmit(sib_t, &mut buf).is_none());
     let (res2_v4, res2_v6) = if v6_first {
-      (FamilyAttempt::Accepted { at: sib_t }, FamilyAttempt::GateShut)
+      (
+        FamilyAttempt::Accepted { at: sib_t },
+        FamilyAttempt::GateShut,
+      )
     } else {
-      (FamilyAttempt::GateShut, FamilyAttempt::Accepted { at: sib_t })
+      (
+        FamilyAttempt::GateShut,
+        FamilyAttempt::Accepted { at: sib_t },
+      )
     };
     e.note_withdrawal_result(second.token(), sib_t, res2_v4, res2_v6);
     e.drain_completed_withdrawals(sib_t, &mut done);
@@ -6713,13 +6707,26 @@ fn split_final_rounds_do_not_overwrite_unresolved_goodbye_offer_in_either_order(
 
     // Sibling's next unchanged refresh on the first family MUST still
     // invalidate the first split goodbye!
-    let next_t = e.poll_service_timeout(hb).expect("sibling next announce").max(sib_t);
+    let next_t = e
+      .poll_service_timeout(hb)
+      .expect("sibling next announce")
+      .max(sib_t);
     e.handle_service_timeout(hb, next_t).unwrap();
-    assert!(e.poll_service_transmit(hb, next_t, &mut buf).unwrap().is_some());
+    assert!(
+      e.poll_service_transmit(hb, next_t, &mut buf)
+        .unwrap()
+        .is_some()
+    );
     let (ref_v4, ref_v6) = if v6_first {
-      (FamilyAttempt::NoSocket, FamilyAttempt::Accepted { at: next_t })
+      (
+        FamilyAttempt::NoSocket,
+        FamilyAttempt::Accepted { at: next_t },
+      )
     } else {
-      (FamilyAttempt::Accepted { at: next_t }, FamilyAttempt::NoSocket)
+      (
+        FamilyAttempt::Accepted { at: next_t },
+        FamilyAttempt::NoSocket,
+      )
     };
     let (_, delta) = e.note_service_transmit_outcome_with_delta(hb, next_t, ref_v4, ref_v6);
     if v6_first {
@@ -6779,7 +6786,9 @@ fn split_final_rounds_do_not_overwrite_unresolved_goodbye_offer_in_either_order(
   assert!(tx1.debt().v4_owed() && !tx1.debt().v6_owed());
   let mut repl_recs = ServiceRecords::new(stype, inst, host, 631, 120);
   repl_recs.add_subtype("_a").unwrap();
-  let repl = e.try_register_service(ServiceSpec::new(repl_recs), t0).unwrap();
+  let repl = e
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
   e.note_service_announced_for_test(repl, true, &[], &[]);
   assert!(
     e.poll_withdrawal_transmit(t0, &mut buf).is_none(),
@@ -6843,11 +6852,17 @@ fn partial_replacement_announcement_narrows_detached_goodbye_per_family() {
   // while IPv6 returns WouldBlock.
   let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
   repl_recs.add_subtype("_kept").unwrap();
-  let repl = e.try_register_service(ServiceSpec::new(repl_recs), t).unwrap();
+  let repl = e
+    .try_register_service(ServiceSpec::new(repl_recs), t)
+    .unwrap();
   let mut buf = [0u8; 1500];
   t = e.poll_service_timeout(repl).unwrap_or(t).max(t);
   e.handle_service_timeout(repl, t).unwrap();
-  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(repl, t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let _ = e.note_service_transmit_outcome_with_delta(
     repl,
     t,
@@ -6905,9 +6920,16 @@ fn partial_replacement_announcement_narrows_detached_goodbye_per_family() {
   );
 
   // Now IPv6 announces too -> IPv6 narrows to ONLY `_removed` as well.
-  t = e.poll_service_timeout(repl).expect("retry announce due").max(t);
+  t = e
+    .poll_service_timeout(repl)
+    .expect("retry announce due")
+    .max(t);
   e.handle_service_timeout(repl, t).unwrap();
-  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_service_transmit(repl, t, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   let _ = e.note_service_transmit_outcome_with_delta(
     repl,
     t,
@@ -7004,4 +7026,3 @@ fn in_flight_goodbye_offers_respect_byte_budget_and_spill_to_evicted_tokens() {
   assert!(e.in_flight_goodbye_offers.is_empty());
   assert!(e.evicted_in_flight_goodbye_offers.is_empty());
 }
-

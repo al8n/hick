@@ -203,16 +203,18 @@ impl PublicationDelta {
     &mut self,
     records: &crate::records::ServiceRecords,
   ) -> &mut InstancePublicationDelta {
-    self.instance.get_or_insert_with(|| InstancePublicationDelta {
-      instance: records.instance().clone(),
-      service_type: records.service_type().clone(),
-      ptr: [false, false],
-      srv: [false, false],
-      txt: [false, false],
-      srv_rdata: None,
-      txt_rdata: None,
-      subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
-    })
+    self
+      .instance
+      .get_or_insert_with(|| InstancePublicationDelta {
+        instance: records.instance().clone(),
+        service_type: records.service_type().clone(),
+        ptr: [false, false],
+        srv: [false, false],
+        txt: [false, false],
+        srv_rdata: None,
+        txt_rdata: None,
+        subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
+      })
   }
 
   /// Merge one concrete reconfirmed goodbye identity into this delta on
@@ -343,9 +345,7 @@ impl PublicationDelta {
           .next();
       }
     }
-    if has_subtypes
-      && let Some(subs) = inst.subtypes.get_mut(family_idx)
-    {
+    if has_subtypes && let Some(subs) = inst.subtypes.get_mut(family_idx) {
       match emitted.emitted_subtypes() {
         crate::service::EmittedSubtypes::None => {}
         crate::service::EmittedSubtypes::All => {
@@ -685,7 +685,10 @@ where
     for (_, item) in self.withdrawals.iter() {
       if item.route.is_none()
         && item.holds_name
-        && item.records.instance().same_owner(spec.records().instance())
+        && item
+          .records
+          .instance()
+          .same_owner(spec.records().instance())
       {
         return Err(RegisterServiceError::NameAlreadyRegistered(
           spec.records().instance().clone(),
@@ -806,7 +809,6 @@ where
     Ok(handle)
   }
 
-
   /// Find the pool key for a registered service handle. `None` once the route
   /// has been freed (a completed withdrawal, or a force-removal).
   pub(crate) fn service_key(&self, handle: ServiceHandle) -> Option<usize> {
@@ -846,7 +848,10 @@ where
   ///
   /// `None` for a handle whose route has been freed.
   #[inline]
-  pub fn service(&self, handle: ServiceHandle) -> Option<&Service<I, P::Transmits, P::ServiceUpdates>> {
+  pub fn service(
+    &self,
+    handle: ServiceHandle,
+  ) -> Option<&Service<I, P::Transmits, P::ServiceUpdates>> {
     self
       .service_key(handle)
       .and_then(|key| self.services.get(key))
@@ -952,7 +957,11 @@ where
     let Some(key) = self.service_key(handle) else {
       return Ok(());
     };
-    if self.services.get(key).is_some_and(|route| route.withdrawing) {
+    if self
+      .services
+      .get(key)
+      .is_some_and(|route| route.withdrawing)
+    {
       return Ok(());
     }
     // The names a rename must avoid — collected ONLY on a tick where one is
@@ -1396,9 +1405,10 @@ where
             }
             if !pending.is_empty() {
               let mut i = 0usize;
-              while let Some(reconfirmed) = pending.get(i).map(|id| {
-                pending_identity_reconfirmed(id, records, emitted, include_instance)
-              }) {
+              while let Some(reconfirmed) = pending
+                .get(i)
+                .map(|id| pending_identity_reconfirmed(id, records, emitted, include_instance))
+              {
                 if reconfirmed {
                   let matched = pending.remove(i);
                   *bytes = bytes.saturating_sub(matched.approx_bytes());

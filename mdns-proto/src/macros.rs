@@ -5,8 +5,10 @@
 //! predicate cannot drift between the two (the source of past tier bugs), and a
 //! new item can never silently omit its docs.rs badge.
 //!
-//! They wrap *items* (`mod` / `use` / `fn` / `struct` / `enum` / `impl` / `const`
-//! / `type`) and methods. Struct fields, function parameters, `match` arms and
+//! They wrap *items* (`use` / `fn` / `struct` / `enum` / `impl` / `const` /
+//! `type`) and methods. Keep `mod` declarations outside these macros (with
+//! explicit `#[cfg(...)]` attributes) so `cargo fmt` discovers and formats
+//! every submodule file. Struct fields, function parameters, `match` arms and
 //! statements are not items, so a handful of those keep an explicit `#[cfg(...)]`.
 
 // Which helpers are invoked depends on the active feature tier — e.g. `cfg_stats`

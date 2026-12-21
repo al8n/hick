@@ -36,7 +36,10 @@ fn additional_section_records_are_cached_and_delivered() {
   // Drain events; count the ToQuery emitted for the additional record (the
   // lazy Additional-section fan-out).
   let to_query = e
-    .handle(now, Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .filter(|r| matches!(r, Ok(ev) if ev.is_to_query()))
     .count();
@@ -57,7 +60,6 @@ fn additional_section_records_are_cached_and_delivered() {
   );
 }
 
-
 // ── answer-section host-only matches emit HostConflict ────────
 
 /// RFC 6762 §8.1: a QUERY packet (QR=0) whose ANSWER section
@@ -77,12 +79,7 @@ fn qr0_answer_for_host_name_emits_host_conflict_not_probe_conflict() {
   let mut recs = ServiceRecords::new(st, inst.clone(), host.clone(), 80, 120);
   recs.add_a(Ipv4Addr::new(10, 0, 0, 1));
   let now = StdInstant::now();
-  let expected_handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let expected_handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // Build a QUERY packet (QR=0) with an A answer record owned by the HOST
   // name (not the instance name).
@@ -97,10 +94,14 @@ fn qr0_answer_for_host_name_emits_host_conflict_not_probe_conflict() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   // QR=0 answer-section records MUST NOT emit HostConflict
   // or ProbeConflict.  Only KnownAnswer events fire (for KAS suppression).
@@ -127,7 +128,6 @@ fn qr0_answer_for_host_name_emits_host_conflict_not_probe_conflict() {
     "at least one KnownAnswer must fire for the host-name match; got {events:?}"
   );
 }
-
 
 // ── QR=0 known-answer records must NOT populate active queries ─
 
@@ -165,9 +165,12 @@ fn qr0_answer_does_not_populate_query() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events = route_events(&mut e, now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let events = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
 
   // Drain all events. None should be a ToQuery(Answer).
   for ev in events {
@@ -179,7 +182,6 @@ fn qr0_answer_does_not_populate_query() {
     );
   }
 }
-
 
 /// self-packet guard must also suppress cache population.  A
 /// loopback announcement with an A record for some unrelated name must
@@ -210,10 +212,12 @@ fn self_packet_does_not_populate_cache() {
   // flag (the driver content-matches against recent sends). With it
   // true, the cache write is suppressed.
   let self_src: SocketAddr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 5353));
-  let _ = e.handle(
-    now,
-    Received::new(self_src, data, Provenance::OwnEcho).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(self_src, data, Provenance::OwnEcho).with_local_ip(local_ip),
+    )
+    .unwrap();
   assert!(
     !e.cache
       .contains(&observed, ResourceType::A, ResourceClass::In),
@@ -223,17 +227,18 @@ fn self_packet_does_not_populate_cache() {
 
   // Control: a foreign source must populate the cache.
   let peer_src: SocketAddr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 55), 5353));
-  let _ = e.handle(
-    now,
-    Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
   assert!(
     e.cache
       .contains(&observed, ResourceType::A, ResourceClass::In),
     "control: foreign-source response must populate the cache"
   );
 }
-
 
 // ── cache-flush dedup within a packet ────────────────────────
 
@@ -269,10 +274,13 @@ fn cache_flush_within_one_packet_preserves_full_rrset() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let _ = e.handle(
-    now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap().count();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap()
+    .count();
 
   // All three A records must be in the cache for the same host.
   let count = e
@@ -283,7 +291,6 @@ fn cache_flush_within_one_packet_preserves_full_rrset() {
     "multi-A RRSet with cache_flush must preserve all 3 entries; got {count}"
   );
 }
-
 
 // ── QR=0 answer-section records must NOT mutate the cache ────
 
@@ -334,7 +341,10 @@ fn qr0_answer_does_not_mutate_cache() {
     .unwrap();
   let n = b.finish().unwrap();
   let _ = e
-    .handle(now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .count();
   assert_eq!(
@@ -353,7 +363,10 @@ fn qr0_answer_does_not_mutate_cache() {
     .unwrap();
   let n = b.finish().unwrap();
   let _ = e
-    .handle(now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .count();
   assert_eq!(
@@ -375,7 +388,10 @@ fn qr0_answer_does_not_mutate_cache() {
   // clamped if the QR=0 cache-flush were honoured.
   let after_grace = now.checked_add(Duration::from_secs(2)).unwrap();
   let _ = e
-    .handle(after_grace, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      after_grace,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .count();
   // Sweep past where the clamp would have expired the seeded record.
@@ -388,7 +404,6 @@ fn qr0_answer_does_not_mutate_cache() {
     "QR=0 cache_flush must NOT clamp legitimate cached siblings"
   );
 }
-
 
 // ── cache-flush uses deferred expiry, not immediate evict ────
 
@@ -462,7 +477,10 @@ fn cache_flush_deferred_expiry_preserves_refreshed_rrset() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(pkt1_t, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        pkt1_t,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -487,7 +505,10 @@ fn cache_flush_deferred_expiry_preserves_refreshed_rrset() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(pkt2_t, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        pkt2_t,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -504,7 +525,6 @@ fn cache_flush_deferred_expiry_preserves_refreshed_rrset() {
        full RRSet — both A1 and A2 must survive after sweep"
   );
 }
-
 
 // ── per-packet flush dedup keys on (name, rtype, rclass) ─────
 
@@ -582,10 +602,13 @@ fn flush_marker_keys_on_rclass_so_mixed_class_does_not_suppress() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let _ = e.handle(
-    now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap().count();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap()
+    .count();
 
   // The old IN sibling (10.0.0.1) must be clamped to expire at now+1s.
   // Sweep past that deadline; the OLD record is removed.
@@ -602,7 +625,6 @@ fn flush_marker_keys_on_rclass_so_mixed_class_does_not_suppress() {
        and 10.0.0.3); got {count}"
   );
 }
-
 
 // ── cache identity includes ResourceClass ─────────────────────
 
@@ -683,7 +705,6 @@ fn cache_class_isolates_in_from_non_in() {
   );
 }
 
-
 // ── cross-packet cache-flush respects §10.2 grace window ─────
 
 /// A multi-address RRSet announced across TWO separate packets,
@@ -717,7 +738,10 @@ fn cache_flush_preserves_recent_siblings_across_packets() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        now,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -742,7 +766,10 @@ fn cache_flush_preserves_recent_siblings_across_packets() {
       .unwrap();
     let n = b.finish().unwrap();
     let _ = e
-      .handle(later, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        later,
+        Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .count();
   }
@@ -758,7 +785,6 @@ fn cache_flush_preserves_recent_siblings_across_packets() {
        fresh siblings.  Expected 2 (both 10.0.0.1 and 10.0.0.2); got {count}"
   );
 }
-
 
 // ── TTL=0 record must not consume the per-packet flush marker ─
 
@@ -834,7 +860,10 @@ fn ttl_zero_does_not_consume_flush_marker() {
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let _ = e
-    .handle(after_grace, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      after_grace,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .count();
 
@@ -895,11 +924,7 @@ fn handle_caps_retained_flush_scratch_after_burst_packet() {
   // within Miri's per-test interpreter budget.
   const BURST_RECORDS: u16 = 70;
   let mut pkt = std::vec![0u8; 4096];
-  let header = Header::new().with_flags(
-    Flags::new()
-      .with_response(true)
-      .with_authoritative(true),
-  );
+  let header = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut pkt, header).unwrap();
   for i in 0..BURST_RECORDS {
@@ -980,7 +1005,10 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
   type ZeroPools = crate::StaticPools<0, 1, 1, 4, 0, 4, 4, 4>;
   type ZeroEndp = Endpoint<StdInstant, rand::rngs::StdRng, ZeroPools>;
 
-  let mut ep = ZeroEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([41u8; 32]));
+  let mut ep = ZeroEndp::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([41u8; 32]),
+  );
   let now = StdInstant::now();
   let suffix = std::format!(
     "{}.{}.{}.local.",
@@ -994,11 +1022,7 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
     .unwrap();
 
   let mut pkt = std::vec![0u8; 4096];
-  let hdr = Header::new().with_flags(
-    Flags::new()
-      .with_response(true)
-      .with_authoritative(true),
-  );
+  let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut pkt, hdr).unwrap();
   for i in 0u8..60 {
@@ -1025,7 +1049,10 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
   // Zero-capacity SERVICES=0 and QUERIES=0 reject cleanly before consuming handles.
   type EmptyPools = crate::StaticPools<0, 0, 0, 0, 0, 0, 0, 0>;
   type EmptyEndp = Endpoint<StdInstant, rand::rngs::StdRng, EmptyPools>;
-  let mut empty = EmptyEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([43u8; 32]));
+  let mut empty = EmptyEndp::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([43u8; 32]),
+  );
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let inst = Name::try_from_str("None._ipp._tcp.local.").unwrap();
   let host = Name::try_from_str("none-host.local.").unwrap();
@@ -1039,4 +1066,3 @@ fn static_pools_zero_capacity_cache_and_answers_skip_scratch_work() {
     Err(StartQueryError::StorageFull(_))
   ));
 }
-

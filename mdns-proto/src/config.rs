@@ -44,12 +44,12 @@ impl EndpointConfig {
   /// loopback signal, and screen a relinquished record set's own echoes for five
   /// seconds (see [`Self::relinquished_retention`]). The default is appropriate
   /// for the supported async
-  /// driver, which computes a [`Provenance`](crate::Provenance) from its own
+  /// driver, which computes a `Provenance` from its own
   /// send log for every inbound datagram and passes it to
-  /// [`Endpoint::handle`](crate::Endpoint::handle) inside a
-  /// [`Received`](crate::Received), and so does not need the lossy fallback.
+  /// `Endpoint::handle` inside a `Received`, and so does not need the lossy
+  /// fallback.
   /// Callers whose driver keeps no send log — and so can report no better than
-  /// [`Provenance::Unknown`](crate::Provenance::Unknown) — should enable
+  /// `Provenance::Unknown` — should enable
   /// `trust_advertised_src_as_self` to opt into the coarser guess.
   pub const fn new() -> Self {
     Self {
@@ -161,17 +161,15 @@ impl EndpointConfig {
   /// Whether to treat any inbound packet whose source IP matches an
   /// advertised A/AAAA record as a self-loopback.
   ///
-  /// Default: `false`. A driver reporting
-  /// [`Provenance::NotFromUs`](crate::Provenance::NotFromUs) keeps a send log
-  /// and found no match in it — better evidence than this guess — so the guess
-  /// is not consulted at all under that tier. Under
-  /// [`Provenance::Unknown`](crate::Provenance::Unknown), where the driver
+  /// Default: `false`. A driver reporting `Provenance::NotFromUs` keeps a send
+  /// log and found no match in it — better evidence than this guess — so the
+  /// guess is not consulted at all under that tier. Under
+  /// `Provenance::Unknown`, where the driver
   /// keeps no send log, the guess is still consulted: a match answers an RFC
   /// 6762 §8.1 defence of an already-claimed name rather than leaving the
   /// question unanswered, though it still suppresses cache population and
   /// duplicate-question suppression. Enable only for a sync / single-process
-  /// responder that keeps no send log and so reports
-  /// [`Provenance::Unknown`](crate::Provenance::Unknown).
+  /// responder that keeps no send log and so reports `Provenance::Unknown`.
   #[inline]
   pub const fn trust_advertised_src_as_self(&self) -> bool {
     self.trust_advertised_src_as_self

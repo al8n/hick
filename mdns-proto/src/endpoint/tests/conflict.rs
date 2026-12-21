@@ -62,7 +62,6 @@ fn a_conflict_rename_updates_the_route_in_the_same_borrow() {
   );
 }
 
-
 /// A rename never lands on a name this endpoint already holds.
 ///
 /// It used to choose blind and let the route table refuse, and every driver
@@ -87,14 +86,8 @@ fn a_rename_steps_over_a_name_the_endpoint_already_holds() {
   let taken = Name::try_from_str("WebServer-1._ipp._tcp.local.").unwrap();
   // Same host name means the same address set — two live routes may share a
   // host but may not disagree about what it publishes.
-  let sibling = register_probing_successor(
-    &mut e,
-    &taken,
-    &target,
-    81,
-    Ipv4Addr::new(10, 0, 0, 1),
-    now,
-  );
+  let sibling =
+    register_probing_successor(&mut e, &taken, &target, 81, Ipv4Addr::new(10, 0, 0, 1), now);
 
   let probed_at = probe_once_confirmed(&mut e, handle, now);
   let mut buf = std::vec![0u8; 512];
@@ -132,7 +125,6 @@ fn a_rename_steps_over_a_name_the_endpoint_already_holds() {
   }
 }
 
-
 // ── authority-section HostConflict vs ProbeConflict routing ────
 
 /// A probe authority record matching the instance name must route as
@@ -141,7 +133,6 @@ fn a_rename_steps_over_a_name_the_endpoint_already_holds() {
 /// `ProbeConflict` is now responses only.
 #[test]
 fn authority_instance_name_routes_as_probe_proposal() {
-
   use core::net::SocketAddr;
 
   let (mut e, expected_handle) = build_endpoint_with_printer();
@@ -156,21 +147,23 @@ fn authority_instance_name_routes_as_probe_proposal() {
   // the QUESTION it must defend the name by answering, and the §8.2 PROPOSAL
   // its Authority Section makes. The question is routed first (Question Section
   // precedes Authority), so this scans rather than taking the head.
-  let proposal_handle = route_events(&mut e, StdInstant::now(),
-      Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter_map(|ev| match ev.expect("expected Ok") {
-      TestRoute::ToService(ts) if ts.event().is_probe_proposal() => Some(ts.handle()),
-      _ => None,
-    })
-    .next();
+  let proposal_handle = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter_map(|ev| match ev.expect("expected Ok") {
+    TestRoute::ToService(ts) if ts.event().is_probe_proposal() => Some(ts.handle()),
+    _ => None,
+  })
+  .next();
   assert_eq!(
     proposal_handle,
     Some(expected_handle),
     "an instance-name authority record on a probe must route as a ProbeProposal to that service"
   );
 }
-
 
 /// the SAME probe-shaped authority record that triggers a
 /// ProbeConflict from port 5353 (see
@@ -180,7 +173,6 @@ fn authority_instance_name_routes_as_probe_proposal() {
 /// an off-path / forged ephemeral-port packet must not force our rename.
 #[test]
 fn ephemeral_port_authority_record_does_not_trigger_conflict() {
-
   use core::net::SocketAddr;
 
   let (mut e, _handle) = build_endpoint_with_printer();
@@ -192,9 +184,12 @@ fn ephemeral_port_authority_record_does_not_trigger_conflict() {
   let n = build_probe_srv_authority(&mut buf, "Printer._ipp._tcp.local.");
   let data = &buf[..n];
 
-  let events = route_events(&mut e, StdInstant::now(),
-      Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let events = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
   for ev in events {
     let ev = ev.expect("expected Ok");
     if let TestRoute::ToService(ts) = ev {
@@ -207,12 +202,10 @@ fn ephemeral_port_authority_record_does_not_trigger_conflict() {
   }
 }
 
-
 /// A probe authority record matching only the host name must route as
 /// HostConflict — NOT as ProbeConflict. Service must NOT auto-rename.
 #[test]
 fn authority_host_name_routes_as_host_conflict() {
-
   use core::net::SocketAddr;
 
   let (mut e, expected_handle) = build_endpoint_with_printer();
@@ -223,9 +216,12 @@ fn authority_host_name_routes_as_host_conflict() {
   let n = build_probe_authority_for_host(&mut buf, "printer-host.local.");
   let data = &buf[..n];
 
-  let mut events = route_events(&mut e, StdInstant::now(),
-      Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let mut events = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
   let ev = events
     .next()
     .expect("expected at least one routing event")
@@ -247,16 +243,13 @@ fn authority_host_name_routes_as_host_conflict() {
   }
 }
 
-
 /// a non-address record (TXT) owned by the HOST name must NOT
 /// surface HostConflict — a host claims A/AAAA, so only those rtypes are a
 /// host-name conflict. (The A-record positive control is
 /// `authority_host_name_routes_as_host_conflict`.)
 #[test]
 fn txt_owned_by_host_name_does_not_route_host_conflict() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, _handle) = build_endpoint_with_printer();
@@ -273,9 +266,12 @@ fn txt_owned_by_host_name_does_not_route_host_conflict() {
     .unwrap();
   let n = b.finish().unwrap();
 
-  let events = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let events = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
   for ev in events {
     if let Ok(TestRoute::ToService(ts)) = ev {
       assert!(
@@ -287,16 +283,13 @@ fn txt_owned_by_host_name_does_not_route_host_conflict() {
   }
 }
 
-
 /// a conflicting SRV for our instance name carried ONLY in the
 /// ADDITIONAL section of a QR=1 response must still route a ProbeConflict —
 /// DNS-SD responders place SRV/TXT there, so missing it would let a duplicate
 /// name survive.
 #[test]
 fn additional_section_srv_for_instance_routes_probe_conflict() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, expected) = build_endpoint_with_printer();
@@ -331,7 +324,6 @@ fn additional_section_srv_for_instance_routes_probe_conflict() {
     "an SRV for our instance name in the ADDITIONAL section must route a ProbeConflict"
   );
 }
-
 
 /// an additional SRV that matches BOTH our service (conflict) and
 /// multiple active queries must emit EXACTLY ONE ProbeConflict plus a ToQuery
@@ -373,9 +365,13 @@ fn additional_conflict_not_replayed_across_query_events() {
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let mut conflicts = 0usize;
   let mut to_query = 0usize;
-  for ev in route_events(&mut e, now,
-    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter() {
+  for ev in route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  {
     match ev.unwrap() {
       TestRoute::ToService(ts) if ts.event().is_probe_conflict() => conflicts += 1,
       TestRoute::ToQuery(_) => to_query += 1,
@@ -392,13 +388,11 @@ fn additional_conflict_not_replayed_across_query_events() {
   );
 }
 
-
 /// a conflict is only routed for the same-class (IN) RRset. An SRV
 /// for our instance name with class ANY (or any non-IN class) must NOT route
 /// a ProbeConflict — exercised through the shared next_service_conflict gate.
 #[test]
 fn non_in_class_record_does_not_route_conflict() {
-
   use core::net::SocketAddr;
 
   let (mut e, _h) = build_endpoint_with_printer();
@@ -420,9 +414,12 @@ fn non_in_class_record_does_not_route_conflict() {
 
   let src: SocketAddr = "192.168.1.55:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  for ev in route_events(&mut e, StdInstant::now(),
-      Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
+  for ev in route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &msg, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
   {
     if let Ok(TestRoute::ToService(ts)) = ev {
       assert!(
@@ -433,7 +430,6 @@ fn non_in_class_record_does_not_route_conflict() {
     }
   }
 }
-
 
 // ── self-packet guard suppresses loopback routing ────────────
 
@@ -449,7 +445,6 @@ fn non_in_class_record_does_not_route_conflict() {
 /// suppression.
 #[test]
 fn self_packet_does_not_route_as_probe_conflict() {
-
   use core::net::SocketAddr;
 
   let (mut e, _expected_handle) = build_endpoint_with_printer();
@@ -465,9 +460,12 @@ fn self_packet_does_not_route_as_probe_conflict() {
   // (1) Self-packet: the caller (driver) flags self-loopback via
   // `caller_is_self = true`; handle() must then yield zero routing events.
   let self_src: SocketAddr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 10), 5353));
-  let mut self_events = route_events(&mut e, now,
-    Received::new(self_src, data, Provenance::OwnEcho).with_local_ip(local_ip))
-    .into_iter();
+  let mut self_events = route_events(
+    &mut e,
+    now,
+    Received::new(self_src, data, Provenance::OwnEcho).with_local_ip(local_ip),
+  )
+  .into_iter();
   assert!(
     self_events.next().is_none(),
     "self-packet (caller_is_self = true) must yield zero routing events"
@@ -478,19 +476,21 @@ fn self_packet_does_not_route_as_probe_conflict() {
   // flag, not a broken routing path.
   let peer_src: SocketAddr = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 55), 5353));
   // The probe's own §8.1 question routes ahead of its §8.2 proposal, so scan.
-  let saw_proposal = route_events(&mut e, StdInstant::now(),
-      Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| match ev.expect("control: routing event must be Ok") {
-      TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
-      _ => false,
-    });
+  let saw_proposal = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| match ev.expect("control: routing event must be Ok") {
+    TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
+    _ => false,
+  });
   assert!(
     saw_proposal,
     "control: foreign-source probe must still emit ProbeProposal"
   );
 }
-
 
 /// A TTL=0 authority-section record must NOT emit ProbeConflict /
 /// HostConflict — same goodbye semantics as in the answer
@@ -510,12 +510,7 @@ fn authority_ttl_zero_does_not_emit_conflict_events() {
   let host = Name::try_from_str("printer-host.local.").unwrap();
   let recs = ServiceRecords::new(st, inst.clone(), host.clone(), 631, 120);
   let now = StdInstant::now();
-  let _h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // Build a probe-shaped QR=0 packet with a TTL=0 A authority
   // record for the registered HOST name.  Under normal TTL this
@@ -531,7 +526,10 @@ fn authority_ttl_zero_does_not_emit_conflict_events() {
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let events: std::vec::Vec<_> = e
-    .handle(now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .map(Result::unwrap)
     .collect();
@@ -549,7 +547,10 @@ fn authority_ttl_zero_does_not_emit_conflict_events() {
     .unwrap();
   let n = b.finish().unwrap();
   let events: std::vec::Vec<_> = e
-    .handle(now, Received::new(src, &buf2[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, &buf2[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .map(Result::unwrap)
     .collect();
@@ -558,7 +559,6 @@ fn authority_ttl_zero_does_not_emit_conflict_events() {
     "TTL=0 authority record (instance) must not emit ProbeConflict; got {events:?}"
   );
 }
-
 
 // ── QR=1 answer-section records trigger probe-time conflict ─
 
@@ -581,12 +581,7 @@ fn qr1_answer_for_instance_name_emits_probe_conflict() {
   let host = Name::try_from_str("alpha.local.").unwrap();
   let recs = ServiceRecords::new(st, inst.clone(), host.clone(), 80, 120);
   let now = StdInstant::now();
-  let _handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // RESPONSE (QR=1) with an SRV answer for our instance name (the instance's
   // unique RRset; ProbeConflict is gated to SRV/TXT).
@@ -603,10 +598,14 @@ fn qr1_answer_for_instance_name_emits_probe_conflict() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   let has_probe_conflict = events
     .iter()
@@ -616,7 +615,6 @@ fn qr1_answer_for_instance_name_emits_probe_conflict() {
     "QR=1 answer claiming our instance name must emit ProbeConflict; got {events:?}"
   );
 }
-
 
 /// Parallel test for host-name match → HostConflict.
 #[test]
@@ -637,12 +635,7 @@ fn qr1_answer_for_host_name_emits_host_conflict() {
   // it — §9 compares the same name AND rrtype.
   recs.add_a(Ipv4Addr::new(10, 0, 0, 1));
   let now = StdInstant::now();
-  let _handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let mut hdr = Header::new();
@@ -656,10 +649,14 @@ fn qr1_answer_for_host_name_emits_host_conflict() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   let has_host_conflict = events
     .iter()
@@ -669,7 +666,6 @@ fn qr1_answer_for_host_name_emits_host_conflict() {
     "QR=1 answer claiming our host name must emit HostConflict; got {events:?}"
   );
 }
-
 
 // ── authority-section host fan-out ───────────────────────────
 
@@ -703,12 +699,7 @@ fn authority_host_conflict_fans_out_to_all_same_host_services() {
     // registration invariant lets them share a host name, and what makes each
     // of them an owner of the A RRset a peer's probe contends for.
     recs.add_a(Ipv4Addr::new(192, 168, 1, 5));
-    let h = e
-      .try_register_service(
-        ServiceSpec::new(recs),
-        now,
-      )
-      .unwrap();
+    let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
     handles.push(h);
   }
 
@@ -723,10 +714,14 @@ fn authority_host_conflict_fans_out_to_all_same_host_services() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   // Every registered service must receive HostConflict.
   let conflict_handles: std::vec::Vec<_> = events
@@ -752,7 +747,6 @@ fn authority_host_conflict_fans_out_to_all_same_host_services() {
   );
 }
 
-
 /// Regression: with INDEPENDENT items, an UNENCODABLE current-name
 /// goodbye (too large for the driver scratch) cannot starve the renamed-away
 /// old-name goodbye. The detached old-name item is scheduled on its own, so the
@@ -774,10 +768,7 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
     cur_recs.add_txt_segment(std::vec![b'x'; 240]);
   }
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(cur_recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(cur_recs.clone()), now)
     .unwrap();
 
   // OLD (renamed-away) name, instance-only and small → fits a small scratch.
@@ -796,11 +787,7 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       old_records,
-      on_both(
-        old_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(old_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -830,7 +817,10 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
   );
   assert_eq!(
     ep.detached_withdrawal_owed_for(&old_name),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
     "the renamed-away old name is a detached item owing a full budget"
   );
 
@@ -841,9 +831,9 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
     .expect("the small old-name goodbye is emitted even though the current is unencodable");
   let (len, tok) = (round.len(), round.token());
   let reader = crate::wire::MessageReader::try_parse(small.get(..len).unwrap()).unwrap();
-  let saw_old = reader.answers().any(|r| {
-    r.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, &r.name())
-  });
+  let saw_old = reader
+    .answers()
+    .any(|r| r.rtype() == crate::wire::ResourceType::Srv && names_match(&old_name, &r.name()));
   assert!(
     saw_old,
     "the renamed-away old name is withdrawn — NOT starved by the unencodable current"
@@ -884,7 +874,6 @@ fn independent_items_unencodable_current_does_not_starve_rename() {
   );
 }
 
-
 /// Regression: an auto-rename onto a name held only by an in-flight
 /// DETACHED withdrawal must NOT be rejected — the drivers treat a rename error
 /// as fatal and would move the service into withdrawal (kill it). The reclaim
@@ -906,10 +895,7 @@ fn rename_onto_a_detached_name_cancels_it_not_kills_the_service() {
     120,
   );
   let s = ep
-    .try_register_service(
-      ServiceSpec::new(s_recs),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(s_recs), now)
     .unwrap();
 
   // A second service whose teardown-during-rename leaves a DETACHED item owning
@@ -922,10 +908,7 @@ fn rename_onto_a_detached_name_cancels_it_not_kills_the_service() {
     120,
   );
   let h2 = ep
-    .try_register_service(
-      ServiceSpec::new(c2_recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(c2_recs.clone()), now)
     .unwrap();
   let target_records = ServiceRecords::new(stype, target.clone(), host, 633, 120);
   let target_owned = crate::service::EmittedRecords::new(
@@ -942,11 +925,7 @@ fn rename_onto_a_detached_name_cancels_it_not_kills_the_service() {
   ep.enqueue_rename_withdrawal(
     crate::service::RenameGoodbyeHandoff::announced(
       target_records,
-      on_both(
-        target_owned,
-        std::vec::Vec::new(),
-        std::vec::Vec::new(),
-      ),
+      on_both(target_owned, std::vec::Vec::new(), std::vec::Vec::new()),
     ),
     now,
     false,
@@ -995,7 +974,6 @@ fn rename_onto_a_detached_name_cancels_it_not_kills_the_service() {
   );
 }
 
-
 /// R10 finding 1: an existing owner's RESPONSE at our instance name routes a
 /// `ProbeConflict` whatever its type.
 ///
@@ -1008,9 +986,7 @@ fn rename_onto_a_detached_name_cancels_it_not_kills_the_service() {
 /// is only about what the ROUTER, which cannot see lifecycle state, delivers.
 #[test]
 fn a_response_of_any_type_at_our_instance_name_routes_a_conflict() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, expected) = build_endpoint_with_printer();
@@ -1041,7 +1017,6 @@ fn a_response_of_any_type_at_our_instance_name_routes_a_conflict() {
   );
 }
 
-
 /// R10 finding 1: widening the instance route must not steal the HOST route.
 ///
 /// The instance test no longer screens by rtype, so if a service's instance and
@@ -1051,9 +1026,7 @@ fn a_response_of_any_type_at_our_instance_name_routes_a_conflict() {
 /// case where the two names differ.
 #[test]
 fn a_host_address_response_still_routes_a_host_conflict() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, expected) = build_endpoint_with_printer();
@@ -1084,7 +1057,6 @@ fn a_host_address_response_still_routes_a_host_conflict() {
   );
 }
 
-
 /// R10 finding 5: an Authority Section with no matching QUESTION is not a
 /// proposal, so no `ProbeProposal` is routed.
 ///
@@ -1093,9 +1065,7 @@ fn a_host_address_response_still_routes_a_host_conflict() {
 /// admitting them let any peer impose a one-second §8.2 deferral on demand.
 #[test]
 fn an_authority_section_with_no_question_routes_no_proposal() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, _expected) = build_endpoint_with_printer();
@@ -1105,23 +1075,26 @@ fn an_authority_section_with_no_question_routes_no_proposal() {
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut buf, Header::new()).unwrap();
   let target = Name::try_from_str("other-host.local.").unwrap();
-  b.push_srv_authority(&inst, 120, 0, 0, 8080, &target).unwrap();
+  b.push_srv_authority(&inst, 120, 0, 0, 8080, &target)
+    .unwrap();
   let n = b.finish().unwrap();
 
   let src: SocketAddr = "192.168.1.55:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let saw = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter_map(Result::ok)
-    .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
+  let saw = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
   assert!(
     !saw,
     "a QR=0 packet that asks no question proposes nothing, however its \
      Authority Section is filled"
   );
 }
-
 
 /// The same rule at the rename enforcement point: an auto-rename may not land on
 /// a name a different live route already owns, whichever way that name is spelled.
@@ -1136,7 +1109,6 @@ fn the_rename_duplicate_guard_sees_through_a_trailing_root_dot() {
   );
 }
 
-
 /// The fan-out half of the same rule, which must land with the registration
 /// half: a route that publishes no record of the record's RRtype at its host
 /// name is not a party to that RRset, so no `HostConflict` is routed to it.
@@ -1147,9 +1119,7 @@ fn the_rename_duplicate_guard_sees_through_a_trailing_root_dot() {
 /// announced, over an address it never published.
 #[test]
 fn a_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let mut e = build_endpoint();
@@ -1171,15 +1141,18 @@ fn a_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
   let n = b.finish().unwrap();
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
-  let conflicted: std::vec::Vec<_> = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::NotFromUs))
-    .into_iter()
-    .filter_map(Result::ok)
-    .filter_map(|ev| match ev {
-      TestRoute::ToService(ts) if ts.event().is_host_conflict() => Some(ts.handle()),
-      _ => None,
-    })
-    .collect();
+  let conflicted: std::vec::Vec<_> = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::NotFromUs),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .filter_map(|ev| match ev {
+    TestRoute::ToService(ts) if ts.event().is_host_conflict() => Some(ts.handle()),
+    _ => None,
+  })
+  .collect();
   assert!(
     !conflicted.contains(&v4_only),
     "the IPv4-only route publishes no AAAA at this host name, so this record is \
@@ -1192,12 +1165,10 @@ fn a_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
   );
 }
 
-
 /// The same gate on the QR=0 authority path (`next_host_conflict`), which a
 /// peer's probe for the shared host name takes.
 #[test]
 fn a_probe_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
-
   use core::net::SocketAddr;
 
   let mut e = build_endpoint();
@@ -1217,15 +1188,18 @@ fn a_probe_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
   let mut buf = [0u8; 512];
   let n = build_probe_authority_for_host(&mut buf, "h.local.");
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
-  let conflicted: std::vec::Vec<_> = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::NotFromUs))
-    .into_iter()
-    .filter_map(Result::ok)
-    .filter_map(|ev| match ev {
-      TestRoute::ToService(ts) if ts.event().is_host_conflict() => Some(ts.handle()),
-      _ => None,
-    })
-    .collect();
+  let conflicted: std::vec::Vec<_> = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::NotFromUs),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .filter_map(|ev| match ev {
+    TestRoute::ToService(ts) if ts.event().is_host_conflict() => Some(ts.handle()),
+    _ => None,
+  })
+  .collect();
   assert_eq!(
     conflicted,
     std::vec![v4_only],
@@ -1233,7 +1207,6 @@ fn a_probe_host_conflict_is_routed_only_to_routes_publishing_that_rrtype() {
      peer's A; the IPv6-only route ({v6_only:?}) is not"
   );
 }
-
 
 /// One datagram defending one name is ONE conflict, however many records carry
 /// it — and a record the receiver reads as IDENTICAL is no conflict at all, so
@@ -1273,7 +1246,6 @@ fn an_identical_then_differing_address_at_one_host_counts_once() {
     "one datagram, one contested host name, one conflict"
   );
 }
-
 
 /// …and two DIFFERENT contested names in one datagram are two conflicts. The key
 /// is `(datagram, owner name)`, not the datagram alone.
@@ -1319,7 +1291,6 @@ fn two_contested_host_names_in_one_datagram_count_twice() {
   );
 }
 
-
 /// Two services sharing ONE host name see one arriving address as two events,
 /// and the endpoint counts it once. That is what makes the count the HOST's
 /// rather than the fan-out's — and it is exactly the aggregation a per-record-set
@@ -1354,7 +1325,6 @@ fn one_address_at_a_shared_host_name_counts_once_however_many_services_hold_it()
     "…and the HOST saw one conflict"
   );
 }
-
 
 /// The threshold, and the floor it puts under a FRESH registration's first probe.
 ///
@@ -1395,7 +1365,6 @@ fn the_fifteenth_conflict_floors_even_a_fresh_registrations_first_probe() {
      a record set that has not been registered yet"
   );
 }
-
 
 /// The window boundary, in both directions.
 ///
@@ -1462,7 +1431,6 @@ fn fifteen_conflicts_spanning_exactly_ten_seconds_latch_and_one_millisecond_more
   );
 }
 
-
 /// An unreadable elapsed span fails CLOSED: a `now` the ring already sits ahead
 /// of reports the floor IN FORCE.
 ///
@@ -1515,7 +1483,6 @@ fn a_now_earlier_than_the_newest_conflict_keeps_the_floor_in_force() {
     "no conflict has been counted at all, so the floor is not in force"
   );
 }
-
 
 /// The verdict is folded at RECEIPT, inside `Endpoint::handle`, before the
 /// iterator yields anything — so a service due at the same instant as the
@@ -1584,7 +1551,10 @@ fn a_service_due_at_the_fifteenth_conflict_is_floored_from_init_and_from_probing
         .expect("Probing(0) is on a clock")
         .max(cur);
     }
-    assert!(cur < floor, "precondition: still scheduled inside the floor");
+    assert!(
+      cur < floor,
+      "precondition: still scheduled inside the floor"
+    );
 
     // The fifteenth conflict lands at the very instant this service is due.
     assert!(one_conflict(&mut e, &instance, cur) >= 1);
@@ -1643,7 +1613,6 @@ fn a_service_due_at_the_fifteenth_conflict_is_floored_from_init_and_from_probing
   }
 }
 
-
 /// A driver that folds the fifteenth conflict at a LATER instant than the one it
 /// then hands the wire boundary still holds its queued first probe back.
 ///
@@ -1700,7 +1669,10 @@ fn a_first_probe_polled_on_an_instant_older_than_the_fifteenth_conflict_is_withh
     .poll_service_timeout(fresh)
     .expect("Probing(0) is on a clock")
     .max(cur);
-  assert!(cur < floor, "precondition: the probe is queued inside the floor");
+  assert!(
+    cur < floor,
+    "precondition: the probe is queued inside the floor"
+  );
   e.handle_service_timeout(fresh, cur).unwrap();
 
   // The burst completes AFTER the instant the stale pass carries.
@@ -1725,7 +1697,6 @@ fn a_first_probe_polled_on_an_instant_older_than_the_fifteenth_conflict_is_withh
      wait converges instead of sliding"
   );
 }
-
 
 /// An ESTABLISHED name's RFC 6762 §9 conflict is counted, and it is counted
 /// BEFORE §9's own re-probe interval decides whether to act on it.
@@ -1788,7 +1759,6 @@ fn an_established_section9_conflict_is_counted() {
   );
 }
 
-
 /// The limit comes off when the flood does, and only then: a whole ten-second
 /// window with no conflict at all.
 ///
@@ -1808,7 +1778,11 @@ fn the_flood_limit_comes_off_once_the_flood_stops() {
     now,
   );
   conflicts_at(&mut e, &instance, at, 15);
-  assert!(registration_is_floored(&mut e, "During._ipp._tcp.local.", at));
+  assert!(registration_is_floored(
+    &mut e,
+    "During._ipp._tcp.local.",
+    at
+  ));
 
   // Still in force nine seconds later: the release is a whole quiet WINDOW, not
   // a decay.
@@ -1823,7 +1797,6 @@ fn the_flood_limit_comes_off_once_the_flood_stops() {
      seconds it had at startup"
   );
 }
-
 
 /// `Endpoint` and the `Service`s it now owns stay `Send + Sync`.
 ///
@@ -1843,7 +1816,6 @@ fn the_endpoint_and_its_services_are_send_and_sync() {
     crate::service::Service<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>,
   >();
 }
-
 
 /// A first probe queued while RFC 6762 §8.1's limit was OFF must not reach the
 /// wire because the latch engaged in between.
@@ -1901,7 +1873,6 @@ fn a_queued_first_probe_is_held_by_a_latch_that_engaged_after_it_was_queued() {
     "once the wait is served the probe goes out"
   );
 }
-
 
 /// RFC 6762 §8.1's five seconds run from the instant the LIMIT ENGAGED, so a
 /// probe sequence that began long before the latch is still held for the whole
@@ -1969,7 +1940,6 @@ fn a_probe_queued_before_the_latch_waits_five_seconds_from_the_latch() {
   );
 }
 
-
 /// The same five seconds, at the other site that enforces them: the SCHEDULE.
 ///
 /// `handle_service_timeout` is where a due sequence is advanced and a probe
@@ -2034,7 +2004,10 @@ fn a_sequence_older_than_the_wait_is_rescheduled_five_seconds_from_the_latch() {
 
     e.handle_service_timeout(fresh, latched_at).unwrap();
     assert!(
-      matches!(e.poll_service_transmit(fresh, latched_at, &mut buf), Ok(None)),
+      matches!(
+        e.poll_service_transmit(fresh, latched_at, &mut buf),
+        Ok(None)
+      ),
       "ticked_first={ticked_first}: a due sequence must not enqueue a probe on \
        the tick the limit engaged"
     );
@@ -2048,7 +2021,10 @@ fn a_sequence_older_than_the_wait_is_rescheduled_five_seconds_from_the_latch() {
     let just_before = floor - core::time::Duration::from_millis(1);
     e.handle_service_timeout(fresh, just_before).unwrap();
     assert!(
-      matches!(e.poll_service_transmit(fresh, just_before, &mut buf), Ok(None)),
+      matches!(
+        e.poll_service_transmit(fresh, just_before, &mut buf),
+        Ok(None)
+      ),
       "ticked_first={ticked_first}: nothing may reach a wire inside the five \
        seconds"
     );
@@ -2081,7 +2057,6 @@ fn a_sequence_older_than_the_wait_is_rescheduled_five_seconds_from_the_latch() {
     );
   }
 }
-
 
 /// One datagram's RFC 6762 §8.1 count must not depend on the ORDER of its
 /// records.
@@ -2147,7 +2122,6 @@ fn one_datagram_counts_two_owners_whatever_order_its_records_arrive_in() {
   }
 }
 
-
 #[test]
 fn received_accessors_roundtrip_all_fields() {
   let src: core::net::SocketAddr = "192.0.2.10:5353".parse().unwrap();
@@ -2162,7 +2136,6 @@ fn received_accessors_roundtrip_all_fields() {
   assert_eq!(rx.interface_index(), Some(7));
   assert_eq!(rx.local_ip(), Some(local_ip));
 }
-
 
 #[test]
 fn static_pools_endpoint_enforces_fixed_capacity_and_routes() {
@@ -2224,11 +2197,7 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
   let inst = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
 
   let mut conflict_pkt = [0u8; 256];
-  let hdr = Header::new().with_flags(
-    Flags::new()
-      .with_response(true)
-      .with_authoritative(true),
-  );
+  let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut conflict_pkt, hdr).unwrap();
   b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 200), true)
@@ -2242,7 +2211,10 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
     type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
     type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
 
-    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([11u8; 32]));
+    let mut ep = Endp1::try_new(
+      EndpointConfig::new(),
+      rand::rngs::StdRng::from_seed([11u8; 32]),
+    );
     let mut t = StdInstant::now();
     let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
@@ -2264,11 +2236,17 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
       }
       t = ep.poll_service_timeout(h).expect("scheduled").max(t);
     }
-    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+    assert_eq!(
+      ep.service(h).unwrap().state(),
+      crate::ServiceState::Established
+    );
 
     // Do NOT poll Established yet so the 1-slot ServiceUpdates pool is full.
     for ev in ep
-      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
@@ -2290,7 +2268,10 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
     type Pools0 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 0>;
     type Endp0 = Endpoint<StdInstant, rand::rngs::StdRng, Pools0>;
 
-    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([22u8; 32]));
+    let mut ep = Endp0::try_new(
+      EndpointConfig::new(),
+      rand::rngs::StdRng::from_seed([22u8; 32]),
+    );
     let mut t = StdInstant::now();
     let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
@@ -2312,17 +2293,26 @@ fn static_pools_delivers_host_conflict_when_service_updates_full_or_zero() {
       }
       t = ep.poll_service_timeout(h).expect("scheduled").max(t);
     }
-    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+    assert_eq!(
+      ep.service(h).unwrap().state(),
+      crate::ServiceState::Established
+    );
 
     for ev in ep
-      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
     }
     // Duplicate conflict while latched must still deliver exactly once.
     for ev in ep
-      .handle(t, Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &conflict_pkt[..pkt_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
@@ -2345,11 +2335,7 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let inst = Name::try_from_str("Order._ipp._tcp.local.").unwrap();
   let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
-  let hdr = Header::new().with_flags(
-    Flags::new()
-      .with_response(true)
-      .with_authoritative(true),
-  );
+  let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
 
   // Two conflicting A records for the same host in ONE authoritative response.
   let mut dup_pkt = [0u8; 256];
@@ -2365,14 +2351,20 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
   {
     type Pools1 = crate::StaticPools<8, 1, 1, 4, 4, 4, 4, 1>;
     type Endp1 = Endpoint<StdInstant, rand::rngs::StdRng, Pools1>;
-    let mut ep = Endp1::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([31u8; 32]));
+    let mut ep = Endp1::try_new(
+      EndpointConfig::new(),
+      rand::rngs::StdRng::from_seed([31u8; 32]),
+    );
     let t = StdInstant::now();
     let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
     let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
 
     for ev in ep
-      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
@@ -2398,7 +2390,10 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     let h = ep.try_register_service(ServiceSpec::new(recs), t).unwrap();
 
     for ev in ep
-      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
@@ -2419,7 +2414,10 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     let max_inst = Name::try_from_str(&std::format!("{max_label}._ipp._tcp.local.")).unwrap();
     let other_host = Name::try_from_str("peer-host.local.").unwrap();
 
-    let mut ep = Endp0::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([33u8; 32]));
+    let mut ep = Endp0::try_new(
+      EndpointConfig::new(),
+      rand::rngs::StdRng::from_seed([33u8; 32]),
+    );
     let mut t = StdInstant::now();
     let mut recs = ServiceRecords::new(stype.clone(), max_inst.clone(), host.clone(), 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
@@ -2431,7 +2429,11 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     for _ in 0..8 {
       t = ep.poll_service_timeout(h).expect("probe scheduled").max(t);
       ep.handle_service_timeout(h, t).unwrap();
-      if ep.poll_service_transmit(h, t, &mut tx_buf).unwrap().is_some() {
+      if ep
+        .poll_service_transmit(h, t, &mut tx_buf)
+        .unwrap()
+        .is_some()
+      {
         let _ = ep.note_service_transmit_outcome(
           h,
           t,
@@ -2455,16 +2457,25 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     let mixed_len = mb.finish().unwrap();
 
     for ev in ep
-      .handle(t, Received::new(peer, &mixed_pkt[..mixed_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &mixed_pkt[..mixed_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
     }
 
     // Next service timeout attempts rename, fails 63-byte label limit, and queues Conflict.
-    let next_t = ep.poll_service_timeout(h).expect("conflict timeout due").max(t);
+    let next_t = ep
+      .poll_service_timeout(h)
+      .expect("conflict timeout due")
+      .max(t);
     ep.handle_service_timeout(h, next_t).unwrap();
-    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Conflicting);
+    assert_eq!(
+      ep.service(h).unwrap().state(),
+      crate::ServiceState::Conflicting
+    );
     assert_eq!(
       ep.service(h).unwrap().pending_update_order_capacity(),
       0,
@@ -2475,10 +2486,7 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
       ep.poll_service(h),
       Some(ServiceUpdate::HostConflict)
     ));
-    assert!(matches!(
-      ep.poll_service(h),
-      Some(ServiceUpdate::Conflict)
-    ));
+    assert!(matches!(ep.poll_service(h), Some(ServiceUpdate::Conflict)));
     assert!(ep.poll_service(h).is_none());
   }
 
@@ -2491,7 +2499,10 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     let orig_inst = Name::try_from_str("Reuse._ipp._tcp.local.").unwrap();
     let other_host = Name::try_from_str("peer-host.local.").unwrap();
 
-    let mut ep = Endp2::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([37u8; 32]));
+    let mut ep = Endp2::try_new(
+      EndpointConfig::new(),
+      rand::rngs::StdRng::from_seed([37u8; 32]),
+    );
     let mut t = StdInstant::now();
     let mut recs = ServiceRecords::new(stype, orig_inst.clone(), host.clone(), 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 1));
@@ -2502,7 +2513,11 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
     for _ in 0..8 {
       t = ep.poll_service_timeout(h).expect("probe scheduled").max(t);
       ep.handle_service_timeout(h, t).unwrap();
-      if ep.poll_service_transmit(h, t, &mut tx_buf).unwrap().is_some() {
+      if ep
+        .poll_service_transmit(h, t, &mut tx_buf)
+        .unwrap()
+        .is_some()
+      {
         let _ = ep.note_service_transmit_outcome(
           h,
           t,
@@ -2519,7 +2534,10 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
       .unwrap();
     let srv_len = sb.finish().unwrap();
     for ev in ep
-      .handle(t, Received::new(peer, &srv_pkt[..srv_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &srv_pkt[..srv_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;
@@ -2542,15 +2560,24 @@ fn terminal_conflicts_coalesce_duplicates_and_preserve_fifo_order() {
         break;
       }
     }
-    assert_eq!(ep.service(h).unwrap().state(), crate::ServiceState::Established);
+    assert_eq!(
+      ep.service(h).unwrap().state(),
+      crate::ServiceState::Established
+    );
 
     // Drain slot 0 (Renamed), leaving Established in slot 1.
-    assert!(matches!(ep.poll_service(h), Some(ServiceUpdate::Renamed(_))));
+    assert!(matches!(
+      ep.poll_service(h),
+      Some(ServiceUpdate::Renamed(_))
+    ));
 
     // Enqueue HostConflict — ArrayPool reuses slot 0, yet FIFO order must
     // deliver the older Established (slot 1) before HostConflict (slot 0).
     for ev in ep
-      .handle(t, Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown))
+      .handle(
+        t,
+        Received::new(peer, &dup_pkt[..dup_len], Provenance::Unknown),
+      )
       .unwrap()
     {
       let _ = ev;

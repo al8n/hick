@@ -14,7 +14,6 @@ fn query_delegation_tolerates_unknown_handles() {
   assert!(e.handle_query_timeout(bogus, now).is_ok());
 }
 
-
 // ── probe authority records + answer-section ProbeConflict routing
 
 /// a QUERY packet whose ANSWER section contains a record for
@@ -38,12 +37,7 @@ fn query_answer_for_instance_name_emits_known_answer_only() {
   let mut recs = ServiceRecords::new(st, inst.clone(), host.clone(), 80, 120);
   recs.add_a(Ipv4Addr::new(10, 0, 0, 1));
   let now = StdInstant::now();
-  let _handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let header = Header::new(); // QR=0
@@ -58,10 +52,14 @@ fn query_answer_for_instance_name_emits_known_answer_only() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   // No ProbeConflict events anywhere.
   for ev in &events {
@@ -82,7 +80,6 @@ fn query_answer_for_instance_name_emits_known_answer_only() {
     "at least one KnownAnswer must fire for the instance-name match; got {events:?}"
   );
 }
-
 
 /// RFC 6762 §7.3 duplicate-question suppression: when another host multicasts
 /// the SAME QM question (empty known-answer section) that we have an active
@@ -110,7 +107,9 @@ fn duplicate_qm_question_suppresses_planned_query() {
       .unwrap();
     let mut buf = [0u8; 512];
     assert!(
-      e.poll_query_transmit(h, || now, &mut buf).unwrap().is_some(),
+      e.poll_query_transmit(h, || now, &mut buf)
+        .unwrap()
+        .is_some(),
       "control: a started query transmits when no duplicate is seen"
     );
   }
@@ -130,14 +129,18 @@ fn duplicate_qm_question_suppresses_planned_query() {
   b.push_question(&qname, ResourceType::Ptr, ResourceClass::In, false) // QM (no QU bit)
       .unwrap();
   let n = b.finish().unwrap();
-  let _ = e.handle(
-    now,
-    Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
 
   let mut buf = [0u8; 512];
   assert!(
-    e.poll_query_transmit(h, || now, &mut buf).unwrap().is_none(),
+    e.poll_query_transmit(h, || now, &mut buf)
+      .unwrap()
+      .is_none(),
     "§7.3: observing a duplicate QM question must suppress our planned query"
   );
   assert!(
@@ -145,7 +148,6 @@ fn duplicate_qm_question_suppresses_planned_query() {
     "§7.3: the suppressed query is deferred (rescheduled), not retired"
   );
 }
-
 
 /// A QU (unicast-response) duplicate question must NOT suppress our query: a
 /// QU query is answered unicast to the asker, so it would not elicit the
@@ -174,18 +176,21 @@ fn qu_duplicate_question_does_not_suppress_query() {
   b.push_question(&qname, ResourceType::Ptr, ResourceClass::In, true) // QU bit set
       .unwrap();
   let n = b.finish().unwrap();
-  let _ = e.handle(
-    now,
-    Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
 
   let mut buf = [0u8; 512];
   assert!(
-    e.poll_query_transmit(h, || now, &mut buf).unwrap().is_some(),
+    e.poll_query_transmit(h, || now, &mut buf)
+      .unwrap()
+      .is_some(),
     "§7.3: a QU duplicate must NOT suppress our query (it elicits no multicast answer)"
   );
 }
-
 
 /// a duplicate QM query from a NON-5353 (legacy/ephemeral) source must
 /// NOT suppress our query — a legacy resolver's request may be answered by
@@ -215,16 +220,20 @@ fn legacy_source_duplicate_does_not_suppress_query() {
       .unwrap();
   let n = b.finish().unwrap();
   let _ = e
-    .handle(now, Received::new(legacy_src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(legacy_src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap();
 
   let mut buf = [0u8; 512];
   assert!(
-    e.poll_query_transmit(h, || now, &mut buf).unwrap().is_some(),
+    e.poll_query_transmit(h, || now, &mut buf)
+      .unwrap()
+      .is_some(),
     "§7.3: a legacy-source (non-5353) duplicate must NOT suppress our query"
   );
 }
-
 
 /// a query with NO absolute timeout, suppressed every retry slot by a
 /// flood of duplicate QM questions, must still progress to terminal via the
@@ -260,12 +269,16 @@ fn repeated_duplicate_questions_do_not_stall_query_forever() {
   let mut buf = [0u8; 512];
   let mut retired = false;
   for _ in 0..32 {
-    let _ = e.handle(
-      now,
-      Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
-    ).unwrap();
+    let _ = e
+      .handle(
+        now,
+        Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
+      .unwrap();
     assert!(
-      e.poll_query_transmit(h, || now, &mut buf).unwrap().is_none(),
+      e.poll_query_transmit(h, || now, &mut buf)
+        .unwrap()
+        .is_none(),
       "each duplicate suppresses the planned transmit"
     );
     match e.poll_query_timeout(h) {
@@ -284,7 +297,6 @@ fn repeated_duplicate_questions_do_not_stall_query_forever() {
     "§7.3: a continuously-duplicated query must retire via the retry budget, not defer forever"
   );
 }
-
 
 // ── terminal-then-cancel cleanup, no leak ───────────
 
@@ -366,7 +378,6 @@ fn poll_query_terminal_then_cancel_no_leak() {
   }
 }
 
-
 /// `QuerySpec::with_timeout` becomes an absolute deadline through
 /// `Instant::checked_add_duration`, and a duration that overflows the instant
 /// leaves the query with no effective deadline at all. Every deadline
@@ -404,7 +415,6 @@ fn a_query_whose_timeout_overflows_the_instant_still_transmits() {
     "a query with no effective deadline must not have reached a terminal"
   );
 }
-
 
 // ── collected_answers readable after terminal poll_query ─────
 
@@ -446,10 +456,13 @@ fn collected_answers_survive_terminal_until_cancel() {
   let pkt = &buf[..n];
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let _ = e.handle(
-    now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap().count();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap()
+    .count();
 
   // Confirm the answer landed.
   let answers_before: std::vec::Vec<_> = e.collected_answers(h).cloned().collect();
@@ -488,7 +501,6 @@ fn collected_answers_survive_terminal_until_cancel() {
   e.cancel_query(h).unwrap();
   assert!(e.collected_answers(h).next().is_none());
 }
-
 
 /// A response processed after the query's absolute deadline is not collected,
 /// even though nothing has ended the query yet.
@@ -537,10 +549,13 @@ fn an_answer_processed_past_the_query_deadline_is_not_collected() {
 
   let mut buf = [0u8; 512];
   let n = response(Ipv4Addr::new(10, 0, 0, 7), &mut buf);
-  let _ = e.handle(
-    now,
-    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap().count();
+  let _ = e
+    .handle(
+      now,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap()
+    .count();
   assert_eq!(
     e.collected_answers(h).count(),
     1,
@@ -551,7 +566,10 @@ fn an_answer_processed_past_the_query_deadline_is_not_collected() {
   let after = now.checked_add(Duration::from_millis(300)).unwrap();
   let n = response(Ipv4Addr::new(10, 0, 0, 8), &mut buf);
   let _ = e
-    .handle(after, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      after,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .count();
 
@@ -574,7 +592,6 @@ fn an_answer_processed_past_the_query_deadline_is_not_collected() {
      to handle_query_timeout"
   );
 }
-
 
 /// The routing fan-out must withhold a record refused for standing past the
 /// CALLER's window — on the Answer section and on the Additional section alike.
@@ -627,12 +644,7 @@ fn a_refused_answer_is_not_routed_to_its_query() {
     120,
   );
   recs.add_a(Ipv4Addr::new(10, 0, 0, 1));
-  let _ = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _ = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
 
@@ -742,7 +754,6 @@ fn a_refused_answer_is_not_routed_to_its_query() {
   );
 }
 
-
 /// `ToQuery` reports that a query was OFFERED a record, not that it kept one:
 /// the fan-out's four per-query screens are exactly that offer, and nothing
 /// about what the query then did with the record.
@@ -795,14 +806,18 @@ fn an_uncollected_answer_is_still_routed_to_its_query() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let to_query: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .filter_map(|ev| match ev {
-      TestRoute::ToQuery(tq) if matches!(tq.event(), QueryEvent::Answer(_)) => Some(tq.handle()),
-      _ => None,
-    })
-    .collect();
+  let to_query: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .filter_map(|ev| match ev {
+    TestRoute::ToQuery(tq) if matches!(tq.event(), QueryEvent::Answer(_)) => Some(tq.handle()),
+    _ => None,
+  })
+  .collect();
   assert_eq!(
     to_query,
     [h],
@@ -816,7 +831,6 @@ fn an_uncollected_answer_is_still_routed_to_its_query() {
      not a receipt"
   );
 }
-
 
 // ── query state applied eagerly during handle ────────────────
 
@@ -863,10 +877,12 @@ fn dropping_route_events_does_not_lose_query_state() {
 
   // Construct the iterator and IMMEDIATELY drop it — no .next() calls.
   {
-    let _events = e.handle(
-      now,
-      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
-    ).unwrap();
+    let _events = e
+      .handle(
+        now,
+        Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+      )
+      .unwrap();
     // _events is dropped at end of scope WITHOUT iteration.
   }
 
@@ -887,7 +903,6 @@ fn dropping_route_events_does_not_lose_query_state() {
        (fan-out is no longer dependent on draining the iterator)"
   );
 }
-
 
 // ── KAS fan-out across same-type services ────────────────────
 
@@ -916,12 +931,7 @@ fn qr0_ptr_known_answer_fans_out_to_all_same_type_services() {
     let host_str = std::format!("{}-host.local.", inst_label.to_ascii_lowercase());
     let host = Name::try_from_str(&host_str).unwrap();
     let recs = ServiceRecords::new(stype.clone(), inst, host, 631, 120);
-    let h = e
-      .try_register_service(
-        ServiceSpec::new(recs),
-        now,
-      )
-      .unwrap();
+    let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
     handles.push(h);
   }
 
@@ -939,10 +949,14 @@ fn qr0_ptr_known_answer_fans_out_to_all_same_type_services() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   // Collect all KnownAnswer service handles.
   let kas_handles: std::vec::Vec<_> = events
@@ -968,7 +982,6 @@ fn qr0_ptr_known_answer_fans_out_to_all_same_type_services() {
        got {kas_handles:?}"
   );
 }
-
 
 /// a QR=0 PTR owned by the DNS-SD service-type enumeration meta name
 /// is a known-answer for the §9 meta reply. Its owner is none of any service's
@@ -1001,12 +1014,7 @@ fn meta_ptr_known_answer_fans_out_to_all_services() {
       631,
       120,
     );
-    let h = e
-      .try_register_service(
-        ServiceSpec::new(recs),
-        now,
-      )
-      .unwrap();
+    let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
     handles.push(h);
   }
 
@@ -1022,10 +1030,14 @@ fn meta_ptr_known_answer_fans_out_to_all_services() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   let kas_handles: std::vec::Vec<_> = events
     .iter()
@@ -1047,7 +1059,6 @@ fn meta_ptr_known_answer_fans_out_to_all_services() {
     "one meta KnownAnswer per registered service; got {kas_handles:?}"
   );
 }
-
 
 /// A QR=1 response answer with TTL=0 must not emit `ToQuery(Answer)`
 /// events for active queries.  The query state is already protected
@@ -1082,10 +1093,14 @@ fn qr1_ttl_zero_does_not_emit_to_query_events() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   let to_query_count = events
     .iter()
@@ -1106,7 +1121,6 @@ fn qr1_ttl_zero_does_not_emit_to_query_events() {
   );
   e.cancel_query(h).unwrap();
 }
-
 
 // ── terminal queries reject late answers ─────────────────────
 
@@ -1182,10 +1196,14 @@ fn terminated_query_rejects_late_answers() {
   let n = b.finish().unwrap();
   let pkt = &buf2[..n];
 
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   // No ToQuery(Answer) for the terminated handle.
   let to_query_events: std::vec::Vec<_> = events
@@ -1217,7 +1235,6 @@ fn terminated_query_rejects_late_answers() {
   // Cleanup.
   e.cancel_query(h).unwrap();
 }
-
 
 /// `sweep_terminated_queries` prunes every query whose terminal has
 /// been emitted; ongoing queries are untouched.
@@ -1263,7 +1280,6 @@ fn sweep_terminated_queries_prunes_only_terminated() {
   e.cancel_query(h_long).unwrap();
 }
 
-
 /// `cancel_query` removes the route immediately; subsequent lookups
 /// return `CancelQueryError::QueryNotFound` for the cancelled handle.
 #[test]
@@ -1287,7 +1303,6 @@ fn cancel_query_removes_route() {
     "cancel_query on absent handle must return QueryNotFound; got {r:?}"
   );
 }
-
 
 /// Query teardown is bound by the same confirm-before-anything contract as a
 /// service's. Removing the query DISCARDS the commit token, so the confirm that
@@ -1313,7 +1328,6 @@ fn cancel_query_under_a_live_send_confirm_trips_the_contract_assertion() {
   let _ = e.cancel_query(h);
 }
 
-
 /// The retirement half of the same contract: forcing the query to its TIMEOUT
 /// terminal is a state mutation, so a driver that cannot send the question must
 /// resolve the outstanding datagram as `NoneDelivered` before retiring the query
@@ -1336,7 +1350,6 @@ fn retire_query_under_a_live_send_confirm_trips_the_contract_assertion() {
     .expect("a newly-started query has its first question due");
   e.retire_query(h);
 }
-
 
 // ── Stats invariant: queries_started == queries_done + queries_active ──────
 
@@ -1419,7 +1432,6 @@ fn cancel_query_stats_invariant() {
   check_invariant("after-cancel-of-terminal", &snap_after_cancel);
 }
 
-
 // ── response answers fan out to all type-compatible routes ──
 
 /// Two concurrent queries for the SAME name but DIFFERENT QTYPEs (e.g.
@@ -1465,9 +1477,12 @@ fn response_answer_fans_out_to_type_compatible_queries() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events = route_events(&mut e, now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let events = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
 
   let mut answer_handles: std::vec::Vec<QueryHandle> = std::vec::Vec::new();
   for ev in events {
@@ -1493,7 +1508,6 @@ fn response_answer_fans_out_to_type_compatible_queries() {
   );
 }
 
-
 // ── route iterator: known-answer fan-out across multiple services ──
 
 /// a QR=0 ANSWER record (a known-answer hint) that matches ONLY a
@@ -1506,9 +1520,7 @@ fn response_answer_fans_out_to_type_compatible_queries() {
 /// the multi-service walk so the loop visits a non-matching service first.)
 #[test]
 fn qr0_known_answer_fans_out_to_a_later_matching_service() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let mut e = build_endpoint();
@@ -1520,10 +1532,7 @@ fn qr0_known_answer_fans_out_to_a_later_matching_service() {
   let host0 = Name::try_from_str("alpha.local.").unwrap();
   let recs0 = ServiceRecords::new(st0, inst0, host0, 80, 120);
   let _h0 = e
-    .try_register_service(
-      ServiceSpec::new(recs0),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs0), now)
     .unwrap();
 
   // Service 1 (higher slab key): Beta / beta.local. under a DISTINCT
@@ -1533,10 +1542,7 @@ fn qr0_known_answer_fans_out_to_a_later_matching_service() {
   let host1 = Name::try_from_str("beta.local.").unwrap();
   let recs1 = ServiceRecords::new(st1, inst1.clone(), host1, 81, 120);
   let h1 = e
-    .try_register_service(
-      ServiceSpec::new(recs1),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs1), now)
     .unwrap();
 
   // QR=0 query packet; ANSWER = A record owned by Beta's instance name only.
@@ -1550,14 +1556,18 @@ fn qr0_known_answer_fans_out_to_a_later_matching_service() {
 
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let known_answers: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter_map(Result::ok)
-    .filter_map(|ev| match ev {
-      TestRoute::ToService(ts) if ts.event().is_known_answer() => Some(ts.handle()),
-      _ => None,
-    })
-    .collect();
+  let known_answers: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .filter_map(|ev| match ev {
+    TestRoute::ToService(ts) if ts.event().is_known_answer() => Some(ts.handle()),
+    _ => None,
+  })
+  .collect();
 
   // Exactly one KnownAnswer, addressed to the later-registered Beta service —
   // proving the scan fell through the non-matching service 0 to find the owner.
@@ -1568,20 +1578,20 @@ fn qr0_known_answer_fans_out_to_a_later_matching_service() {
   );
 }
 
-
 #[test]
 fn note_query_transmit_outcome_freezes_the_budget_on_a_partial_send() {
   let mut ep = build_endpoint();
   let now = StdInstant::now();
   let qname = Name::try_from_str("printer.local.").unwrap();
   let h = ep
-    .try_start_query(
-      crate::config::QuerySpec::new(qname, ResourceType::Any),
-      now,
-    )
+    .try_start_query(crate::config::QuerySpec::new(qname, ResourceType::Any), now)
     .unwrap();
   let mut buf = std::vec![0u8; 512];
-  assert!(ep.poll_query_transmit(h, || now, &mut buf).unwrap().is_some());
+  assert!(
+    ep.poll_query_transmit(h, || now, &mut buf)
+      .unwrap()
+      .is_some()
+  );
 
   ep.note_query_delivery(h, now, TransmitDelivery::V4_ONLY);
   let after_partial = ep.poll_query_timeout(h);
@@ -1596,7 +1606,11 @@ fn note_query_transmit_outcome_freezes_the_budget_on_a_partial_send() {
   for _ in 1..crate::service::MAX_PARTIAL_ROUNDS {
     let due = ep.poll_query_timeout(h).unwrap();
     ep.handle_query_timeout(h, due).unwrap();
-    assert!(ep.poll_query_transmit(h, || due, &mut buf).unwrap().is_some());
+    assert!(
+      ep.poll_query_transmit(h, || due, &mut buf)
+        .unwrap()
+        .is_some()
+    );
     ep.note_query_delivery(h, due, TransmitDelivery::V4_ONLY);
   }
   assert!(
@@ -1623,7 +1637,6 @@ fn note_query_transmit_outcome_freezes_the_budget_on_a_partial_send() {
      questions, {half_reachable} half-reachable"
   );
 }
-
 
 #[test]
 fn debug_and_to_query_into_event() {
@@ -1878,4 +1891,3 @@ fn root_name_query_matches_literal_and_compressed_root_answers() {
   assert!(!names_match_str("", &cyclic));
   assert!(!names_match_str(".", &cyclic));
 }
-

@@ -702,7 +702,11 @@ fn assert_index_invariants(idx: &CacheIndex) {
       cur = node.rrset_next;
     }
   }
-  assert_eq!(total, idx.nodes.len(), "unreachable orphan node in rrset chain");
+  assert_eq!(
+    total,
+    idx.nodes.len(),
+    "unreachable orphan node in rrset chain"
+  );
 
   // Verify exact-record chain invariants.
   visited.fill(false);
@@ -730,7 +734,11 @@ fn assert_index_invariants(idx: &CacheIndex) {
       cur = node.exact_next;
     }
   }
-  assert_eq!(total, idx.nodes.len(), "unreachable orphan node in exact chain");
+  assert_eq!(
+    total,
+    idx.nodes.len(),
+    "unreachable orphan node in exact chain"
+  );
 }
 
 // ── CacheIndex: forced collisions, duplicates, swap-remove, rehash ──────────
@@ -1069,7 +1077,11 @@ fn cache_try_insert_ignores_opt_without_evicting() {
       .unwrap();
     assert!(res.is_none(), "OPT pseudo-RR must never be cached");
   }
-  assert_eq!(c.len(), 1, "existing cache entry must not be evicted by OPT");
+  assert_eq!(
+    c.len(),
+    1,
+    "existing cache entry must not be evicted by OPT"
+  );
   assert!(c.contains(&host, ResourceType::A, ResourceClass::In));
 }
 
@@ -1438,19 +1450,28 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
   assert_eq!(c.len(), 1024);
   assert_eq!(c.index.len(), 1024);
   assert_index_invariants(&c.index);
-  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1024);
+  assert_eq!(
+    c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In),
+    1024
+  );
 
   assert_eq!(c.sweep_expired(base + Duration::from_secs(15)), 512);
   assert_eq!(c.len(), 512);
   assert_eq!(c.index.len(), 512);
   assert_index_invariants(&c.index);
-  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 512);
+  assert_eq!(
+    c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In),
+    512
+  );
 
   assert_eq!(c.sweep_expired(base + Duration::from_secs(25)), 511);
   assert_eq!(c.len(), 1);
   assert_eq!(c.index.len(), 1);
   assert_index_invariants(&c.index);
-  assert_eq!(c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In), 1);
+  assert_eq!(
+    c.count_matching(&owner, ResourceType::Ptr, ResourceClass::In),
+    1
+  );
 
   // The sole surviving record (1023) still deduplicates in place.
   let survivor_rdata = 1023u16.to_be_bytes();
@@ -1513,8 +1534,14 @@ fn cache_index_retain_handles_wrap_around_and_shared_rrset_partial_sweeps() {
   assert_eq!(c.len(), 1016);
   assert_eq!(c.index.len(), 1016);
   assert_index_invariants(&c.index);
-  assert_eq!(c.count_matching(&smb, ResourceType::Ptr, ResourceClass::In), 512);
-  assert_eq!(c.count_matching(&ipp, ResourceType::Ptr, ResourceClass::In), 504);
+  assert_eq!(
+    c.count_matching(&smb, ResourceType::Ptr, ResourceClass::In),
+    512
+  );
+  assert_eq!(
+    c.count_matching(&ipp, ResourceType::Ptr, ResourceClass::In),
+    504
+  );
 }
 
 #[test]
@@ -1944,7 +1971,10 @@ fn cache_apis_treat_trailing_dot_and_bare_names_identically() {
   )
   .unwrap();
   assert_eq!(c.len(), 1);
-  assert_eq!(c.count_matching(&dotted, ResourceType::A, ResourceClass::In), 1);
+  assert_eq!(
+    c.count_matching(&dotted, ResourceType::A, ResourceClass::In),
+    1
+  );
 
   // Cache-flush via mixed-case bare spelling clamps the existing sibling after grace.
   let after_grace = now.checked_add(Duration::from_secs(2)).unwrap();
@@ -1959,7 +1989,10 @@ fn cache_apis_treat_trailing_dot_and_bare_names_identically() {
   )
   .unwrap();
   c.sweep_expired(after_grace.checked_add(Duration::from_secs(2)).unwrap());
-  assert_eq!(c.count_matching(&bare, ResourceType::A, ResourceClass::In), 1);
+  assert_eq!(
+    c.count_matching(&bare, ResourceType::A, ResourceClass::In),
+    1
+  );
 
   // TTL=0 goodbye via bare spelling clamps the surviving record to 1s.
   let t_gb = after_grace.checked_add(Duration::from_secs(3)).unwrap();
