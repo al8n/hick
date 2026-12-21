@@ -152,9 +152,16 @@ where
   /// Returns [`RegisterServiceError::ServiceTypeIsRoot`] if `service_type` is
   /// the DNS root (the empty [`Name`]). RFC 6763 §4.1.2 defines `<Service>` as
   /// exactly two labels, so the root can never be valid — checked before, and
-  /// independently of, the parent-label-sequence test below, because the root
+  /// independently of, [`RegisterServiceError::InvalidServiceType`] and
+  /// [`RegisterServiceError::ServiceTypeNotParent`], because the root
   /// genuinely IS the immediate parent of any single-label `instance` and so
-  /// would otherwise pass it.
+  /// would otherwise pass the parent check.
+  ///
+  /// Returns [`RegisterServiceError::InvalidServiceType`] if `service_type` is
+  /// non-root but does not follow RFC 6763 §4.1.2 `<Service>.<Domain>`
+  /// structure (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a valid
+  /// underscore-prefixed ASCII service label and at least one `<Domain>`
+  /// label).
   ///
   /// Returns [`RegisterServiceError::ServiceTypeNotParent`] if `service_type`
   /// is not the parent label sequence of `instance` — i.e. `instance` is not
@@ -209,6 +216,16 @@ where
     if spec.records().service_type().is_empty() {
       return Err(RegisterServiceError::ServiceTypeIsRoot(
         spec.records().instance().clone(),
+      ));
+    }
+    // Enforce RFC 6763 §4.1.2 `<Service>.<Domain>` structure
+    // (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a non-empty
+    // `<Domain>` suffix). Checked after `ServiceTypeIsRoot` and before
+    // `ServiceTypeNotParent` so malformed service types are rejected before
+    // any name is reserved.
+    if !spec.records().service_type().is_valid_service_type() {
+      return Err(RegisterServiceError::InvalidServiceType(
+        spec.records().service_type().clone(),
       ));
     }
     // `service_type` must be the parent label sequence of `instance`

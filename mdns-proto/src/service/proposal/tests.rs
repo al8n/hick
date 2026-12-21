@@ -451,17 +451,11 @@ fn a_record_of_another_class_is_not_in_the_peers_proposal() {
     adjudicate(&pp, &records)
   };
 
-  // THE COMPANION, and it is load-bearing rather than tidy. `WeHold` is an
-  // OVERLOADED terminal value: `adjudicate` returns it both for §8.2.1's "there
-  // is, in fact, no conflict" AND for "this query proposed nothing for me",
-  // because a fold that compared nothing has no records remaining either. So a
-  // bare `WeHold` does not prove that a comparison happened, and this fixture
-  // would keep passing if a regression stopped admitting the tying pair too.
-  //
-  // Flipping the third record's class to IN — changing nothing else — must give
-  // the opposite verdict. That pins the payload as decisive AND proves the fold
-  // really is comparing, so the `WeHold` above means "compared and tied" rather
-  // than "compared nothing".
+  // THE COMPANION, and it is load-bearing rather than tidy. Flipping the third
+  // record's class to IN — changing nothing else — must give the opposite
+  // verdict. That pins the payload as decisive AND confirms the class-CH record
+  // is excluded from the compared list while the tying IN pair still produces
+  // `Verdict::WeHold` (distinct from `Verdict::NothingProposed`).
   let mut admitted = msg.clone();
   let class_at = admitted.len() - (2 + 4 + 2 + 1);
   admitted.splice(class_at..class_at + 2, 1u16.to_be_bytes());
@@ -505,8 +499,8 @@ fn a_record_of_another_class_is_not_in_the_peers_proposal() {
 /// direction, and why the corrected rationale is STRONGER than the one it
 /// replaced rather than weaker.
 ///
-/// Both datagrams are adjudicated, so neither terminal value is load-bearing on
-/// its own — see the `WeHold` overloading noted above.
+/// Both datagrams are adjudicated, pinning both `Verdict::WeHold` (real
+/// comparison) and `Verdict::PeerWins` when the low-sorting record is dropped.
 #[test]
 fn a_dropped_record_can_make_the_peer_win_not_only_us() {
   const INSTANCE: &str = "myprinter._ipp._tcp.local.";
