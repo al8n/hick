@@ -478,10 +478,7 @@ fn ingress_intentional_driver_differences_are_pinned_explicitly() {
     hosted_link,
     IfaceWitness::Witnessed(NonZeroU32::new(7).unwrap()),
   );
-  assert_eq!(
-    foreign,
-    hick_onlink::Verdict::Refuse(Refuse::WrongInterface)
-  );
+  assert_eq!(foreign, hick_onlink::Verdict::Refuse(Refuse::ForeignLink));
 
   // 3. Hosted drivers isolate IPv4/IPv6 snapshot enumeration failures per family
   //    and refuse subnet-directed broadcasts even when local_addrs is empty.
