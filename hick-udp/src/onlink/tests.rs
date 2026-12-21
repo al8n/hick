@@ -114,6 +114,10 @@ fn try_is_loopback_interface_propagates_lookup_states_honestly() {
     Ok(false)
   ));
   assert!(matches!(
+    resolve_is_loopback(3, InterfaceLookup::Addressless),
+    Ok(false)
+  ));
+  assert!(matches!(
     resolve_is_loopback(3, InterfaceLookup::NoSuchInterface),
     Err(e) if e.kind() == ErrorKind::NotFound
   ));
@@ -235,6 +239,44 @@ fn resolve_family_subnets_preserves_each_family_independently() {
     ),
     Verdict::Admit(Admit::HeldDestination)
   );
+
+  // Addressless, NoSuchInterface, LookupFailed, and both-family errors.
+  let (subnets, status) = resolve_family_subnets(3, InterfaceLookup::Addressless);
+  assert!(subnets.is_empty());
+  assert_eq!(status, FamilyEnumeration::both(true));
+
+  let (subnets, status) = resolve_family_subnets(3, InterfaceLookup::NoSuchInterface);
+  assert!(subnets.is_empty());
+  assert_eq!(status, FamilyEnumeration::both(false));
+
+  let (subnets, status) = resolve_family_subnets(0, InterfaceLookup::NoSuchInterface);
+  assert!(subnets.is_empty());
+  assert_eq!(status, FamilyEnumeration::both(false));
+
+  let (subnets, status) = resolve_family_subnets(
+    0,
+    InterfaceLookup::LookupFailed(io::Error::new(ErrorKind::Interrupted, "EINTR")),
+  );
+  assert!(subnets.is_empty());
+  assert_eq!(status, FamilyEnumeration::both(false));
+
+  let (subnets, status) = resolve_family_subnets(
+    3,
+    InterfaceLookup::Found((
+      Err(io::Error::new(ErrorKind::Interrupted, "v4")),
+      Err(io::Error::new(ErrorKind::Interrupted, "v6")),
+    )),
+  );
+  assert!(subnets.is_empty());
+  assert_eq!(status, FamilyEnumeration::both(false));
+  assert!(!status.v4());
+  assert!(!status.v6());
+
+  assert!(collect_local_subnets(u32::MAX).is_empty());
+  assert_eq!(
+    super::collect_local_subnets_checked(0),
+    (Vec::new(), FamilyEnumeration::both(false))
+  );
 }
 
 #[cfg(feature = "test-support")]
@@ -246,6 +288,15 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
   let mut subnets = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 24)];
   let mut known = FamilyEnumeration::both(true);
   let mut refreshed_at = now;
+
+  // Fresh snapshot does not re-enumerate before SUBNET_REFRESH_INTERVAL.
+  assert!(!super::refresh_subnet_snapshot_if_stale_at(
+    3,
+    &mut subnets,
+    &mut known,
+    &mut refreshed_at,
+    now,
+  ));
 
   // Forced confirmed-empty enumeration keeps both families enumerated.
   super::force_enumeration_for_test(Some((3, Vec::new())));
@@ -262,14 +313,26 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
   ));
   assert!(subnets.is_empty());
   assert_eq!(known, FamilyEnumeration::both(true));
+  assert_eq!(super::last_enumerated_interface_for_test(), Some(3));
+  // Different interface index returns empty via both checked and fallible APIs.
+  assert_eq!(
+    super::collect_local_subnets_checked(4),
+    (Vec::new(), FamilyEnumeration::both(true))
+  );
+  assert!(matches!(try_collect_local_subnets(4), Ok(v) if v.is_empty()));
 
   // Forced mixed-family failure preserves IPv4 while marking IPv6 unenumerated.
   let v4_entry = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24);
+  let v6_entry = (IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 64);
   super::force_family_enumeration_for_test(Some((
     3,
     Ok(vec![v4_entry]),
     Err(ErrorKind::Interrupted),
   )));
+  assert!(matches!(
+    try_collect_local_subnets(3),
+    Err(e) if e.kind() == ErrorKind::Interrupted
+  ));
   let Some(mixed_t) = later.checked_add(Duration::from_secs(2)) else {
     super::force_enumeration_for_test(None);
     return;
@@ -284,8 +347,29 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
   assert_eq!(subnets, vec![v4_entry]);
   assert_eq!(known, FamilyEnumeration::new(true, false));
 
+  // Forced mixed-family both-ok exercises try_collect_local_subnets merging.
+  super::force_family_enumeration_for_test(Some((3, Ok(vec![v4_entry]), Ok(vec![v6_entry]))));
+  assert!(matches!(
+    try_collect_local_subnets(3),
+    Ok(v) if v == vec![v4_entry, v6_entry]
+  ));
+  // Forced IPv4 error propagates through try_collect_local_subnets too.
+  super::force_family_enumeration_for_test(Some((
+    3,
+    Err(ErrorKind::PermissionDenied),
+    Ok(vec![v6_entry]),
+  )));
+  assert!(matches!(
+    try_collect_local_subnets(3),
+    Err(e) if e.kind() == ErrorKind::PermissionDenied
+  ));
+
   // Forced whole-interface EINTR flips both families unenumerated.
   super::force_enumeration_error_for_test(Some((3, ErrorKind::Interrupted)));
+  assert!(matches!(
+    try_collect_local_subnets(3),
+    Err(e) if e.kind() == ErrorKind::Interrupted
+  ));
   let Some(even_later) = mixed_t.checked_add(Duration::from_secs(2)) else {
     super::force_enumeration_for_test(None);
     return;

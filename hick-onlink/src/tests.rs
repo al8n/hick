@@ -4110,12 +4110,11 @@ fn mixed_family_enumeration_isolates_v4_and_v6_independently() {
   static V6_ONLY: [(IpAddr, u8); 1] = [(OUR_V6_ADDR, 64u8)];
 
   // Case 1: IPv4 enumerated, IPv6 failed.
-  let v4_ok_v6_failed = BoundLink::from_parts(
-    BOUND,
-    false,
-    LocalAddrs::with_family_status(&V4_ONLY, true, false),
-    &V4_ONLY,
-  );
+  let v4_ok_state = LocalAddrs::with_family_status(&V4_ONLY, true, false);
+  assert!(v4_ok_state.v4_enumerated());
+  assert!(!v4_ok_state.v6_enumerated());
+  assert_eq!(v4_ok_state.as_slice(), V4_ONLY.as_slice());
+  let v4_ok_v6_failed = BoundLink::from_parts(BOUND, false, v4_ok_state, &V4_ONLY);
   assert_eq!(
     admits_ingress(
       on_subnet(),

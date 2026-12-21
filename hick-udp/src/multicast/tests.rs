@@ -2865,6 +2865,22 @@ fn try_bind_with_info_wires_recv_timestamp_verification() {
   }
 
   FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let v6_degraded = try_bind_v6_with_info(MulticastOptionsV6::new(0));
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  if let Some(bound) = expect_bind_or_skip("try_bind_v6_with_info forced zero", v6_degraded) {
+    assert!(!bound.recv_timestamp_enabled());
+    let _ = bound.socket().local_addr().unwrap();
+  }
+
+  if let Some(bound) = expect_bind_or_skip(
+    "try_bind_v6_with_info normal",
+    try_bind_v6_with_info(MulticastOptionsV6::new(0)),
+  ) {
+    assert!(bound.recv_timestamp_enabled());
+    let _ = bound.socket().local_addr().unwrap();
+  }
+
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
   let v6_strict =
     try_bind_v6_with_info(MulticastOptionsV6::new(0).with_require_recv_timestamp(true));
   FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
@@ -2873,6 +2889,43 @@ fn try_bind_with_info_wires_recv_timestamp_verification() {
     other => {
       let err = other.expect_err("strict v6 bind must fail when read-back is 0");
       assert!(err.is_recv_timestamp_not_enabled());
+    }
+  }
+}
+
+#[test]
+fn sync_multicast_sockets_expose_recv_timestamp_enabled() {
+  use crate::sync::{MulticastSocketV4, MulticastSocketV6};
+
+  assert!(matches!(
+    MulticastSocketV4::try_new(MulticastOptionsV4::new(u32::MAX)),
+    Err(BindError::InterfaceNotFound(_))
+  ));
+  assert!(matches!(
+    MulticastSocketV6::try_new(MulticastOptionsV6::new(u32::MAX)),
+    Err(BindError::InterfaceNotFound(_))
+  ));
+
+  if let Ok(ifaces) = getifs::interfaces()
+    && let Some(lo) = ifaces.iter().find(|i| {
+      i.flags().contains(getifs::Flags::LOOPBACK) && i.flags().contains(getifs::Flags::UP)
+    })
+  {
+    let idx = lo.index();
+    if lo.ipv4_addrs().is_ok_and(|a| !a.is_empty())
+      && let Some(s4) = expect_bind_or_skip(
+        "MulticastSocketV4::try_new(loopback)",
+        MulticastSocketV4::try_new(MulticastOptionsV4::new(idx)),
+      )
+    {
+      assert_eq!(s4.recv_timestamp_enabled(), cfg!(has_recv_timestamp));
+      assert!(s4.local_addr().is_ok());
+      assert!(s4.socket().local_addr().is_ok());
+    }
+    if let Ok(s6) = MulticastSocketV6::try_new(MulticastOptionsV6::new(idx)) {
+      assert_eq!(s6.recv_timestamp_enabled(), cfg!(has_recv_timestamp));
+      assert!(s6.local_addr().is_ok());
+      assert!(s6.socket().local_addr().is_ok());
     }
   }
 }
