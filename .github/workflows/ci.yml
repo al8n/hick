@@ -81,6 +81,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets
       - run: cargo test -p xtask --no-fail-fast
+      - run: cargo test -p hick-test-support --no-fail-fast
 
   # Native compile coverage on the other two tier-1 host families so the
   # platform `cfg`s (Apple `target_vendor`, Windows) and the `hick-udp/build.rs`

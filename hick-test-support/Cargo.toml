@@ -1,0 +1,16 @@
+[package]
+name = "hick-test-support"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+description = "Internal integration-test support shared across hick workspace crates."
+
+[dependencies]
+getifs.workspace = true
+hick-udp.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
+
+[lints]
+workspace = true
