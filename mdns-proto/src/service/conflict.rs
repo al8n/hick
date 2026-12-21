@@ -636,7 +636,7 @@ where
         self.tiebreak_lost = true;
         true
       }
-      proposal::Verdict::WeHold => false,
+      proposal::Verdict::WeHold | proposal::Verdict::NothingProposed => false,
       proposal::Verdict::Abandoned(_why) => {
         trace!(
           target: "mdns_proto::service",

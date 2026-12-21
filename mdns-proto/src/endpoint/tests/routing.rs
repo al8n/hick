@@ -1821,6 +1821,60 @@ fn registration_rejects_a_root_service_type() {
   );
 }
 
+#[test]
+fn registration_rejects_structurally_invalid_service_types() {
+  let now = StdInstant::now();
+  for (stype, inst) in [
+    ("_ipp", "x._ipp"),
+    ("_ipp._tcp.", "x._ipp._tcp."),
+    ("a.b._ipp._tcp.local.", "x.a.b._ipp._tcp.local."),
+    ("foo.local.", "x.foo.local."),
+    ("_ipp._sctp.local.", "x._ipp._sctp.local."),
+    ("_._tcp.local.", "x._._tcp.local."),
+    ("_123._tcp.local.", "x._123._tcp.local."),
+    ("_-ipp._tcp.local.", "x._-ipp._tcp.local."),
+    ("_ipp--v2._tcp.local.", "x._ipp--v2._tcp.local."),
+    (
+      "_abcdefghijklmnop._tcp.local.",
+      "x._abcdefghijklmnop._tcp.local.",
+    ),
+    (
+      "_printer._sub._ipp._tcp.local.",
+      "x._printer._sub._ipp._tcp.local.",
+    ),
+  ] {
+    let mut e = build_endpoint();
+    let err = e
+      .try_register_service(spec_with_names(stype, inst), now)
+      .expect_err("structurally invalid service_type must be rejected");
+    assert!(
+      matches!(&err, RegisterServiceError::InvalidServiceType(n) if n.same_owner(&Name::try_from_str(stype).unwrap())),
+      "expected InvalidServiceType for ({stype}, {inst}), got {err:?}"
+    );
+    assert!(
+      e.services.iter().next().is_none(),
+      "a rejected registration must reserve no name"
+    );
+  }
+
+  // Non-local unicast DNS-SD domains and 15-character service names remain valid
+  // under RFC 6763 §4.1.3 and §7.2.
+  let mut e = build_endpoint();
+  e.try_register_service(
+    spec_with_names("_http._udp.example.com.", "web._http._udp.example.com."),
+    now,
+  )
+  .expect("unicast DNS-SD domain must be accepted");
+  e.try_register_service(
+    spec_with_names(
+      "_abcdefghijklmno._tcp.local.",
+      "x._abcdefghijklmno._tcp.local.",
+    ),
+    now,
+  )
+  .expect("15-character RFC 6763 §7.2 service name must be accepted");
+}
+
 
 // ── R10 finding 1: §8 conflict routing is not scoped to SRV/TXT ────────
 
@@ -2039,18 +2093,16 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     b.push_srv_authority(n, 0, 0, 0, 9999, &t).unwrap();
   }
 
-  /// One case: description, the question's name and QTYPE, and the authority
   /// One case: description, whether the datagram is a §8.2 proposal for our
   /// instance name AT ALL, the question's name and QTYPE, and the authority
   /// records to push (all at the instance name).
   ///
   /// The second field is DECLARED GROUND TRUTH about the bytes, read off §8.1
   /// and §8.2 by hand — never computed from the admission rule, which is one of
-  /// the two things this test is cross-checking. It is needed because
-  /// `adjudicate` overloads `WeHold`: §8.2.1's "there is, in fact, no conflict"
-  /// and "this query proposed nothing for me" are the same value, since a fold
-  /// that compared nothing cannot have records remaining. Only the first is a
-  /// verdict ABOUT something, and only the first has to be delivered.
+  /// the two things this test is cross-checking. Because `adjudicate` keeps
+  /// `Verdict::NothingProposed` distinct from `Verdict::WeHold`, any case where
+  /// `proposes_for_us` is `false` is also verified never to reach a comparison
+  /// verdict (`PeerWins` or `WeHold`).
   type Case = (
     &'static str,
     bool,
@@ -2241,15 +2293,24 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     });
     let reaches_a_verdict = matches!(
       verdict,
-      Some(v) if !matches!(v, crate::service::proposal::Verdict::Abandoned(_))
+      Some(
+        crate::service::proposal::Verdict::PeerWins | crate::service::proposal::Verdict::WeHold
+      )
     );
 
     assert!(
-      !(proposes_for_us && reaches_a_verdict) || routed,
-      "{what}: this datagram proposes something at our name and the fold reaches \
-       {verdict:?} over it, so a ProbeProposal MUST have been routed — routing \
-       must OVER-approximate verdicts, never under-approximate them"
+      !reaches_a_verdict || routed,
+      "{what}: the fold reached {verdict:?} over this datagram, so a \
+       ProbeProposal MUST have been routed — routing must OVER-approximate \
+       verdicts, never under-approximate them"
     );
+    if !proposes_for_us {
+      assert!(
+        !reaches_a_verdict,
+        "{what}: a datagram proposing nothing for us must not reach a comparison \
+         verdict (got {verdict:?})"
+      );
+    }
   }
 }
 

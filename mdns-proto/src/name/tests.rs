@@ -409,3 +409,51 @@ fn a_single_label_name_is_not_the_parent_of_another_single_label_name() {
   assert!(!printer.is_parent_of(&scanner));
   assert!(!printer.is_parent_of(&printer));
 }
+
+#[test]
+fn is_valid_service_type_enforces_rfc6763_structure() {
+  for valid in [
+    "_ipp._tcp.local.",
+    "_ipp._tcp.local",
+    "_HTTP._UDP.EXAMPLE.COM.",
+    "_dns-sd._udp.local.",
+    "_device-info._tcp.sub.example.org.",
+    "_a1._tcp.local.",
+    "_1a._udp.local.",
+    "_abcdefghijklmno._tcp.local.",
+  ] {
+    let n = Name::try_from_str(valid).unwrap();
+    assert!(
+      n.is_valid_service_type(),
+      "expected `{valid}` to be a valid service type"
+    );
+  }
+
+  for invalid in [
+    "",
+    ".",
+    "_ipp",
+    "_ipp._tcp.",
+    "_ipp._udp",
+    "foo.local.",
+    "ipp._tcp.local.",
+    "_ipp.tcp.local.",
+    "_ipp._sctp.local.",
+    "a.b._ipp._tcp.local.",
+    "_printer._sub._ipp._tcp.local.",
+    "_._tcp.local.",
+    "_-ipp._tcp.local.",
+    "_ipp-._tcp.local.",
+    "_ipp--v2._tcp.local.",
+    "_123._tcp.local.",
+    "_foo_bar._tcp.local.",
+    "_café._tcp.local.",
+    "_abcdefghijklmnop._tcp.local.",
+  ] {
+    let n = Name::try_from_str(invalid).unwrap();
+    assert!(
+      !n.is_valid_service_type(),
+      "expected `{invalid}` to be rejected as a service type"
+    );
+  }
+}
