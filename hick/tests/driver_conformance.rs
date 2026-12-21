@@ -502,12 +502,8 @@ fn ingress_intentional_driver_differences_are_pinned_explicitly() {
     "IPv4 enumeration failure must not weaken IPv6 destination checks"
   );
 
-  let prefix_only = BoundLink::from_parts(
-    3,
-    false,
-    LocalAddrs::unenumerated(),
-    &[(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 24)],
-  );
+  let prefixes = [(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 24)];
+  let prefix_only = BoundLink::from_parts(3, false, LocalAddrs::unenumerated(), &prefixes);
   let directed_bcast = admits_ingress(
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)), MDNS_PORT),
     DestinationWitness::Witnessed(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255))),
@@ -861,9 +857,7 @@ fn surviving_rename_old_name_is_immediately_reclaimable_across_proto_and_smoltcp
           .with_local_ip(IpAddr::V4(MDNS_IPV4)),
       )
       .unwrap();
-    for ev in events {
-      let _ = ev;
-    }
+    for _ in events {}
     let _ = ep.handle_service_timeout(h_proto, t_proto);
     while let Ok(Some(_tx)) = ep.poll_service_transmit(h_proto, t_proto, &mut scratch) {
       let _ = ep.note_service_transmit_outcome(
