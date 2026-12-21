@@ -20,6 +20,8 @@ pub struct ServiceQuestion<'a> {
   src: SocketAddr,
   query_id: u16,
   truncated: bool,
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  datagram: Option<DatagramId>,
 }
 impl<'a> ServiceQuestion<'a> {
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -30,6 +32,7 @@ impl<'a> ServiceQuestion<'a> {
       src,
       query_id,
       truncated: false,
+      datagram: None,
     }
   }
   /// Marks whether the query packet carrying this question had the TC
@@ -42,6 +45,22 @@ impl<'a> ServiceQuestion<'a> {
   pub(crate) const fn with_truncated(mut self, truncated: bool) -> Self {
     self.truncated = truncated;
     self
+  }
+  /// Stamps the endpoint's per-datagram identifier so a service coalescing
+  /// multiple query packets inside one jitter window can distinguish a second
+  /// query datagram (even one carrying zero known answers) from a second
+  /// question inside the same datagram.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn with_datagram(mut self, datagram: DatagramId) -> Self {
+    self.datagram = Some(datagram);
+    self
+  }
+  /// Returns the per-datagram identifier stamped by the router, if any.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn datagram(&self) -> Option<DatagramId> {
+    self.datagram
   }
   /// Returns the DNS question.
   #[inline]

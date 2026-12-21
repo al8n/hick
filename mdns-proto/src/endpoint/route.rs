@@ -936,7 +936,8 @@ where
                     // RFC 6762 §7.2: a TC-bit query spreads its known answers
                     // across multiple packets — the responder delays longer so
                     // the follow-up packets accumulate before it suppresses.
-                    .with_truncated(reader.header().flags().is_truncated()),
+                    .with_truncated(reader.header().flags().is_truncated())
+                    .with_datagram(self.datagram),
                 ),
               ));
               break;

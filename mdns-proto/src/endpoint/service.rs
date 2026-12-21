@@ -677,6 +677,38 @@ where
     self.enqueue_rename_withdrawal(handoff, now, holds_name);
   }
 
+  /// Whether any other registered route on this endpoint (or the shared DNS-SD
+  /// service-type enumeration meta owner) publishes records at the instance
+  /// name of route `key`.
+  ///
+  /// When another route publishes `A`/`AAAA` (as its host) or `PTR` (as its
+  /// service type, subtype, or the `_services._dns-sd._udp.local.` meta owner)
+  /// at this route's instance name, this single `Service` is not the sole
+  /// publisher at that owner name and must not emit a synthesized instance NSEC
+  /// whose bitmap would falsely negative-cache the sibling's live records.
+  fn instance_overlaps_other_role(&self, key: usize) -> bool {
+    let Some(route) = self.services.get(key) else {
+      return true;
+    };
+    let inst = route.name();
+    if is_meta_query_name(inst) {
+      return true;
+    }
+    for (other_key, other) in self.services.iter() {
+      if other_key == key {
+        continue;
+      }
+      if other.service_type().same_owner(inst)
+        || other.subtypes.iter().any(|s| s.same_owner(inst))
+        || (other.host().same_owner(inst)
+          && (!other.a_addrs().is_empty() || !other.aaaa_addrs().is_empty()))
+      {
+        return true;
+      }
+    }
+    false
+  }
+
   /// Produce the next outgoing datagram for a registered service, if one is due.
   /// Writes into `buf` and returns the [`Transmit`] descriptor.
   ///
@@ -720,6 +752,7 @@ where
     let Some(key) = self.service_key(handle) else {
       return Ok(None);
     };
+    let allow_instance_nsec = !self.instance_overlaps_other_role(key);
     let Self {
       services, flood, ..
     } = self;
@@ -730,7 +763,9 @@ where
       return Ok(None);
     }
     route.proto.defer_first_probe_under_flood(now, flood);
-    route.proto.poll_transmit(now, buf)
+    route
+      .proto
+      .poll_transmit_with_nsec(now, buf, allow_instance_nsec)
   }
 
   /// Report what each address family's transport did with the datagram most

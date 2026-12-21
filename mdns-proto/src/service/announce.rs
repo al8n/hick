@@ -318,6 +318,9 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        if emitted.nsec() && delivery.all_delivered() {
+          self.satisfy_pending_nsec_demand();
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -440,6 +443,12 @@ where
           // on the link, and the next winning `ProbeProposal` was then dropped
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
+          if emitted.nsec()
+            && matches!(class, SendClass::Multicast)
+            && delivery.all_delivered()
+          {
+            self.satisfy_pending_nsec_demand();
+          }
         }
       }
       AwaitingConfirm::MetaResponse => {

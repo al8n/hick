@@ -127,6 +127,7 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
+      suppress_instance_nsec: false,
     },
     |rt, _| rt != crate::wire::ResourceType::Nsec,
   )
@@ -151,6 +152,7 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
+      suppress_instance_nsec: false,
     },
     |rt, _| rt == crate::wire::ResourceType::Nsec,
   )
@@ -173,6 +175,7 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
+      suppress_instance_nsec: false,
     },
     |_, _| false,
   )
@@ -200,6 +203,7 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: true,
+      suppress_instance_nsec: false,
     },
     |_, _| false,
   )
@@ -1102,6 +1106,7 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
+      suppress_instance_nsec: false,
     },
     |rt, _| rt != ResourceType::Nsec,
   )

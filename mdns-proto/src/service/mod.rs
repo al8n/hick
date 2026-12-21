@@ -41,35 +41,36 @@ cfg_heap! {
     expires_at: I,
   }
 
-  /// Latched suppression and RFC 6762 §6.1 negative-answer state for one
-  /// queued `PendingTransmitKind::Response`, isolated from any newer armed
-  /// `response_deadline` window.
+  /// Positive-answer demand and §7.1 known-answer suppression state for a
+  /// response window, kept separate from [`NsecDemand`] so merging a
+  /// positive-only window with an absent-only/NSEC window leaves each track's
+  /// suppression state neutral for the other.
   #[derive(Debug, Clone)]
-  struct PendingResponseWindow<I> {
+  struct PositiveDemand<I> {
     active: bool,
-    kas_hints: [Option<KasHint<I>>; KAS_RING_SIZE],
+    requested: bool,
     questioner_srcs: std::vec::Vec<core::net::SocketAddr>,
-    needs_nsec: bool,
-    positives_requested: bool,
+    kas_hints: [Option<KasHint<I>>; KAS_RING_SIZE],
+    kas_disabled: bool,
   }
 
-  impl<I: Instant> PendingResponseWindow<I> {
+  impl<I: Instant> PositiveDemand<I> {
     const fn new() -> Self {
       Self {
         active: false,
-        kas_hints: [None; KAS_RING_SIZE],
+        requested: false,
         questioner_srcs: std::vec::Vec::new(),
-        needs_nsec: false,
-        positives_requested: false,
+        kas_hints: [None; KAS_RING_SIZE],
+        kas_disabled: false,
       }
     }
 
     fn clear(&mut self) {
       self.active = false;
-      self.kas_hints = [None; KAS_RING_SIZE];
+      self.requested = false;
       self.questioner_srcs.clear();
-      self.needs_nsec = false;
-      self.positives_requested = false;
+      self.kas_hints = [None; KAS_RING_SIZE];
+      self.kas_disabled = false;
     }
 
     fn prune_expired(&mut self, now: I) {
@@ -82,69 +83,161 @@ cfg_heap! {
       }
     }
 
-    fn merge_armed(
-      &mut self,
-      kas_hints: &mut [Option<KasHint<I>>; KAS_RING_SIZE],
-      kas_next_slot: &mut usize,
-      questioner_srcs: &mut std::vec::Vec<core::net::SocketAddr>,
-      needs_nsec: &mut bool,
-      positives_requested: &mut bool,
-    ) {
-      let armed_needs_nsec = core::mem::take(needs_nsec);
-      let armed_positives = core::mem::take(positives_requested);
-      if !self.active {
-        self.active = true;
-        self.kas_hints = *kas_hints;
-        *kas_hints = [None; KAS_RING_SIZE];
-        *kas_next_slot = 0;
-        core::mem::swap(&mut self.questioner_srcs, questioner_srcs);
-        questioner_srcs.clear();
-        self.needs_nsec = armed_needs_nsec;
-        self.positives_requested = armed_positives;
+    fn merge(&mut self, other: Self) {
+      if !other.active {
         return;
       }
-      // Merging a second matured response window into an already-queued one:
-      // retain only KAS hints known-fresh in BOTH windows (using the earlier
-      // expiry) and only while a single questioner source owns both windows.
-      // An older window's hint must never suppress a later window's refresh
-      // demand whose own TTL fell below half-TTL (RFC 6762 §7.1).
-      for src in questioner_srcs.drain(..) {
+      if !self.active || (!self.requested && other.requested) {
+        *self = other;
+        return;
+      }
+      if self.requested && !other.requested {
+        return;
+      }
+      for src in other.questioner_srcs {
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
         {
           self.questioner_srcs.push(src);
         }
       }
-      if self.questioner_srcs.len() > 1 {
+      self.kas_disabled |= other.kas_disabled || self.questioner_srcs.len() > 1;
+      if self.kas_disabled {
         self.kas_hints = [None; KAS_RING_SIZE];
-      } else {
-        for slot in self.kas_hints.iter_mut() {
-          let Some(existing) = *slot else {
-            continue;
-          };
-          let mut matched_exp: Option<I> = None;
-          for armed in kas_hints.iter().flatten() {
-            if armed.rtype == existing.rtype && armed.rdata_hash == existing.rdata_hash {
-              matched_exp = Some(match matched_exp {
-                Some(prev) if prev >= armed.expires_at => prev,
-                _ => armed.expires_at,
-              });
-            }
+        return;
+      }
+      for slot in self.kas_hints.iter_mut() {
+        let Some(existing) = *slot else {
+          continue;
+        };
+        let mut matched_exp: Option<I> = None;
+        for armed in other.kas_hints.iter().flatten() {
+          if armed.rtype == existing.rtype && armed.rdata_hash == existing.rdata_hash {
+            matched_exp = Some(match matched_exp {
+              Some(prev) if prev >= armed.expires_at => prev,
+              _ => armed.expires_at,
+            });
           }
-          *slot = matched_exp.map(|armed_exp| KasHint {
-            rtype: existing.rtype,
-            rdata_hash: existing.rdata_hash,
-            expires_at: if existing.expires_at <= armed_exp {
-              existing.expires_at
-            } else {
-              armed_exp
-            },
-          });
+        }
+        *slot = matched_exp.map(|armed_exp| KasHint {
+          rtype: existing.rtype,
+          rdata_hash: existing.rdata_hash,
+          expires_at: if existing.expires_at <= armed_exp {
+            existing.expires_at
+          } else {
+            armed_exp
+          },
+        });
+      }
+    }
+  }
+
+  /// Synthesized RFC 6762 §6.1 instance-NSEC demand and §7.1 suppression state
+  /// for a response window.
+  #[derive(Debug, Clone)]
+  struct NsecDemand<I> {
+    active: bool,
+    requested: bool,
+    questioner_srcs: std::vec::Vec<core::net::SocketAddr>,
+    known_until: Option<I>,
+    refresh_demanded: bool,
+    suppressed_by_recent_send: bool,
+  }
+
+  impl<I: Instant> NsecDemand<I> {
+    const fn new() -> Self {
+      Self {
+        active: false,
+        requested: false,
+        questioner_srcs: std::vec::Vec::new(),
+        known_until: None,
+        refresh_demanded: false,
+        suppressed_by_recent_send: false,
+      }
+    }
+
+    fn clear(&mut self) {
+      self.active = false;
+      self.requested = false;
+      self.questioner_srcs.clear();
+      self.known_until = None;
+      self.refresh_demanded = false;
+      self.suppressed_by_recent_send = false;
+    }
+
+    fn prune_expired(&mut self, now: I) {
+      if let Some(exp) = self.known_until
+        && exp <= now
+      {
+        self.known_until = None;
+      }
+    }
+
+    fn is_suppressed_at(&self, now: I) -> bool {
+      !self.refresh_demanded
+        && self.questioner_srcs.len() <= 1
+        && self.known_until.is_some_and(|exp| exp > now)
+    }
+
+    fn merge(&mut self, other: Self) {
+      if !other.active {
+        return;
+      }
+      if !self.active || (!self.requested && other.requested) {
+        *self = other;
+        return;
+      }
+      if self.requested && !other.requested {
+        return;
+      }
+      for src in other.questioner_srcs {
+        if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
+        {
+          self.questioner_srcs.push(src);
         }
       }
-      *kas_hints = [None; KAS_RING_SIZE];
-      *kas_next_slot = 0;
-      self.needs_nsec |= armed_needs_nsec;
-      self.positives_requested |= armed_positives;
+      self.refresh_demanded |= other.refresh_demanded;
+      self.suppressed_by_recent_send &= other.suppressed_by_recent_send;
+      if self.refresh_demanded || self.questioner_srcs.len() > 1 {
+        self.known_until = None;
+      } else {
+        self.known_until = match (self.known_until, other.known_until) {
+          (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+          _ => None,
+        };
+      }
+    }
+  }
+
+  /// Latched suppression and RFC 6762 §6.1 negative-answer state for one
+  /// queued `PendingTransmitKind::Response`, isolated from any newer armed
+  /// `response_deadline` window.
+  #[derive(Debug, Clone)]
+  struct PendingResponseWindow<I> {
+    positives: PositiveDemand<I>,
+    nsec: NsecDemand<I>,
+  }
+
+  impl<I: Instant> PendingResponseWindow<I> {
+    const fn new() -> Self {
+      Self {
+        positives: PositiveDemand::new(),
+        nsec: NsecDemand::new(),
+      }
+    }
+
+    fn clear(&mut self) {
+      self.positives.clear();
+      self.nsec.clear();
+    }
+
+    fn prune_expired(&mut self, now: I) {
+      self.positives.prune_expired(now);
+      self.nsec.prune_expired(now);
+    }
+
+    fn merge(&mut self, other: Self) {
+      self.positives.merge(other.positives);
+      self.nsec.merge(other.nsec);
     }
   }
 
@@ -931,15 +1024,46 @@ cfg_heap! {
   /// could silence a service-type enumeration whose known answer had already
   /// lapsed — leaving the querier with no answer at all, from us or from anyone.
   meta_known_answered: Option<I>,
-  /// Whether any multicast question accumulated for the armed
-  /// `response_deadline` queried `records.instance()` for an absent RRtype
+  /// Explicit `< half-TTL` meta-PTR refresh demand in the current meta cycle;
+  /// prevents a fresh meta-PTR hint in either order from suppressing the refresh.
+  meta_refresh_demanded: bool,
+  /// Whether any multicast question accumulated for the current armed packet
+  /// queried `records.instance()` for an absent RRtype or explicit `NSEC`
   /// (requiring an RFC 6762 §6.1 instance NSEC even if §7.1 KAS suppresses
   /// every positive record).
   response_needs_nsec: bool,
-  /// Whether any multicast question accumulated for the armed
-  /// `response_deadline` asked for something other than an absent RRtype at
+  /// Whether any multicast question accumulated for the current armed packet
+  /// asked for something other than an absent RRtype or `NSEC` at
   /// `records.instance()`.
   response_positives_requested: bool,
+  /// Distinct sources that asked an NSEC-requiring question in the current
+  /// armed packet.
+  armed_nsec_srcs: std::vec::Vec<core::net::SocketAddr>,
+  /// Fresh (§7.1 >= half-TTL) instance-NSEC known-answer expiry for the current
+  /// armed packet.
+  armed_nsec_known_until: Option<I>,
+  /// Explicit `< half-TTL` instance-NSEC refresh demand seen in the current
+  /// armed packet.
+  armed_nsec_refresh_demanded: bool,
+  /// Explicit `< half-TTL` refresh vetoes seen for positive records in the
+  /// current armed packet.
+  kas_refresh_vetoes: [Option<(crate::wire::ResourceType, u64)>; KAS_RING_SIZE],
+  /// Set if `kas_refresh_vetoes` overflowed `KAS_RING_SIZE` in the current
+  /// armed packet, failing safe by disabling positive KAS suppression.
+  kas_disabled: bool,
+  /// Whether a valid known-answer has been processed for the current armed
+  /// packet since its last question — triggers folding the completed packet
+  /// into `armed_accum` when a subsequent query packet arrives inside the same
+  /// jitter window (while leaving `QDCOUNT=0` §7.2 TC continuations attached to
+  /// the current packet).
+  armed_cur_saw_ka: bool,
+  /// Per-datagram identifier of the current armed query packet (when routed
+  /// through `Endpoint`), allowing distinct query datagrams inside one jitter
+  /// window to fold even when the earlier datagram carried no known answers.
+  armed_cur_datagram: Option<crate::event::DatagramId>,
+  /// Previously completed packets accumulated inside the current armed
+  /// `response_deadline` jitter window.
+  armed_accum: PendingResponseWindow<I>,
   /// Latched suppression and §6.1 negative-answer state for the queued
   /// `PendingTransmitKind::Response`, kept isolated from any newer armed
   /// `response_deadline` window.
@@ -1069,8 +1193,17 @@ where
       meta_response_deadline: None,
       meta_questioner_srcs: std::vec::Vec::new(),
       meta_known_answered: None,
+      meta_refresh_demanded: false,
       response_needs_nsec: false,
       response_positives_requested: false,
+      armed_nsec_srcs: std::vec::Vec::new(),
+      armed_nsec_known_until: None,
+      armed_nsec_refresh_demanded: false,
+      kas_refresh_vetoes: [None; KAS_RING_SIZE],
+      kas_disabled: false,
+      armed_cur_saw_ka: false,
+      armed_cur_datagram: None,
+      armed_accum: PendingResponseWindow::new(),
       pending_response: PendingResponseWindow::new(),
       pending_deferred_nsec: false,
       #[cfg(test)]
@@ -1443,7 +1576,105 @@ where
     if self.awaiting_confirm.is_some() {
       return;
     }
+    // Coalesce duplicate lifecycle transmits (e.g. a retry deadline firing
+    // while an earlier Announcement is still queued after `BufferTooSmall`) so
+    // lifecycle retries never occupy both queue slots and displace a matured
+    // `Response`.
+    if self.pending_transmits.contains(&Some(kind)) {
+      return;
+    }
     self.push_pending(kind);
+  }
+
+  /// Remove any queued [`PendingTransmitKind::Response`] while preserving the
+  /// left-packed FIFO invariant of `pending_transmits`.
+  fn remove_pending_response(&mut self) {
+    if self.pending_transmits[0] == Some(PendingTransmitKind::Response) {
+      let _ = self.pop_pending();
+    } else if self.pending_transmits[1] == Some(PendingTransmitKind::Response) {
+      self.pending_transmits[1] = None;
+    }
+  }
+
+  /// Snapshot and clear the current armed packet's demand and KAS state.
+  fn take_armed_current_window(&mut self) -> PendingResponseWindow<I> {
+    let has_pos = core::mem::take(&mut self.response_positives_requested);
+    let has_nsec = core::mem::take(&mut self.response_needs_nsec);
+    let pos_srcs = core::mem::take(&mut self.questioner_srcs);
+    let nsec_srcs = core::mem::take(&mut self.armed_nsec_srcs);
+    let kas_hints = core::mem::replace(&mut self.kas_hints, [None; KAS_RING_SIZE]);
+    self.kas_next_slot = 0;
+    self.kas_refresh_vetoes = [None; KAS_RING_SIZE];
+    let kas_disabled = core::mem::take(&mut self.kas_disabled);
+    let nsec_known_until = self.armed_nsec_known_until.take();
+    let nsec_refresh_demanded = core::mem::take(&mut self.armed_nsec_refresh_demanded);
+    self.armed_cur_saw_ka = false;
+    self.armed_cur_datagram = None;
+    if !has_pos && !has_nsec {
+      return PendingResponseWindow::new();
+    }
+    PendingResponseWindow {
+      positives: PositiveDemand {
+        active: true,
+        requested: has_pos,
+        questioner_srcs: if has_pos { pos_srcs.clone() } else { nsec_srcs.clone() },
+        kas_hints,
+        kas_disabled,
+      },
+      nsec: NsecDemand {
+        active: true,
+        requested: has_nsec,
+        questioner_srcs: if has_nsec { nsec_srcs } else { pos_srcs },
+        known_until: nsec_known_until,
+        refresh_demanded: nsec_refresh_demanded,
+        suppressed_by_recent_send: false,
+      },
+    }
+  }
+
+  /// Clear all armed response-window state (both the current packet and any
+  /// prior packets accumulated in the same jitter window).
+  fn clear_armed_response_window(&mut self) {
+    self.kas_hints = [None; KAS_RING_SIZE];
+    self.kas_next_slot = 0;
+    self.questioner_srcs.clear();
+    self.armed_nsec_srcs.clear();
+    self.kas_refresh_vetoes = [None; KAS_RING_SIZE];
+    self.kas_disabled = false;
+    self.response_needs_nsec = false;
+    self.response_positives_requested = false;
+    self.armed_nsec_known_until = None;
+    self.armed_nsec_refresh_demanded = false;
+    self.armed_cur_saw_ka = false;
+    self.armed_cur_datagram = None;
+    self.armed_accum.clear();
+  }
+
+  /// Clear any already-queued or already-armed RFC 6762 §6.1 instance-NSEC
+  /// demand once an identical multicast instance NSEC has been confirmed on
+  /// every obligated family (`delivery.all_delivered()`), preventing duplicate
+  /// back-to-back NSEC multicasts within the same-interface 1 s limit while
+  /// preserving pending positive answers and leaving unsuccessful or partial
+  /// sends unsatisfied.
+  pub(super) fn satisfy_pending_nsec_demand(&mut self) {
+    self.pending_deferred_nsec = false;
+    if self.pending_response.positives.requested {
+      self.pending_response.nsec.clear();
+      self.pending_response.nsec.active = true;
+      self.pending_response.nsec.suppressed_by_recent_send = true;
+    } else {
+      self.pending_response.clear();
+      self.remove_pending_response();
+    }
+    self.armed_accum.nsec.clear();
+    self.response_needs_nsec = false;
+    self.armed_nsec_srcs.clear();
+    self.armed_nsec_known_until = None;
+    self.armed_nsec_refresh_demanded = false;
+    if !self.response_positives_requested && !self.armed_accum.positives.requested {
+      self.response_deadline = None;
+      self.clear_armed_response_window();
+    }
   }
 
   /// Pop the head of the FIFO queue, compacting the tail down.
@@ -1598,17 +1829,14 @@ where
   /// touch `announce_emitted` — see [`Self::reset_advertised_name_state`].
   fn clear_response_cycle_state(&mut self) {
     self.pending_legacy.clear();
-    self.kas_hints = [None; KAS_RING_SIZE];
-    self.kas_next_slot = 0;
-    self.questioner_srcs.clear();
     // §9: a pending meta-query reply belongs to the response cycle of the
     // old (Established) name — drop it on a revert-to-probe / rename so we don't
     // answer the meta-query while not authoritative.
     self.meta_response_deadline = None;
     self.meta_questioner_srcs.clear();
     self.meta_known_answered = None;
-    self.response_needs_nsec = false;
-    self.response_positives_requested = false;
+    self.meta_refresh_demanded = false;
+    self.clear_armed_response_window();
     self.pending_response.clear();
     self.pending_deferred_nsec = false;
   }
@@ -2164,23 +2392,42 @@ where
           Some(existing) if existing <= new_rd => existing,
           _ => new_rd,
         });
+        // If known-answers already arrived for an earlier query packet in this
+        // same jitter window, fold that finished packet into `armed_accum` so a
+        // fresh hint from one packet cannot override a refresh demand or missing
+        // hint in the next packet (RFC 6762 §7.1). Multipacket TC continuations
+        // carry `QDCOUNT=0` and never enter this arm, so they stay attached to
+        // the current packet.
+        let new_datagram = match (self.armed_cur_datagram, sq.datagram()) {
+          (Some(prev), Some(curr)) => prev != curr,
+          _ => false,
+        };
+        if self.armed_cur_saw_ka || new_datagram {
+          let finished = self.take_armed_current_window();
+          self.armed_accum.merge(finished);
+        }
+        if let Some(dg) = sq.datagram() {
+          self.armed_cur_datagram = Some(dg);
+        }
         // RFC 6762 §6.1: track whether this response cycle owes the synthesized
         // instance NSEC — either for an absent RRtype at our exclusively-owned
-        // instance name (excluding `ANY`) or for an explicit `QTYPE=NSEC` query
-        // at that name.
+        // instance name (excluding `ANY`) or for an explicit `NSEC` query at
+        // that name.
         let is_instance_nsec_q = crate::endpoint::names_match(self.records.instance(), &qname)
           && qtype != crate::wire::ResourceType::Any
           && !respond::instance_publishes_type(&self.records, qtype);
         if is_instance_nsec_q {
           self.response_needs_nsec = true;
+          if !self.armed_nsec_srcs.contains(&src) && self.armed_nsec_srcs.len() < MAX_QUESTIONER_SRCS
+          {
+            self.armed_nsec_srcs.push(src);
+          }
         } else {
           self.response_positives_requested = true;
-        }
-        // record the questioner's source so KAS hints from this same
-        // source can be accepted in the current response cycle (bounded).
-        if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
-        {
-          self.questioner_srcs.push(src);
+          if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
+          {
+            self.questioner_srcs.push(src);
+          }
         }
       }
       (_, ServiceEvent::KnownAnswer(ka)) => {
@@ -2194,24 +2441,31 @@ where
           if self.meta_response_deadline.is_some()
             && self.meta_questioner_srcs.contains(&ka.src())
             && ka.record().mdns_class().class() == crate::wire::ResourceClass::In
-            && ka.record().ttl().saturating_mul(2) >= self.records.ttl_secs()
             && let Ok(crate::wire::Rdata::Ptr(p)) = ka.record().rdata_view()
             && crate::endpoint::names_match(self.records.service_type(), &p.target())
           {
-            // Date the hint, exactly as the ordinary §7.1 path dates a
-            // `KasHint`: the arriving record's own TTL from the instant this
-            // event carries. The half-TTL test above says the answer is fresh
-            // ENOUGH to suppress; it does not say for how long, and
-            // `poll_transmit` runs on a clock of its own.
-            //
-            // An un-representable deadline drops the hint rather than counting
-            // as valid: a TTL that overflows the clock is not evidence the
-            // querier holds anything, and failing to suppress costs one
-            // redundant but truthful meta-PTR, where suppressing wrongly costs
-            // the enumeration entirely.
-            let ttl = core::time::Duration::from_secs(u64::from(ka.record().ttl()));
-            if let Some(expires_at) = now.checked_add_duration(ttl) {
-              self.meta_known_answered = Some(expires_at);
+            if ka.record().ttl().saturating_mul(2) < self.records.ttl_secs() {
+              self.meta_refresh_demanded = true;
+              self.meta_known_answered = None;
+            } else if !self.meta_refresh_demanded {
+              // Date the hint, exactly as the ordinary §7.1 path dates a
+              // `KasHint`: the arriving record's own TTL from the instant this
+              // event carries. The half-TTL test above says the answer is fresh
+              // ENOUGH to suppress; it does not say for how long, and
+              // `poll_transmit` runs on a clock of its own.
+              //
+              // An un-representable deadline drops the hint rather than counting
+              // as valid: a TTL that overflows the clock is not evidence the
+              // querier holds anything, and failing to suppress costs one
+              // redundant but truthful meta-PTR, where suppressing wrongly costs
+              // the enumeration entirely.
+              let ttl = core::time::Duration::from_secs(u64::from(ka.record().ttl()));
+              if let Some(expires_at) = now.checked_add_duration(ttl) {
+                self.meta_known_answered = Some(match self.meta_known_answered {
+                  Some(prev) if prev <= expires_at => prev,
+                  _ => expires_at,
+                });
+              }
             }
           }
           return;
@@ -2234,7 +2488,15 @@ where
         if self.response_deadline.is_none() {
           return;
         }
-        if !self.questioner_srcs.contains(&ka.src()) {
+        let rtype = ka.record().rtype();
+        let src_eligible = if rtype == crate::wire::ResourceType::Nsec {
+          self.armed_nsec_srcs.contains(&ka.src())
+            || (!self.response_needs_nsec && self.questioner_srcs.contains(&ka.src()))
+        } else {
+          self.questioner_srcs.contains(&ka.src())
+            || (!self.response_positives_requested && self.armed_nsec_srcs.contains(&ka.src()))
+        };
+        if !src_eligible {
           return;
         }
         // class is part of RRset identity. We only ever emit CLASS=IN
@@ -2246,24 +2508,15 @@ where
           return;
         }
 
-        // RFC 6762 §7.1 half-TTL rule: a known-answer MUST NOT suppress our
-        // record if the querier's remaining TTL is less than half of our
-        // authoritative TTL — their cache is about to expire, so suppressing
-        // would force them to re-query before we re-announce.
-        let querier_ttl = ka.record().ttl();
-        let our_ttl = self.records.ttl_secs();
-        if querier_ttl.saturating_mul(2) < our_ttl {
-          // Querier's record is below the half-TTL threshold — don't suppress.
-          return;
-        }
-
-        // The hint expires on the arriving record's own TTL, counted from the
-        // instant this event carries.
-        let ttl = core::time::Duration::from_secs(u64::from(ka.record().ttl()));
-        let expires_at = match now.checked_add_duration(ttl) {
-          Some(t) => t,
-          None => return,
+        // Bind the hint by owner name and canonical rdata before applying the
+        // §7.1 half-TTL rule so malformed or foreign-owner records never set
+        // refresh vetoes or split the current packet.
+        let Some(owner) = respond::emitted_owner_name(&self.records, rtype) else {
+          return; // a type these encoders never write — nothing of ours to suppress
         };
+        if !crate::endpoint::names_match_record(owner, ka.record()) {
+          return; // a different owner name is a different RRset (§7.1)
+        }
         // Use canonical rdata bytes so the hash matches what write_announce_filtered
         // produces, regardless of wire-level name compression in the incoming packet.
         // Drop the hint on any decode error rather than storing an incorrect hash.
@@ -2271,32 +2524,83 @@ where
           Ok(c) => c,
           Err(_) => return, // malformed rdata / pointer cycle — drop the hint
         };
+
+        let querier_ttl = ka.record().ttl();
+        let our_ttl = self.records.ttl_secs();
+        let below_half_ttl = querier_ttl.saturating_mul(2) < our_ttl;
+
+        if rtype == crate::wire::ResourceType::Nsec {
+          if canonical.as_slice() != respond::emitted_nsec_identity(&self.records).as_slice() {
+            return;
+          }
+          self.armed_cur_saw_ka = true;
+          if below_half_ttl {
+            self.armed_nsec_refresh_demanded = true;
+            self.armed_nsec_known_until = None;
+            return;
+          }
+          if self.armed_nsec_refresh_demanded {
+            return;
+          }
+          let ttl = core::time::Duration::from_secs(u64::from(querier_ttl));
+          if let Some(expires_at) = now.checked_add_duration(ttl) {
+            self.armed_nsec_known_until = Some(match self.armed_nsec_known_until {
+              Some(prev) if prev <= expires_at => prev,
+              _ => expires_at,
+            });
+          }
+          return;
+        }
+
+        self.armed_cur_saw_ka = true;
         let rdata_hash = hash_rdata(&canonical);
-        // A known-answer may only suppress the RRset it actually NAMES — §7.1
-        // identifies one by name, type, class and rdata — so bind the hint by
-        // asking `respond::emitted_owner_name` which of our names a record of
-        // THIS rtype sits at, then requiring the arriving record to carry that
-        // name. A type these encoders never write has no such owner, and a
-        // record at any other name is a different RRset; either way it can
-        // suppress nothing, so it is dropped here rather than stored to be
-        // filtered out later.
-        //
-        // Deriving the owner from the RTYPE is what keeps this side and the
-        // emit-side filter from disagreeing: they read ONE rule, so the filter
-        // needs no owner test of its own. Classifying by NAME here — walking our
-        // three names in a precedence order, first match consuming — is what
-        // broke where the instance name IS the host name: an inbound A took the
-        // instance arm because that name matched first, while the A candidate
-        // was owned by the host, and §7.1 suppression for host addresses could
-        // never fire.
-        let Some(owner) = respond::emitted_owner_name(&self.records, ka.record().rtype()) else {
-          return; // a type these encoders never write — nothing of ours to suppress
+
+        // RFC 6762 §7.1 half-TTL rule: a known-answer MUST NOT suppress our
+        // record if the querier's remaining TTL is less than half of our
+        // authoritative TTL — their cache is about to expire, so suppressing
+        // would force them to re-query before we re-announce. Record a veto so
+        // an earlier or later fresh hint in the same window cannot silence the
+        // required refresh.
+        if below_half_ttl {
+          for slot in self.kas_hints.iter_mut() {
+            if let Some(existing) = slot
+              && existing.rtype == rtype
+              && existing.rdata_hash == rdata_hash
+            {
+              *slot = None;
+            }
+          }
+          if !self.kas_refresh_vetoes.contains(&Some((rtype, rdata_hash))) {
+            if let Some(free) = self.kas_refresh_vetoes.iter_mut().find(|s| s.is_none()) {
+              *free = Some((rtype, rdata_hash));
+            } else {
+              self.kas_disabled = true;
+              self.kas_hints = [None; KAS_RING_SIZE];
+            }
+          }
+          return;
+        }
+        if self.kas_disabled || self.kas_refresh_vetoes.contains(&Some((rtype, rdata_hash))) {
+          return;
+        }
+
+        // The hint expires on the arriving record's own TTL, counted from the
+        // instant this event carries.
+        let ttl = core::time::Duration::from_secs(u64::from(querier_ttl));
+        let expires_at = match now.checked_add_duration(ttl) {
+          Some(t) => t,
+          None => return,
         };
-        if !crate::endpoint::names_match_record(owner, ka.record()) {
-          return; // a different owner name is a different RRset (§7.1)
+        if let Some(existing) = self.kas_hints.iter_mut().flatten().find(|h| {
+          h.rtype == rtype && h.rdata_hash == rdata_hash
+        }) {
+          if expires_at < existing.expires_at {
+            existing.expires_at = expires_at;
+          }
+          return;
         }
         let hint = KasHint {
-          rtype: ka.record().rtype(),
+          rtype,
           rdata_hash,
           expires_at,
         };
@@ -2306,7 +2610,7 @@ where
           trace!(
             target: "mdns_proto::service",
             handle = self.handle.raw(),
-            rtype = ?ka.record().rtype(),
+            rtype = ?rtype,
             "service: KnownAnswer hint stored (§7.1 KAS)"
           );
         }
@@ -2457,6 +2761,12 @@ where
         *slot = None;
       }
     }
+    if let Some(exp) = self.armed_nsec_known_until
+      && exp <= now
+    {
+      self.armed_nsec_known_until = None;
+    }
+    self.armed_accum.prune_expired(now);
     self.pending_response.prune_expired(now);
 
     // The ONE place a probing service gives up its name, fed by the two RFC 6762
@@ -2918,26 +3228,23 @@ where
     // preserves both transmits — the old single-slot design would silently drop
     // the lifecycle transmit by overwriting it with Response (fix).
     if response_fired {
+      let current = self.take_armed_current_window();
+      self.armed_accum.merge(current);
+      let matured = core::mem::replace(&mut self.armed_accum, PendingResponseWindow::new());
       let already_queued = self
         .pending_transmits
         .contains(&Some(PendingTransmitKind::Response));
       if already_queued || self.pending_transmits[1].is_none() {
-        self.pending_response.merge_armed(
-          &mut self.kas_hints,
-          &mut self.kas_next_slot,
-          &mut self.questioner_srcs,
-          &mut self.response_needs_nsec,
-          &mut self.response_positives_requested,
-        );
+        self.pending_response.merge(matured);
         if !already_queued {
           self.push_pending(PendingTransmitKind::Response);
         }
       } else {
-        self.kas_hints = [None; KAS_RING_SIZE];
-        self.kas_next_slot = 0;
-        self.questioner_srcs.clear();
-        self.response_needs_nsec = false;
-        self.response_positives_requested = false;
+        // Defensive fallback if both slots hold non-Response entries: preserve
+        // the matured demand and keep `response_deadline` immediately due so it
+        // cannot be dropped.
+        self.armed_accum = matured;
+        self.response_deadline = Some(now);
       }
     }
     let _ = lifecycle_fired; // used for clarity
@@ -3008,10 +3315,20 @@ where
   /// Precedent for call-ordering contracts on this type: the drain-to-`Ok(None)`
   /// rule above, and the rename-handoff drain contract on
   /// [`Self::note_transmit_outcome`].
+  #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   pub(crate) fn poll_transmit(
     &mut self,
     now: I,
     buf: &mut [u8],
+  ) -> Result<Option<Transmit>, TransmitError> {
+    self.poll_transmit_with_nsec(now, buf, true)
+  }
+
+  pub(crate) fn poll_transmit_with_nsec(
+    &mut self,
+    now: I,
+    buf: &mut [u8],
+    allow_instance_nsec: bool,
   ) -> Result<Option<Transmit>, TransmitError> {
     #[cfg(feature = "tracing")]
     let _span = hick_trace::trace_span!("service", handle = self.handle.raw()).entered();
@@ -3051,10 +3368,12 @@ where
       // Expiry is judged against THIS call's `now`, never a cached one, and
       // never on the flag alone — see the field. A known answer that has lapsed
       // by the time the jittered reply is polled suppresses nothing.
-      let suppressed = self.meta_known_answered.is_some_and(|until| now < until)
+      let suppressed = !self.meta_refresh_demanded
+        && self.meta_known_answered.is_some_and(|until| now < until)
         && self.meta_questioner_srcs.len() == 1;
       self.meta_questioner_srcs.clear();
       self.meta_known_answered = None;
+      self.meta_refresh_demanded = false;
       if !suppressed
         && let Ok(meta) = crate::Name::try_from_str(crate::endpoint::DNS_SD_META_QUERY_NAME)
         && let Ok(n) = respond::write_meta_response(&self.records, &meta, buf)
@@ -3154,35 +3473,39 @@ where
     // Drain any deferred standalone §6.1 instance NSEC (split from a previous
     // mixed tight-buffer response) ahead of `pending_transmits` so a newly
     // matured positive response cannot block or starve it. Withheld while a
-    // conflict is under adjudication, same as `pending_transmits`.
+    // conflict is under adjudication, and dropped if another route on this
+    // endpoint now shares the instance name.
     if self.pending_deferred_nsec {
-      if self.conflict_classified_unresolved() {
+      if !allow_instance_nsec {
+        self.pending_deferred_nsec = false;
+      } else if self.conflict_classified_unresolved() {
         return Ok(None);
+      } else {
+        let (n, emitted) = respond::write_lone_service_nsec(&self.records, buf).map_err(|_| {
+          warn!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            "service: poll_transmit deferred NSEC BufferTooSmall"
+          );
+          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+            buf.len(),
+            buf.len(),
+          ))
+        })?;
+        self.pending_deferred_nsec = false;
+        self.awaiting_confirm = Some(AwaitingConfirm::Response(
+          emitted,
+          0,
+          SendClass::Multicast,
+        ));
+        return Ok(Some(Transmit::new(
+          respond::multicast_dst(),
+          None,
+          n,
+          self.stamped_obligation(),
+          self.stamped_min_family_gap(),
+        )));
       }
-      let (n, emitted) = respond::write_lone_service_nsec(&self.records, buf).map_err(|_| {
-        warn!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          "service: poll_transmit deferred NSEC BufferTooSmall"
-        );
-        TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
-          buf.len(),
-          buf.len(),
-        ))
-      })?;
-      self.pending_deferred_nsec = false;
-      self.awaiting_confirm = Some(AwaitingConfirm::Response(
-        emitted,
-        0,
-        SendClass::Multicast,
-      ));
-      return Ok(Some(Transmit::new(
-        respond::multicast_dst(),
-        None,
-        n,
-        self.stamped_obligation(),
-        self.stamped_min_family_gap(),
-      )));
     }
     // Loop over queued transmits so a fully KAS-suppressed `Response` at slot 0
     // continues draining any remaining due `Announcement` or `Probe` in slot 1
@@ -3308,15 +3631,24 @@ where
           // The cost is sending a few extra records the single hinter
           // already had; the gain is closing the cross-source DoS
           // path where peer B's hint suppresses peer A's answer.
-          let single_questioner = self.pending_response.questioner_srcs.len() <= 1;
-          let hints = self.pending_response.kas_hints;
+          let single_pos_questioner =
+            self.pending_response.positives.questioner_srcs.len() <= 1
+              && !self.pending_response.positives.kas_disabled;
+          let pos_hints = self.pending_response.positives.kas_hints;
+          let nsec_suppressed = self.pending_response.nsec.is_suppressed_at(now);
+          let suppress_instance_nsec =
+            !allow_instance_nsec || self.pending_response.nsec.suppressed_by_recent_send;
           let options = respond::ResponseOptions {
-            require_instance_nsec: self.pending_response.needs_nsec,
-            positives_requested: self.pending_response.positives_requested,
+            require_instance_nsec: self.pending_response.nsec.requested,
+            positives_requested: self.pending_response.positives.requested,
+            suppress_instance_nsec,
           };
           let (encoded, emitted, suppressed, nsec_deferred) =
             respond::write_announce_filtered(&self.records, buf, options, |rtype, rdata| {
-              if !single_questioner {
+              if rtype == crate::wire::ResourceType::Nsec {
+                return nsec_suppressed;
+              }
+              if !single_pos_questioner {
                 return false;
               }
               let h = hash_rdata(rdata);
@@ -3336,7 +3668,7 @@ where
               // `respond::emitted_owner_name`, which is what admitted it. So
               // matching the rtype here IS matching the owner, and there is no
               // second classification left to disagree with the first.
-              hints.iter().any(|slot| match slot {
+              pos_hints.iter().any(|slot| match slot {
                 Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
                 None => false,
               })

@@ -1527,6 +1527,12 @@ pub(crate) struct ResponseOptions {
   /// positives and the required NSEC falls back to encoding the required NSEC
   /// alone.
   pub(crate) positives_requested: bool,
+  /// Omit the synthesized instance NSEC completely — used when another route on
+  /// the same endpoint publishes records at `records.instance()` (so this
+  /// service's NSEC bitmap would falsely deny the sibling's live RRtypes) or
+  /// when an identical multicast NSEC was already confirmed on every obligated
+  /// link for this overlapping response cycle.
+  pub(crate) suppress_instance_nsec: bool,
 }
 
 /// Encode a standalone RFC 6762 §6.1 instance NSEC response (Additional
@@ -1577,7 +1583,8 @@ where
   let mut scratch: std::vec::Vec<u8> = std::vec::Vec::new();
   let mut kas_suppressed = 0u64;
   let mut nsec_checked_not_suppressed = false;
-  let absent_only = options.require_instance_nsec && !options.positives_requested;
+  let require_nsec = options.require_instance_nsec && !options.suppress_instance_nsec;
+  let absent_only = require_nsec && !options.positives_requested;
 
   // For absent-only / explicit-NSEC cycles, check §7.1 NSEC known-answer
   // suppression up front before touching supplementary positive records: if
@@ -1726,9 +1733,9 @@ where
     // RFC 6762 §6.1 negative responses (Additional section). Ride along when
     // any positive answer survived §7.1 suppression, OR standalone when an
     // absent-type query at `records.instance()` requires a negative answer
-    // (`options.require_instance_nsec`), unless a fresh §7.1 NSEC known-answer
-    // hint already suppresses it.
-    if !emitted.is_empty() || options.require_instance_nsec {
+    // (`require_nsec`), unless a fresh §7.1 NSEC known-answer hint already
+    // suppresses it or `options.suppress_instance_nsec` withholds it.
+    if !options.suppress_instance_nsec && (!emitted.is_empty() || require_nsec) {
       let nsec_suppressed = if nsec_checked_not_suppressed {
         false
       } else {
@@ -1751,7 +1758,7 @@ where
         return Err(EncodeError::BufferTooSmall(
           crate::error::BufferTooSmallDetail::new(out.len().saturating_add(1), out.len()),
         ));
-      } else if options.require_instance_nsec {
+      } else if require_nsec {
         // Mixed cycle: requested positive answers fit in `out`, while the
         // mandatory §6.1 NSEC did not fit in the remaining bytes. Emit the
         // positive datagram now and signal the caller to send the required NSEC

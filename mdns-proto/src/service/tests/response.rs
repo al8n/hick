@@ -3861,3 +3861,487 @@ fn explicit_instance_nsec_query_emits_lone_nsec_under_full_kas_and_defers_on_tig
     ResourceType::Nsec
   );
 }
+
+/// Within a single jitter window, a below-half-TTL known answer from the same
+/// source demands an RFC 6762 §7.1 refresh regardless of whether a fresh hint
+/// arrives before or after it, while RFC 6762 §7.2 multipacket TC continuations
+/// (`QDCOUNT=0` follow-up packets) still suppress normally.
+#[test]
+fn same_window_below_half_ttl_refresh_overrides_fresh_hint_in_both_orders() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let peer: core::net::SocketAddr = "192.0.2.71:5353".parse().unwrap();
+  let inst = svc.records().instance().as_str().to_owned();
+  let nsec_rdata = respond::emitted_nsec_identity(svc.records());
+
+  let mut q_nsec = std::vec::Vec::new();
+  for label in inst.trim_end_matches('.').split('.') {
+    q_nsec.push(u8::try_from(label.len()).unwrap());
+    q_nsec.extend_from_slice(label.as_bytes());
+  }
+  q_nsec.push(0u8);
+  q_nsec.extend_from_slice(&ResourceType::Nsec.to_u16().to_be_bytes());
+  q_nsec.extend_from_slice(&1u16.to_be_bytes());
+
+  let make_nsec_rr = |ttl: u32| -> std::vec::Vec<u8> {
+    let mut b = std::vec::Vec::new();
+    for label in inst.trim_end_matches('.').split('.') {
+      b.push(u8::try_from(label.len()).unwrap());
+      b.extend_from_slice(label.as_bytes());
+    }
+    b.push(0u8);
+    b.extend_from_slice(&ResourceType::Nsec.to_u16().to_be_bytes());
+    b.extend_from_slice(&0x8001u16.to_be_bytes());
+    b.extend_from_slice(&ttl.to_be_bytes());
+    b.extend_from_slice(&u16::try_from(nsec_rdata.len()).unwrap().to_be_bytes());
+    b.extend_from_slice(&nsec_rdata);
+    b
+  };
+
+  let rr60 = make_nsec_rr(60);
+  let rr59 = make_nsec_rr(59);
+  let mut buf = std::vec![0u8; 4096];
+
+  // Both orders inside one jitter window: (60 then 59) and (59 then 60).
+  for pair in [(&rr60, &rr59), (&rr59, &rr60)] {
+    let (qref1, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    let (rref1, _) = Ref::try_parse(pair.0, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref1, peer, 0)),
+      now,
+    );
+    svc.feed_for_test(
+      ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rref1)),
+      now,
+    );
+
+    let (qref2, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    let (rref2, _) = Ref::try_parse(pair.1, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref2, peer, 0)),
+      now,
+    );
+    svc.feed_for_test(
+      ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rref2)),
+      now,
+    );
+
+    now = now.advance(200);
+    svc.tick_for_test(now).unwrap();
+    let tx = svc
+      .poll_transmit(now, &mut buf)
+      .unwrap()
+      .expect("a below-half-TTL NSEC hint in the same window must trigger refresh in either order");
+    let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+    assert!(msg.additional().any(|rr| rr.rtype() == ResourceType::Nsec));
+    svc.note_delivery(now, TransmitDelivery::ALL);
+  }
+
+  // Control: RFC 6762 §7.2 multipacket TC continuation (no second Question,
+  // follow-up packet delivers the fresh NSEC known answer) still suppresses.
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+  let ptr_rr = ann
+    .answers()
+    .find(|rr| rr.rtype() == ResourceType::Ptr)
+    .unwrap();
+  let (qref, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0).with_truncated(true)),
+    now,
+  );
+  svc.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(peer, ptr_rr)),
+    now,
+  );
+  let (rref60, _) = Ref::try_parse(&rr60, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rref60)),
+    now,
+  );
+  now = now.advance(550);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "multipacket TC continuation delivering a fresh NSEC known answer must still suppress"
+  );
+}
+
+/// Lifecycle announcement retries coalesce with an already-queued `Announcement`
+/// after `BufferTooSmall`, leaving room in the two-slot queue so a matured
+/// mandatory NSEC `Response` is never displaced.
+#[test]
+fn announcement_retry_coalesces_without_displacing_mandatory_nsec_response() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let peer: core::net::SocketAddr = "192.0.2.72:5353".parse().unwrap();
+  let inst = svc.records().instance().as_str().to_owned();
+
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+
+  // First periodic re-announce queues Announcement in slot 0.
+  now = svc.lifecycle_deadline.unwrap();
+  svc.tick_for_test(now).unwrap();
+  let mut tiny = [0u8; 8];
+  assert!(svc.poll_transmit(now, &mut tiny).is_err());
+
+  // Second periodic re-announce fires while Announcement is still queued in slot 0:
+  // must coalesce rather than occupying slot 1.
+  now = svc.lifecycle_deadline.unwrap();
+  svc.tick_for_test(now).unwrap();
+  assert_eq!(
+    svc.pending_transmits,
+    [Some(PendingTransmitKind::Announcement), None],
+    "lifecycle announcement retries must coalesce into a single queue slot"
+  );
+
+  // Now an explicit NSEC query with full positive KAS matures into slot 1.
+  let mut q_nsec = std::vec::Vec::new();
+  for label in inst.trim_end_matches('.').split('.') {
+    q_nsec.push(u8::try_from(label.len()).unwrap());
+    q_nsec.extend_from_slice(label.as_bytes());
+  }
+  q_nsec.push(0u8);
+  q_nsec.extend_from_slice(&ResourceType::Nsec.to_u16().to_be_bytes());
+  q_nsec.extend_from_slice(&1u16.to_be_bytes());
+  let (qref, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rr)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  assert_eq!(
+    svc.pending_transmits,
+    [
+      Some(PendingTransmitKind::Announcement),
+      Some(PendingTransmitKind::Response),
+    ]
+  );
+
+  // Drain into a buffer that fits the positive announcement records without its
+  // optional NSEC: Announcement emits positives without NSEC, then Response
+  // still emits the mandatory standalone NSEC.
+  let mut measure = [0u8; 1500];
+  let (pos_only_len, _, _, _) = respond::write_announce_filtered(
+    svc.records(),
+    &mut measure,
+    respond::ResponseOptions::default(),
+    |rt, _| rt == ResourceType::Nsec,
+  )
+  .unwrap();
+  let mut exact = std::vec![0u8; pos_only_len];
+  let tx1 = svc.poll_transmit(now, &mut exact).unwrap().unwrap();
+  let msg1 = MessageReader::try_parse(&exact[..tx1.size()]).unwrap();
+  assert!(msg1.header().answer_count() > 0);
+  assert_eq!(msg1.header().additional_count(), 0);
+  svc.note_delivery(now, TransmitDelivery::ALL);
+
+  let tx2 = svc
+    .poll_transmit(now, &mut exact)
+    .unwrap()
+    .expect("mandatory standalone NSEC response must survive behind a retried Announcement");
+  let msg2 = MessageReader::try_parse(&exact[..tx2.size()]).unwrap();
+  assert_eq!(msg2.header().answer_count(), 0);
+  assert_eq!(msg2.header().additional_count(), 1);
+  assert_eq!(
+    msg2.additional().next().unwrap().rtype(),
+    ResourceType::Nsec
+  );
+}
+
+/// Merging two independently suppressible response windows — one asking NSEC
+/// with a fresh NSEC known answer, and one asking PTR with fresh copies of
+/// every positive record and no NSEC hint — must stay completely silent in
+/// either arrival order (RFC 6762 §7.1).
+#[test]
+fn merging_disjoint_fully_suppressible_windows_stays_silent_in_both_orders() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let peer: core::net::SocketAddr = "192.0.2.73:5353".parse().unwrap();
+  let inst = svc.records().instance().as_str().to_owned();
+  let stype = svc.records().service_type().as_str().to_owned();
+
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+  let our_nsec = ann
+    .additional()
+    .find(|rr| rr.rtype() == ResourceType::Nsec)
+    .unwrap();
+
+  let make_q = |name: &str, qtype: ResourceType| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes());
+    qbuf
+  };
+
+  let q_nsec = make_q(&inst, ResourceType::Nsec);
+  let q_ptr = make_q(&stype, ResourceType::Ptr);
+  let mut roomy = std::vec![0u8; 4096];
+
+  for nsec_first in [true, false] {
+    if nsec_first {
+      let (qref, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+        now,
+      );
+      svc.feed_for_test(
+        ServiceEvent::KnownAnswer(KnownAnswer::new(peer, our_nsec)),
+        now,
+      );
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+
+      let (qref, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+        now,
+      );
+      for rr in ann.answers() {
+        svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rr)), now);
+      }
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+    } else {
+      let (qref, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+        now,
+      );
+      for rr in ann.answers() {
+        svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rr)), now);
+      }
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+
+      let (qref, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+        now,
+      );
+      svc.feed_for_test(
+        ServiceEvent::KnownAnswer(KnownAnswer::new(peer, our_nsec)),
+        now,
+      );
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+    }
+
+    assert!(
+      svc.poll_transmit(now, &mut roomy).unwrap().is_none(),
+      "merging disjoint fully-suppressible NSEC and PTR windows (nsec_first={nsec_first}) must stay silent"
+    );
+  }
+}
+
+/// Confirming a deferred multicast standalone NSEC on every obligated family
+/// satisfies overlapping queued NSEC-only demand (preventing back-to-back
+/// duplicate NSEC multicasts at the same instant), preserves pending positive
+/// answers, and leaves unsatisfied partial/failed deliveries queued.
+#[test]
+fn confirmed_deferred_nsec_dedups_overlapping_nsec_while_preserving_positives_and_partial_sends() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let make_q = |name: &str, qtype: ResourceType| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes());
+    qbuf
+  };
+
+  // (a) Full delivery satisfies overlapping NSEC-only demand at the same instant.
+  {
+    let mut svc = make_service(120);
+    let mut now = drive_to_established(&mut svc);
+    let peer: core::net::SocketAddr = "192.0.2.74:5353".parse().unwrap();
+    let inst = svc.records().instance().as_str().to_owned();
+    let mut ann_buf = std::vec![0u8; 1500];
+    let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+    let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+
+    let mut measure = [0u8; 1500];
+    let (pos_only_len, _, _, _) = respond::write_announce_filtered(
+      svc.records(),
+      &mut measure,
+      respond::ResponseOptions::default(),
+      |rt, _| rt == ResourceType::Nsec,
+    )
+    .unwrap();
+
+    let q_srv = make_q(&inst, ResourceType::Srv);
+    let q_nsec = make_q(&inst, ResourceType::Nsec);
+    let (qref_srv, _) = QuestionRef::try_parse(&q_srv, 0).unwrap();
+    let (qref_nsec, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref_srv, peer, 0)),
+      now,
+    );
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref_nsec, peer, 0)),
+      now,
+    );
+    now = now.advance(200);
+    svc.tick_for_test(now).unwrap();
+
+    let mut exact = std::vec![0u8; pos_only_len];
+    assert!(svc.poll_transmit(now, &mut exact).unwrap().is_some());
+    svc.note_delivery(now, TransmitDelivery::ALL);
+
+    // Undersized retry keeps deferred NSEC queued while another NSEC query matures.
+    let mut tiny = [0u8; 8];
+    assert!(svc.poll_transmit(now, &mut tiny).is_err());
+    let (qref_nsec, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref_nsec, peer, 0)),
+      now,
+    );
+    for rr in ann.answers() {
+      svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rr)), now);
+    }
+    now = now.advance(200);
+    svc.tick_for_test(now).unwrap();
+
+    // Deferred NSEC succeeds on every obligated family -> next poll at same
+    // instant must NOT emit an identical duplicate standalone NSEC.
+    let tx = svc.poll_transmit(now, &mut exact).unwrap().unwrap();
+    let msg = MessageReader::try_parse(&exact[..tx.size()]).unwrap();
+    assert_eq!(msg.header().answer_count(), 0);
+    assert_eq!(msg.header().additional_count(), 1);
+    svc.note_delivery(now, TransmitDelivery::ALL);
+
+    assert!(
+      svc.poll_transmit(now, &mut exact).unwrap().is_none(),
+      "overlapping NSEC-only demand must be satisfied by the just-confirmed multicast NSEC"
+    );
+  }
+
+  // (b) Partial delivery leaves overlapping NSEC demand queued for the missed family,
+  // and full delivery with overlapping positive demand still emits pending positives
+  // without repeating the NSEC.
+  for partial in [true, false] {
+    let mut svc = make_service(120);
+    let mut now = drive_to_established(&mut svc);
+    let peer: core::net::SocketAddr = "192.0.2.75:5353".parse().unwrap();
+    let inst = svc.records().instance().as_str().to_owned();
+    let mut ann_buf = std::vec![0u8; 1500];
+    let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+    let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+
+    let mut measure = [0u8; 1500];
+    let (pos_only_len, _, _, _) = respond::write_announce_filtered(
+      svc.records(),
+      &mut measure,
+      respond::ResponseOptions::default(),
+      |rt, _| rt == ResourceType::Nsec,
+    )
+    .unwrap();
+
+    let q_srv = make_q(&inst, ResourceType::Srv);
+    let q_nsec = make_q(&inst, ResourceType::Nsec);
+    let (qref_srv, _) = QuestionRef::try_parse(&q_srv, 0).unwrap();
+    let (qref_nsec, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref_srv, peer, 0)),
+      now,
+    );
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref_nsec, peer, 0)),
+      now,
+    );
+    now = now.advance(200);
+    svc.tick_for_test(now).unwrap();
+
+    let mut exact = std::vec![0u8; pos_only_len];
+    assert!(svc.poll_transmit(now, &mut exact).unwrap().is_some());
+    svc.note_delivery(now, TransmitDelivery::ALL);
+
+    if partial {
+      let (qref_nsec, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref_nsec, peer, 0)),
+        now,
+      );
+      for rr in ann.answers() {
+        svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(peer, rr)), now);
+      }
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+
+      assert!(svc.poll_transmit(now, &mut exact).unwrap().is_some());
+      svc.note_delivery(now, TransmitDelivery::V4_ONLY);
+
+      let tx_retry = svc
+        .poll_transmit(now, &mut exact)
+        .unwrap()
+        .expect("partial delivery must leave overlapping NSEC demand queued for the missed family");
+      let msg_retry = MessageReader::try_parse(&exact[..tx_retry.size()]).unwrap();
+      assert_eq!(msg_retry.header().additional_count(), 1);
+    } else {
+      let (qref_srv, _) = QuestionRef::try_parse(&q_srv, 0).unwrap();
+      let (qref_nsec, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref_srv, peer, 0)),
+        now,
+      );
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref_nsec, peer, 0)),
+        now,
+      );
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+
+      assert!(svc.poll_transmit(now, &mut exact).unwrap().is_some());
+      svc.note_delivery(now, TransmitDelivery::ALL);
+
+      let mut roomy = std::vec![0u8; 4096];
+      let tx_pos = svc
+        .poll_transmit(now, &mut roomy)
+        .unwrap()
+        .expect("pending positive answers must survive NSEC deduplication");
+      let msg_pos = MessageReader::try_parse(&roomy[..tx_pos.size()]).unwrap();
+      assert!(msg_pos.header().answer_count() > 0);
+      assert_eq!(
+        msg_pos.header().additional_count(),
+        0,
+        "overlapping positive response must not repeat the just-confirmed NSEC"
+      );
+    }
+  }
+}

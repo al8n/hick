@@ -3566,3 +3566,132 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
   assert_eq!(ep.collected_answers(q4).count(), 2);
 }
 
+/// When another registered route on the same endpoint publishes records at a
+/// service's instance name (e.g. a sibling whose host name equals this
+/// service's instance name and publishes `AAAA`), `Endpoint::poll_service_transmit`
+/// must suppress synthesized instance NSECs on responses so this service never
+/// emits a cache-flushed NSEC denying the sibling's live record.
+#[test]
+fn sibling_host_overlap_suppresses_standalone_instance_nsec() {
+  use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+  use rand::SeedableRng;
+
+  use crate::{
+    config::ServiceSpec,
+    records::ServiceRecords,
+    transmit::TransmitDelivery,
+    wire::{
+      DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, MessageReader, ResourceClass,
+      ResourceType,
+    },
+  };
+
+  let mut ep = TestEndp::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::from_seed([71u8; 32]),
+  );
+  let t0 = StdInstant::now();
+
+  let shared_name = Name::try_from_str("overlap._ipp._tcp.local.").unwrap();
+  let stype_a = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host_a = Name::try_from_str("host-a.local.").unwrap();
+  let mut recs_a = ServiceRecords::new(
+    stype_a.clone(),
+    shared_name.clone(),
+    host_a.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  let ha = ep
+    .try_register_service(ServiceSpec::new(recs_a), t0)
+    .unwrap();
+
+  let mut recs_b = ServiceRecords::new(
+    Name::try_from_str("_http._tcp.local.").unwrap(),
+    Name::try_from_str("web._http._tcp.local.").unwrap(),
+    shared_name.clone(),
+    80,
+    120,
+  );
+  recs_b.add_aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+  let hb = ep
+    .try_register_service(ServiceSpec::new(recs_b), t0)
+    .unwrap();
+
+  // Drive both routes to Established.
+  let mut now = t0;
+  let mut buf = [0u8; 1500];
+  for _ in 0..8 {
+    for h in [ha, hb] {
+      ep.handle_service_timeout(h, now).unwrap();
+      while ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some() {
+        ep.note_service_delivery(h, now, TransmitDelivery::ALL);
+      }
+    }
+    now += core::time::Duration::from_secs(2);
+  }
+  assert_eq!(ep.service(ha).unwrap().state(), ServiceState::Established);
+  assert_eq!(ep.service(hb).unwrap().state(), ServiceState::Established);
+
+  // Build an AAAA query for `shared_name` carrying fresh copies of all of
+  // service A's positive records in the Answer section and NO NSEC hint.
+  let mut qbuf = [0u8; 1024];
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+  qb.push_question(&shared_name, ResourceType::Aaaa, ResourceClass::In, false)
+    .unwrap();
+  qb.push_ptr_answer(&stype_a, 120, &shared_name).unwrap();
+  qb.push_srv_answer(&shared_name, 120, 0, 0, 631, &host_a, true)
+    .unwrap();
+  qb.push_txt_answer(&shared_name, 120, core::iter::empty::<&[u8]>(), true)
+    .unwrap();
+  qb.push_a_answer(&host_a, 120, Ipv4Addr::new(192, 0, 2, 10), true)
+    .unwrap();
+  let qlen = qb.finish().unwrap();
+
+  let peer: SocketAddr = "192.0.2.99:5353".parse().unwrap();
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..qlen], Provenance::Unknown))
+    .unwrap()
+  {
+    let _ = ev;
+  }
+
+  now += core::time::Duration::from_millis(200);
+  ep.handle_service_timeout(ha, now).unwrap();
+  assert!(
+    ep.poll_service_transmit(ha, now, &mut buf).unwrap().is_none(),
+    "service A must stay silent under full positive KAS when sibling B publishes AAAA at A's instance name"
+  );
+
+  // Even without KAS, service A's response must omit the incomplete NSEC so it
+  // never negative-caches sibling B's live AAAA at `shared_name`.
+  let mut qbuf2 = [0u8; 256];
+  let mut qb2: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf2, Header::new()).unwrap();
+  qb2
+    .push_question(&shared_name, ResourceType::Aaaa, ResourceClass::In, false)
+    .unwrap();
+  let qlen2 = qb2.finish().unwrap();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &qbuf2[..qlen2], Provenance::Unknown),
+    )
+    .unwrap()
+  {
+    let _ = ev;
+  }
+  now += core::time::Duration::from_millis(200);
+  ep.handle_service_timeout(ha, now).unwrap();
+  if let Some(tx) = ep.poll_service_transmit(ha, now, &mut buf).unwrap() {
+    let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+    assert!(
+      !msg.additional().any(|rr| rr.rtype() == ResourceType::Nsec),
+      "service A must not emit an incomplete NSEC bitmap denying sibling B's live AAAA"
+    );
+  }
+}
+
