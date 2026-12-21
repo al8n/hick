@@ -371,19 +371,10 @@ pub(crate) struct WireGate<'a> {
 }
 
 impl<'a> WireGate<'a> {
-  /// `min_gap` is the core's own per-family minimum for this datagram's kind. A
-  /// zero one is ungated; see [`FamilyWireGate::open`].
-  #[cfg_attr(not(test), allow(dead_code))]
-  pub(crate) const fn new(gate: &'a FamilyWireGate, min_gap: Duration) -> Self {
-    Self {
-      gate,
-      min_gap,
-      target_families: [true, true],
-    }
-  }
-
-  /// Like [`Self::new`], additionally restricting multicast admission to the
-  /// families enabled in `target_families` (`[v4, v6]`).
+  /// `min_gap` is the core's own per-family minimum for this datagram's kind,
+  /// additionally restricting multicast admission to the families enabled in
+  /// `target_families` (`[v4, v6]`). A zero `min_gap` is ungated; see
+  /// [`FamilyWireGate::open`].
   pub(crate) const fn with_target_families(
     gate: &'a FamilyWireGate,
     min_gap: Duration,
