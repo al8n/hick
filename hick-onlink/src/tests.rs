@@ -4285,6 +4285,11 @@ fn an_empty_snapshot_refuses_the_destination_classes_it_can_still_decide() {
       "255.255.255.255",
     ),
     (
+      UNSPECIFIED_V4_DST,
+      Refuse::UnspecifiedDestination,
+      "0.0.0.0, the IPv4 unspecified address",
+    ),
+    (
       UNSPECIFIED_V6_DST,
       Refuse::UnspecifiedDestination,
       "the unspecified address",
