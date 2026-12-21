@@ -184,7 +184,14 @@ where
       delivery.any_delivered(),
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
-    let mcast_emitted = self.settle_confirm(now, kind, delivery);
+    let any_gate_shut =
+      matches!(v4, FamilyAttempt::GateShut) || matches!(v6, FamilyAttempt::GateShut);
+    let no_socket = [
+      matches!(v4, FamilyAttempt::NoSocket),
+      matches!(v6, FamilyAttempt::NoSocket),
+    ];
+    let mcast_emitted =
+      self.settle_confirm(now, kind, delivery, accepted_at, any_gate_shut, no_socket);
     (
       confirm,
       mcast_emitted.map(|emitted| ConfirmedMulticast {
@@ -221,6 +228,9 @@ where
     now: I,
     kind: AwaitingConfirm,
     delivery: TransmitDelivery,
+    accepted_at: [Option<I>; 2],
+    any_gate_shut: bool,
+    no_socket: [bool; 2],
   ) -> Option<respond::EmittedRecords> {
     match kind {
       AwaitingConfirm::Probe => {
@@ -343,6 +353,24 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        self.mcast_freshness.record(&emitted, accepted_at);
+        if let Some(ref mut rescue) = self.pending_rescue {
+          let [d4, d6] = delivery.delivered_on();
+          let [ns4, ns6] = no_socket;
+          let [m4, m6] = &mut rescue.must_deliver_on;
+          if d4 || ns4 {
+            *m4 = false;
+          }
+          if d6 || ns6 {
+            *m6 = false;
+          }
+          if rescue.must_deliver_on == [false, false] {
+            rescue.records.subtract_emitted(&self.records, &emitted);
+            if rescue.records.is_empty() {
+              self.pending_rescue = None;
+            }
+          }
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -422,7 +450,7 @@ where
         return Some(emitted);
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
-        let was_rescue = core::mem::take(&mut self.rescue_in_flight);
+        let was_rescue = self.rescue_in_flight.take().is_some();
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let kas_suppressed_count = _kas_suppressed_count;
         // a DELIVERED response (multicast question reply or §6.7
@@ -473,27 +501,90 @@ where
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
           if matches!(class, SendClass::Multicast) {
-            if was_rescue && self.response_deadline.is_none() {
-              self.rescue_until = None;
+            self.mcast_freshness.record(&emitted, accepted_at);
+            if let Some(ref mut rescue) = self.pending_rescue {
+              let [d4, d6] = delivery.delivered_on();
+              let [ns4, ns6] = no_socket;
+              let [m4, m6] = &mut rescue.must_deliver_on;
+              if d4 || ns4 {
+                *m4 = false;
+              }
+              if d6 || ns6 {
+                *m6 = false;
+              }
+              let still_owes_family = rescue.must_deliver_on != [false, false];
+              let shrank = if !still_owes_family {
+                rescue.records.subtract_emitted(&self.records, &emitted)
+              } else {
+                false
+              };
+              if rescue.records.is_empty() {
+                self.pending_rescue = None;
+              } else if was_rescue {
+                // Record-aware settlement: if a tight buffer emitted positive
+                // records while rolling back NSEC, keep `rescue` alive for a
+                // compact follow-up (at `now` when `rescue` strictly shrank and
+                // remaining records are not §6-blocked; otherwise strictly
+                // advancing past `now` up to `rescue.until`).
+                let [f4, f6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
+                let floor_v4 = f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+                let floor_v6 = f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+                let max_floor = match (floor_v4, floor_v6) {
+                  (Some(a), Some(b)) => Some(a.max(b)),
+                  (a, b) => a.or(b),
+                };
+                if shrank && max_floor.is_none_or(|f| f <= now) {
+                  rescue.due = now;
+                } else {
+                  let min_step = if still_owes_family {
+                    let [om4, om6] = rescue.must_deliver_on;
+                    let target_floor = match (om4.then_some(floor_v4).flatten(), om6.then_some(floor_v6).flatten()) {
+                      (Some(a), Some(b)) => Some(a.min(b)),
+                      (a, b) => a.or(b),
+                    };
+                    target_floor.filter(|&f| f > now && f <= rescue.until)
+                  } else {
+                    max_floor.filter(|&f| f > now && f <= rescue.until)
+                  }
+                  .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
+                  match min_step {
+                    Some(next_due) => rescue.due = next_due,
+                    None => self.pending_rescue = None,
+                  }
+                }
+              }
             }
             return Some(emitted);
           }
         } else if matches!(class, SendClass::Multicast)
           && was_rescue
-          && let Some(until) = self.rescue_until
+          && let Some(ref mut rescue) = self.pending_rescue
         {
-          // Transient all-miss on a §10.1 goodbye rescue: retry within the
-          // remaining 1-second rescue window rather than dropping the rescue.
-          if now < until {
-            let retry_at = now
-              .checked_add_duration(core::time::Duration::from_millis(100))
-              .map_or(until, |t| t.min(until));
-            self.response_deadline = Some(match self.response_deadline {
-              Some(existing) if existing <= retry_at => existing,
-              _ => retry_at,
-            });
+          // Transient all-miss on a §10.1 goodbye rescue: advance strictly past
+          // `now` up to `rescue.until` (respecting a §6 gate floor when a
+          // family reported `GateShut`) so coarse clocks can never spin at a
+          // fixed `now`.
+          let gate_floor = if any_gate_shut {
+            let [f4, f6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
+            let floor_v4 = f4
+              .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+              .filter(|&f| f > now);
+            let floor_v6 = f6
+              .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+              .filter(|&f| f > now);
+            match (floor_v4, floor_v6) {
+              (Some(a), Some(b)) => Some(a.min(b)),
+              (a, b) => a.or(b),
+            }
+            .filter(|&f| f <= rescue.until)
           } else {
-            self.rescue_until = None;
+            None
+          };
+          let next_due = gate_floor
+            .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
+          match next_due {
+            Some(due) => rescue.due = due,
+            None => self.pending_rescue = None,
           }
         }
       }
@@ -564,6 +655,9 @@ where
             self
               .goodbye
               .record_emitted(&emitted, delivery.delivered_on(), class);
+            if matches!(class, SendClass::Multicast) {
+              self.mcast_freshness.record(&emitted, accepted_at);
+            }
           }
           StaleRecords::OldName {
             records,
@@ -576,6 +670,9 @@ where
             self
               .goodbye
               .record_host_emitted(&emitted, delivery.delivered_on(), class);
+            if matches!(class, SendClass::Multicast) {
+              self.mcast_freshness.record_host(&emitted, accepted_at);
+            }
             // The instance records are not. `self.records` names the NEW
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached
@@ -676,7 +773,7 @@ where
   /// SAME-name capture needs updating when a rename follows it, since the name it
   /// referred to has just been left behind.
   pub(super) fn stale_live_commit_token(&mut self, renamed_from: Option<ServiceRecords>) {
-    self.rescue_in_flight = false;
+    self.rescue_in_flight = None;
     let (fact, emitted) = match self.awaiting_confirm.take() {
       None => return,
       Some(AwaitingConfirm::Probe) => (StaleWireFact::Probe, None),
@@ -857,6 +954,9 @@ where
   /// is. A datagram that stamped NO token is fire-and-forget and ungated.
   #[inline]
   pub(super) fn stamped_min_family_gap(&self) -> Duration {
+    if let Some(gap) = self.rescue_in_flight {
+      return gap;
+    }
     match &self.awaiting_confirm {
       Some(token) => token.min_family_gap(),
       None => Duration::ZERO,

@@ -146,8 +146,8 @@ cfg_heap! {
 cfg_heap! {
   pub(crate) use conflict::NamesInUse;
   use conflict::{PeerRdata, existing_rename_suffix, rename_with_suffix};
-  pub(crate) use withdraw::{RenameGoodbyeHandoff, WithdrawalSnapshot};
-  use withdraw::{GoodbyeOwnership, SendClass, any_family};
+  pub(crate) use withdraw::{RenameGoodbyeHandoff, RescueRecords, WithdrawalSnapshot};
+  use withdraw::{GoodbyeOwnership, MulticastFreshness, SendClass, any_family};
   #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   use withdraw::RecordExposure;
 
@@ -424,6 +424,35 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  /// Pending RFC 6762 §10.1 goodbye rescue reassertion scheduled on this live
+  /// service. Tracks the exact records still needing reassertion, optional
+  /// per-family delivery obligations for same-family races, the paced emission
+  /// instant, and the hard upper bound of the rescue window.
+  #[derive(Debug, Clone)]
+  struct PendingRescue<I> {
+    records: RescueRecords,
+    must_deliver_on: [bool; 2],
+    due: I,
+    until: I,
+  }
+
+  /// Advance strictly past `now` by `gap`, clamped to `ceiling`, or fall back
+  /// to `ceiling` on coarse clocks where `now + gap == now`. Returns `None`
+  /// when `now >= ceiling` so a fixed-instant drain loop can never spin.
+  pub(super) fn next_strict_deadline<I: Instant>(
+    now: I,
+    gap: Duration,
+    ceiling: I,
+  ) -> Option<I> {
+    if now >= ceiling {
+      return None;
+    }
+    match now.checked_add_duration(gap) {
+      Some(t) if t > now => Some(t.min(ceiling)),
+      _ => Some(ceiling),
+    }
+  }
+
   /// Multicast records confirmed by one [`Service::note_transmit_outcome`]
   /// call together with each family's acceptance timestamp (`[v4, v6]`).
   pub(crate) struct ConfirmedMulticast<I> {
@@ -549,15 +578,16 @@ cfg_heap! {
   /// `handle_timeout`. `response_deadline.is_some()` replaces the old
   /// `response_pending` + `response_deadline_active` flags.
   response_deadline: Option<I>,
-  /// Deadline (`now + 900 ms`) bounding RFC 6762 §10.1 goodbye-rescue retries
-  /// when another route on this endpoint transmitted a TTL=0 goodbye on the
-  /// opposite transport family for a record this live service advertises.
-  /// While `Some`, the next multicast response bypasses §7.1 known-answer
-  /// suppression and retries on transient `NoneDelivered` until `rescue_until`.
-  rescue_until: Option<I>,
-  /// Whether the currently stamped `AwaitingConfirm::Response` is an active
-  /// RFC 6762 §10.1 goodbye-rescue multicast response.
-  rescue_in_flight: bool,
+  /// Per-record, per-family timestamps of the most recent confirmed multicast
+  /// transmissions, used for RFC 6762 §10.1 TTL freshness checks and RFC 6762
+  /// §6 1-second multicast pacing on goodbye rescues.
+  mcast_freshness: MulticastFreshness<I>,
+  /// Targeted RFC 6762 §10.1 goodbye rescue waiting to be emitted.
+  pending_rescue: Option<PendingRescue<I>>,
+  /// Per-family minimum gap stamped on the currently in-flight rescue
+  /// `AwaitingConfirm::Response`, or `None` when the in-flight transmit is not
+  /// a goodbye rescue.
+  rescue_in_flight: Option<Duration>,
   probe_count: u8,
   announce_count: u8,
   rename_attempt: u32,
@@ -940,8 +970,9 @@ where
       stats: None,
       lifecycle_deadline,
       response_deadline: None,
-      rescue_until: None,
-      rescue_in_flight: false,
+      mcast_freshness: MulticastFreshness::default(),
+      pending_rescue: None,
+      rescue_in_flight: None,
       probe_count: 0,
       announce_count: 0,
       rename_attempt: 0,
@@ -1217,47 +1248,170 @@ where
       .zip(self.goodbye.all.aaaa_on.iter().copied())
   }
 
-  /// Records confirmed-emitted on multicast for `family` under the current
-  /// instance name.
+  /// Whether this service currently has a pending goodbye rescue queued.
   #[inline]
-  pub(crate) fn multicast_emitted_on(
-    &self,
-    family: crate::transmit::Family,
-  ) -> respond::EmittedRecords {
-    self.goodbye.multicast.project(family)
+  pub(crate) fn has_pending_rescue(&self) -> bool {
+    self.pending_rescue.is_some()
   }
 
-  /// Schedule an unfiltered multicast rescue reassertion within RFC 6762
-  /// §10.1's 1-second goodbye rescue window when another route on this endpoint
-  /// sends a TTL=0 goodbye on one transport family for a record this live
-  /// service actively advertises on the other transport family.
+  /// Whether this service's multicast PTR emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_ptr(&self, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_ptr(now, ttl)
+  }
+
+  /// Whether this service's multicast SRV emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_srv(&self, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_srv(now, ttl)
+  }
+
+  /// Whether this service's multicast TXT emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_txt(&self, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_txt(now, ttl)
+  }
+
+  /// Whether this service's multicast NSEC emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_nsec(&self, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_nsec(now, ttl)
+  }
+
+  /// Whether this service's multicast subtype PTR emission for `sub` is still
+  /// unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_subtype(&self, sub: &crate::Name, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self
+      .mcast_freshness
+      .unexpired_subtype(self.records.subtype_names(), sub, now, ttl)
+  }
+
+  /// Whether this service's multicast host A emission for `ip` is still
+  /// unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_a(&self, ip: core::net::Ipv4Addr, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_a(ip, now, ttl)
+  }
+
+  /// Whether this service's multicast host AAAA emission for `ip` is still
+  /// unexpired at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_aaaa(&self, ip: core::net::Ipv6Addr, now: I) -> bool {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_aaaa(ip, now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service has unexpired multicast
+  /// exposure for any record listed in `need` at `now`.
+  #[inline]
+  pub(crate) fn has_unexpired_multicast_for_need(&self, need: &RescueRecords, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    let [t4, t6] = self.mcast_freshness.last_sent_for_need(need);
+    let fresh = |ts: Option<I>| {
+      ts.is_some_and(|at| {
+        now
+          .checked_duration_since(at)
+          .is_some_and(|age| age < ttl)
+      })
+    };
+    [fresh(t4), fresh(t6)]
+  }
+
+  /// Schedule a targeted, RFC 6762 §6-paced multicast rescue reassertion for
+  /// `need` within RFC 6762 §10.1's 1-second goodbye rescue window.
   ///
-  /// A dual-stack peer sharing one cache across IPv4 and IPv6 clamps
-  /// exact-matching entries to 1 second on TTL=0 regardless of transport;
-  /// reasserting within 20–120 ms refreshes shared-cache peers before expiry
-  /// and synchronizes the other transport when it is reachable.
-  pub(crate) fn schedule_goodbye_rescue(&mut self, now: I) {
-    if !matches!(
-      self.state,
-      ServiceState::Announcing(_) | ServiceState::Established
-    ) {
+  /// `must_deliver_on` marks any transport family `[v4, v6]` where a same-family
+  /// goodbye raced with an unexpired multicast emission on that family, so a
+  /// rescue delivered only on the opposite family while that family was
+  /// `GateShut` still follows up once the family's 1-second gap elapses.
+  ///
+  /// Only the specific affected records in `need` are emitted, coalesced across
+  /// repeated goodbye rounds and paced against each record's last confirmed
+  /// multicast emission so consecutive multicasts obey RFC 6762 §6's 1-second
+  /// per-interface floor while rescuing dual-stack shared-cache peers before
+  /// the 1-second clamp expires.
+  pub(crate) fn schedule_goodbye_rescue(
+    &mut self,
+    now: I,
+    need: RescueRecords,
+    must_deliver_on: [bool; 2],
+  ) {
+    if need.is_empty()
+      || !matches!(
+        self.state,
+        ServiceState::Announcing(_) | ServiceState::Established
+      )
+    {
       return;
     }
+    let (mut records, prev_must, existing_due, existing_until) = match self.pending_rescue.take() {
+      Some(prev) => (
+        prev.records,
+        prev.must_deliver_on,
+        Some(prev.due),
+        Some(prev.until),
+      ),
+      None => (RescueRecords::default(), [false, false], None, None),
+    };
+    records.merge(need);
+    let [pm4, pm6] = prev_must;
+    let [nm4, nm6] = must_deliver_on;
+    let merged_must = [pm4 || nm4, pm6 || nm6];
+
     use rand_core::Rng as _;
     let jitter_ms = 20u32.saturating_add(self.rng.next_u32() % 101); // [20, 120]
-    let deadline = now
-      .checked_add_duration(core::time::Duration::from_millis(u64::from(jitter_ms)))
+    let jittered = now
+      .checked_add_duration(Duration::from_millis(u64::from(jitter_ms)))
       .unwrap_or(now);
-    let until = now
-      .checked_add_duration(core::time::Duration::from_millis(900))
+    let clamp_margin = now
+      .checked_add_duration(Duration::from_millis(950))
       .unwrap_or(now);
-    self.rescue_until = Some(match self.rescue_until {
-      Some(existing) if existing >= until => existing,
+    let [last_v4, last_v6] = self.mcast_freshness.last_sent_for_need(&records);
+    let floor_v4 = last_v4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+    let floor_v6 = last_v6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+    let max_floor = match (floor_v4, floor_v6) {
+      (Some(a), Some(b)) => Some(a.max(b)),
+      (a, b) => a.or(b),
+    };
+    let min_floor = match (floor_v4, floor_v6) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      _ => None,
+    };
+    let due = match max_floor {
+      None => jittered,
+      Some(f) if f <= jittered => jittered,
+      Some(f) if f <= clamp_margin => f,
+      Some(_) => match min_floor {
+        Some(earliest) if earliest > jittered => earliest,
+        _ => jittered,
+      },
+    };
+    let merged_due = match existing_due {
+      Some(prev) if prev <= due && max_floor.is_none_or(|f| prev >= f) => prev,
+      _ => due,
+    };
+    let base_until = clamp_margin;
+    let until = match max_floor {
+      Some(f) => base_until.max(f),
+      None => base_until,
+    }
+    .max(merged_due);
+    let merged_until = match existing_until {
+      Some(prev) if prev >= until => prev,
       _ => until,
-    });
-    self.response_deadline = Some(match self.response_deadline {
-      Some(existing) if existing <= deadline => existing,
-      _ => deadline,
+    };
+    self.pending_rescue = Some(PendingRescue {
+      records,
+      must_deliver_on: merged_must,
+      due: merged_due,
+      until: merged_until,
     });
   }
   /// Returns the next deadline at which `handle_timeout` should be called.
@@ -1311,6 +1465,7 @@ where
       self.lifecycle_deadline,
       self.response_deadline,
       self.meta_response_deadline,
+      self.pending_rescue.as_ref().map(|r| r.due),
     ]
     .into_iter()
     .flatten()
@@ -1551,8 +1706,8 @@ where
     self.meta_response_deadline = None;
     self.meta_questioner_srcs.clear();
     self.meta_known_answered = None;
-    self.rescue_until = None;
-    self.rescue_in_flight = false;
+    self.pending_rescue = None;
+    self.rescue_in_flight = None;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -1572,6 +1727,7 @@ where
   /// name's.
   fn reset_advertised_name_state(&mut self) {
     self.goodbye.reset_instance();
+    self.mcast_freshness.reset_instance();
     // The NEW name has announced nothing, so it cannot yet supersede the old
     // name's in-flight goodbye — the reclaim-cancel gate must re-earn its `true`.
     self.fully_announced = false;
@@ -2701,6 +2857,7 @@ where
             self.pending_transmits = [None, None];
             self.response_deadline = None;
             self.goodbye.reset_instance();
+            self.mcast_freshness.reset_instance();
             self.fully_announced = false;
             self.partial_announce_streak = 0;
             self.clear_response_cycle_state();
@@ -3098,7 +3255,7 @@ where
           // goodbye ownership — but still counts responses_tx on delivery.
           // Legacy replies are not KAS-filtered, so the partial-suppression
           // count is always 0.
-          self.rescue_in_flight = false;
+          self.rescue_in_flight = None;
           self.awaiting_confirm = match emitted {
             // §6.7 LEGACY UNICAST: one resolver's ephemeral port, never the
             // group — so these bytes can produce no multicast echo, and the
@@ -3126,6 +3283,70 @@ where
           let _ = self.pending_legacy.remove(0);
           // Fall through to the normal (announce/probe/response) queue.
         }
+      }
+    }
+    // Targeted RFC 6762 §10.1 goodbye rescue reassertion: drained once due
+    // (independent of the query-response queue and KAS cycle) unless a
+    // conflict classification is waiting to be adjudicated.
+    if !self.conflict_classified_unresolved()
+      && let Some(ref rescue) = self.pending_rescue
+      && now >= rescue.due
+    {
+      if rescue.records.is_empty() {
+        self.pending_rescue = None;
+      } else {
+        let (n, emitted) = respond::write_rescue(
+          &self.records,
+          buf,
+          rescue.records.ptr,
+          rescue.records.srv,
+          rescue.records.txt,
+          &rescue.records.subtypes,
+          &rescue.records.a,
+          &rescue.records.aaaa,
+          rescue.records.nsec,
+        )
+        .map_err(|_| {
+          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+            buf.len(),
+            buf.len(),
+          ))
+        })?;
+        // Pace rescue datagrams against RFC 6762 §6's 1-second per-interface
+        // floor. A compact NSEC-only follow-up after NSEC rolled back from a
+        // positive rescue carries no record from the positive datagram, so it
+        // uses a zero driver gap whenever NSEC itself was not multicast within
+        // the last second.
+        let min_gap = if rescue.records.is_nsec_only() {
+          let [n4, n6] = self.mcast_freshness.last_sent_for_need(&rescue.records);
+          let recent = |ts: Option<I>| {
+            ts.is_some_and(|at| {
+              now
+                .checked_duration_since(at)
+                .is_none_or(|age| age < Duration::from_secs(1))
+            })
+          };
+          if recent(n4) || recent(n6) {
+            Duration::from_secs(1)
+          } else {
+            Duration::ZERO
+          }
+        } else {
+          Duration::from_secs(1)
+        };
+        self.rescue_in_flight = Some(min_gap);
+        self.awaiting_confirm = Some(AwaitingConfirm::Response(
+          emitted,
+          0,
+          SendClass::Multicast,
+        ));
+        return Ok(Some(Transmit::new(
+          respond::multicast_dst(),
+          None,
+          n,
+          TransmitObligation::OneShot,
+          min_gap,
+        )));
       }
     }
     // PEEK without removing — if encoding fails the kind stays in the queue so
@@ -3245,10 +3466,7 @@ where
         // The cost is sending a few extra records the single hinter
         // already had; the gain is closing the cross-source DoS
         // path where peer B's hint suppresses peer A's answer.
-        // Bypass §7.1 known-answer suppression when an RFC 6762 §10.1 goodbye
-        // rescue is active so no stale peer hint can withhold the reassertion.
-        let is_rescue = self.rescue_until.is_some();
-        let single_questioner = !is_rescue && self.questioner_srcs.len() <= 1;
+        let single_questioner = self.questioner_srcs.len() <= 1;
         let hints = self.kas_hints;
         let (encoded, emitted) =
           respond::write_announce_filtered(&self.records, buf, |rtype, rdata| {
@@ -3321,7 +3539,7 @@ where
     // commit token the driver resolves via `note_transmit_outcome` — the SOLE
     // place probe/announce progression AND goodbye-ownership latching happen,
     // and only on a confirmed send.
-    self.rescue_in_flight = false;
+    self.rescue_in_flight = None;
     self.awaiting_confirm = match kind {
       Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
       Some(PendingTransmitKind::Announcement) => {
@@ -3374,7 +3592,6 @@ where
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.
-        self.rescue_in_flight = self.rescue_until.is_some();
         Some(AwaitingConfirm::Response(
           resp_emitted,
           partial_suppressed,

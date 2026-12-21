@@ -1673,6 +1673,113 @@ where
   Ok((n, emitted))
 }
 
+/// Write a targeted RFC 6762 §10.1 goodbye-rescue response carrying ONLY the
+/// requested records at their full authoritative TTL.
+///
+/// Positive records are written first; if `include_nsec` is set alongside
+/// positive records, the trailing NSEC uses a best-effort checkpoint so a tight
+/// buffer still delivers the positive records and reports `emitted.nsec ==
+/// false` for a compact standalone NSEC follow-up. When ONLY `include_nsec` is
+/// requested, encoding failure surfaces `EncodeError::BufferTooSmall`.
+// Internal rescue encoder mirroring `write_goodbye`'s independent per-record selection flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_rescue(
+  records: &ServiceRecords,
+  out: &mut [u8],
+  include_ptr: bool,
+  include_srv: bool,
+  include_txt: bool,
+  subtypes: &[crate::Name],
+  a_addrs: &[Ipv4Addr],
+  aaaa_addrs: &[Ipv6Addr],
+  include_nsec: bool,
+) -> Result<(usize, EmittedRecords), EncodeError> {
+  let header = Header::new().with_flags(
+    crate::wire::Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+  let mut emitted = EmittedRecords::default();
+  let ttl = records.ttl_secs();
+
+  if include_ptr {
+    b.push_ptr_answer(records.service_type(), ttl, records.instance())?;
+    emitted.ptr = true;
+  }
+  if !subtypes.is_empty() {
+    let mut written: std::vec::Vec<crate::Name> = std::vec::Vec::new();
+    for sub in subtypes {
+      if written.iter().any(|seen| seen.same_owner(sub)) {
+        continue;
+      }
+      b.push_ptr_answer(sub, ttl, records.instance())?;
+      written.push(sub.clone());
+    }
+    if !written.is_empty() {
+      emitted.subtypes = EmittedSubtypes::Subset(written);
+    }
+  }
+  if include_srv {
+    b.push_srv_answer(
+      records.instance(),
+      ttl,
+      records.priority(),
+      records.weight(),
+      records.port(),
+      records.host(),
+      true,
+    )?;
+    emitted.srv = true;
+  }
+  if include_txt {
+    b.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)?;
+    emitted.txt = true;
+  }
+  if !a_addrs.is_empty() {
+    // Only set RFC 6762 §10.2 cache-flush when emitting the complete configured
+    // A RRset; a partial host-address rescue clears cache-flush so surviving
+    // sibling addresses on the same host are never evicted.
+    let flush_a = records
+      .a_addrs_slice()
+      .iter()
+      .all(|ip| a_addrs.contains(ip));
+    for a in a_addrs {
+      if emitted.a.contains(a) {
+        continue;
+      }
+      b.push_a_answer(records.host(), ttl, *a, flush_a)?;
+      emitted.a.push(*a);
+    }
+  }
+  if !aaaa_addrs.is_empty() {
+    let flush_aaaa = records
+      .aaaa_addrs_slice()
+      .iter()
+      .all(|ip| aaaa_addrs.contains(ip));
+    for a in aaaa_addrs {
+      if emitted.aaaa.contains(a) {
+        continue;
+      }
+      b.push_aaaa_answer(records.host(), ttl, *a, flush_aaaa)?;
+      emitted.aaaa.push(*a);
+    }
+  }
+  if include_nsec {
+    if emitted.has_positive() {
+      emitted.nsec = push_service_nsec(&mut b, records);
+    } else {
+      let (types, len) = instance_rrset_types_array(records);
+      let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+      b.push_nsec_additional(records.instance(), ttl, types, true)?;
+      emitted.nsec = true;
+    }
+  }
+
+  let n = b.finish()?;
+  Ok((n, emitted))
+}
+
 /// Multicast destination for outgoing service traffic (IPv4 group + port 5353).
 pub(crate) fn multicast_dst() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(MDNS_IPV4_GROUP), MDNS_PORT)

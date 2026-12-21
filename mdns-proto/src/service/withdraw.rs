@@ -376,6 +376,325 @@ pub(super) const fn any_family(mask: [bool; 2]) -> bool {
   v4 || v6
 }
 
+/// Records requiring an RFC 6762 §10.1 goodbye rescue reassertion on one live
+/// service.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RescueRecords {
+  pub(crate) ptr: bool,
+  pub(crate) srv: bool,
+  pub(crate) txt: bool,
+  pub(crate) subtypes: std::vec::Vec<crate::Name>,
+  pub(crate) a: std::vec::Vec<core::net::Ipv4Addr>,
+  pub(crate) aaaa: std::vec::Vec<core::net::Ipv6Addr>,
+  pub(crate) nsec: bool,
+}
+
+impl RescueRecords {
+  pub(crate) fn is_empty(&self) -> bool {
+    !self.ptr
+      && !self.srv
+      && !self.txt
+      && self.subtypes.is_empty()
+      && self.a.is_empty()
+      && self.aaaa.is_empty()
+      && !self.nsec
+  }
+
+  pub(crate) fn is_nsec_only(&self) -> bool {
+    self.nsec
+      && !self.ptr
+      && !self.srv
+      && !self.txt
+      && self.subtypes.is_empty()
+      && self.a.is_empty()
+      && self.aaaa.is_empty()
+  }
+
+  pub(crate) fn merge(&mut self, other: Self) {
+    self.ptr |= other.ptr;
+    self.srv |= other.srv;
+    self.txt |= other.txt;
+    self.nsec |= other.nsec;
+    for sub in other.subtypes {
+      if !self.subtypes.iter().any(|s| s.same_owner(&sub)) {
+        self.subtypes.push(sub);
+      }
+    }
+    for ip in other.a {
+      if !self.a.contains(&ip) {
+        self.a.push(ip);
+      }
+    }
+    for ip in other.aaaa {
+      if !self.aaaa.contains(&ip) {
+        self.aaaa.push(ip);
+      }
+    }
+  }
+
+  /// Remove every record present in `emitted` from this rescue obligation,
+  /// returning whether at least one pending record was satisfied.
+  pub(crate) fn subtract_emitted(
+    &mut self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+  ) -> bool {
+    let mut shrank = false;
+    if emitted.ptr() && self.ptr {
+      self.ptr = false;
+      shrank = true;
+    }
+    if emitted.srv() && self.srv {
+      self.srv = false;
+      shrank = true;
+    }
+    if emitted.txt() && self.txt {
+      self.txt = false;
+      shrank = true;
+    }
+    if emitted.nsec() && self.nsec {
+      self.nsec = false;
+      shrank = true;
+    }
+    let before_sub = self.subtypes.len();
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => {
+        let configured = records.subtype_names();
+        self
+          .subtypes
+          .retain(|s| !configured.iter().any(|c| c.same_owner(s)));
+      }
+      respond::EmittedSubtypes::Subset(names) => {
+        self
+          .subtypes
+          .retain(|s| !names.iter().any(|e| e.same_owner(s)));
+      }
+    }
+    if self.subtypes.len() < before_sub {
+      shrank = true;
+    }
+    let before_a = self.a.len();
+    self.a.retain(|ip| !emitted.a_slice().contains(ip));
+    if self.a.len() < before_a {
+      shrank = true;
+    }
+    let before_aaaa = self.aaaa.len();
+    self.aaaa.retain(|ip| !emitted.aaaa_slice().contains(ip));
+    if self.aaaa.len() < before_aaaa {
+      shrank = true;
+    }
+    shrank
+  }
+}
+
+/// Per-family `[v4, v6]` timestamps of the most recent confirmed multicast
+/// emission for each record, used for RFC 6762 §10.1 rescue eligibility (TTL
+/// freshness) and RFC 6762 §6 per-record 1-second multicast pacing.
+#[derive(Debug, Clone)]
+pub(super) struct MulticastFreshness<I> {
+  ptr: [Option<I>; 2],
+  srv: [Option<I>; 2],
+  txt: [Option<I>; 2],
+  nsec: [Option<I>; 2],
+  subtypes_all: [Option<I>; 2],
+  subtypes_each: std::vec::Vec<(crate::Name, [Option<I>; 2])>,
+  a: std::vec::Vec<(core::net::Ipv4Addr, [Option<I>; 2])>,
+  aaaa: std::vec::Vec<(core::net::Ipv6Addr, [Option<I>; 2])>,
+}
+
+impl<I> Default for MulticastFreshness<I> {
+  fn default() -> Self {
+    Self {
+      ptr: [None, None],
+      srv: [None, None],
+      txt: [None, None],
+      nsec: [None, None],
+      subtypes_all: [None, None],
+      subtypes_each: std::vec::Vec::new(),
+      a: std::vec::Vec::new(),
+      aaaa: std::vec::Vec::new(),
+    }
+  }
+}
+
+fn max_instant_opt<I: Instant>(slot: &mut Option<I>, candidate: Option<I>) {
+  if let Some(c) = candidate {
+    *slot = Some(match *slot {
+      Some(prev) if prev >= c => prev,
+      _ => c,
+    });
+  }
+}
+
+fn merge_family_times<I: Instant>(dst: &mut [Option<I>; 2], src: [Option<I>; 2]) {
+  let [d4, d6] = dst;
+  let [s4, s6] = src;
+  max_instant_opt(d4, s4);
+  max_instant_opt(d6, s6);
+}
+
+fn any_unexpired<I: Instant>(times: [Option<I>; 2], now: I, ttl: Duration) -> bool {
+  let [t4, t6] = times;
+  let fresh = |ts: Option<I>| {
+    ts.is_some_and(|at| {
+      now
+        .checked_duration_since(at)
+        .is_some_and(|age| age < ttl)
+    })
+  };
+  fresh(t4) || fresh(t6)
+}
+
+impl<I: Instant> MulticastFreshness<I> {
+  pub(super) fn reset_instance(&mut self) {
+    self.ptr = [None, None];
+    self.srv = [None, None];
+    self.txt = [None, None];
+    self.nsec = [None, None];
+    self.subtypes_all = [None, None];
+    self.subtypes_each.clear();
+  }
+
+  pub(super) fn record(&mut self, emitted: &respond::EmittedRecords, accepted_at: [Option<I>; 2]) {
+    if emitted.ptr() {
+      merge_family_times(&mut self.ptr, accepted_at);
+    }
+    if emitted.srv() {
+      merge_family_times(&mut self.srv, accepted_at);
+    }
+    if emitted.txt() {
+      merge_family_times(&mut self.txt, accepted_at);
+    }
+    if emitted.nsec() {
+      merge_family_times(&mut self.nsec, accepted_at);
+    }
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => merge_family_times(&mut self.subtypes_all, accepted_at),
+      respond::EmittedSubtypes::Subset(names) => {
+        for name in names {
+          if let Some((_, slot)) = self
+            .subtypes_each
+            .iter_mut()
+            .find(|(n, _)| n.same_owner(name))
+          {
+            merge_family_times(slot, accepted_at);
+          } else {
+            self.subtypes_each.push((name.clone(), accepted_at));
+          }
+        }
+      }
+    }
+    self.record_host(emitted, accepted_at);
+  }
+
+  pub(super) fn record_host(
+    &mut self,
+    emitted: &respond::EmittedRecords,
+    accepted_at: [Option<I>; 2],
+  ) {
+    for ip in emitted.a_slice() {
+      if let Some((_, slot)) = self.a.iter_mut().find(|(x, _)| x == ip) {
+        merge_family_times(slot, accepted_at);
+      } else {
+        self.a.push((*ip, accepted_at));
+      }
+    }
+    for ip in emitted.aaaa_slice() {
+      if let Some((_, slot)) = self.aaaa.iter_mut().find(|(x, _)| x == ip) {
+        merge_family_times(slot, accepted_at);
+      } else {
+        self.aaaa.push((*ip, accepted_at));
+      }
+    }
+  }
+
+  pub(super) fn unexpired_ptr(&self, now: I, ttl: Duration) -> bool {
+    any_unexpired(self.ptr, now, ttl)
+  }
+
+  pub(super) fn unexpired_srv(&self, now: I, ttl: Duration) -> bool {
+    any_unexpired(self.srv, now, ttl)
+  }
+
+  pub(super) fn unexpired_txt(&self, now: I, ttl: Duration) -> bool {
+    any_unexpired(self.txt, now, ttl)
+  }
+
+  pub(super) fn unexpired_nsec(&self, now: I, ttl: Duration) -> bool {
+    any_unexpired(self.nsec, now, ttl)
+  }
+
+  pub(super) fn unexpired_subtype(
+    &self,
+    configured: &[crate::Name],
+    sub: &crate::Name,
+    now: I,
+    ttl: Duration,
+  ) -> bool {
+    if !configured.iter().any(|c| c.same_owner(sub)) {
+      return false;
+    }
+    let mut times = self.subtypes_all;
+    if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+      merge_family_times(&mut times, *each);
+    }
+    any_unexpired(times, now, ttl)
+  }
+
+  pub(super) fn unexpired_a(&self, ip: core::net::Ipv4Addr, now: I, ttl: Duration) -> bool {
+    self
+      .a
+      .iter()
+      .find(|(x, _)| *x == ip)
+      .is_some_and(|(_, times)| any_unexpired(*times, now, ttl))
+  }
+
+  pub(super) fn unexpired_aaaa(&self, ip: core::net::Ipv6Addr, now: I, ttl: Duration) -> bool {
+    self
+      .aaaa
+      .iter()
+      .find(|(x, _)| *x == ip)
+      .is_some_and(|(_, times)| any_unexpired(*times, now, ttl))
+  }
+
+  /// Latest confirmed multicast timestamp on `[v4, v6]` across ONLY the
+  /// specific records currently listed in `need`.
+  pub(super) fn last_sent_for_need(&self, need: &RescueRecords) -> [Option<I>; 2] {
+    let mut latest = [None, None];
+    if need.ptr {
+      merge_family_times(&mut latest, self.ptr);
+    }
+    if need.srv {
+      merge_family_times(&mut latest, self.srv);
+    }
+    if need.txt {
+      merge_family_times(&mut latest, self.txt);
+    }
+    if need.nsec {
+      merge_family_times(&mut latest, self.nsec);
+    }
+    for sub in &need.subtypes {
+      merge_family_times(&mut latest, self.subtypes_all);
+      if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+        merge_family_times(&mut latest, *each);
+      }
+    }
+    for ip in &need.a {
+      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    for ip in &need.aaaa {
+      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    latest
+  }
+}
+
 /// Split one message's INSTANCE-only report into the `[v4, v6]` exposure pair,
 /// crediting each family only with what it actually accepted.
 ///

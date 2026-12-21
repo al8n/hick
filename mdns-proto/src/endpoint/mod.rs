@@ -436,8 +436,35 @@ cfg_heap! {
     /// held name is rejected by BOTH reuse paths — `try_register_service` and a
     /// rename's own name search — and is never cancelled by
     /// [`Endpoint::note_service_transmit_outcome`], so the dead service's
-    /// goodbye always drains before the name can be claimed again.
+    /// the dead service's goodbye always drains before the name can be claimed
+    /// again.
     holds_name: bool,
+  }
+
+  /// Which lane of a [`WithdrawalItem`] is being scheduled or confirmed.
+  #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+  enum WithdrawalLane {
+    Primary,
+    NsecOnly,
+  }
+
+  /// Immutable snapshot of one encoded withdrawal datagram produced by
+  /// [`Endpoint::poll_withdrawal_transmit`], kept until
+  /// [`Endpoint::note_withdrawal_result`] consumes it.
+  ///
+  /// Preserves the exact encoded records and offered family mask even if an
+  /// intervening [`Endpoint::note_service_transmit_outcome`] reclaims or removes
+  /// the underlying `WithdrawalItem` before the already-encoded goodbye reaches
+  /// the wire and is confirmed.
+  struct OutstandingWithdrawalOffer<I> {
+    route: Option<ServiceHandle>,
+    records: crate::records::ServiceRecords,
+    lane: WithdrawalLane,
+    offer: [bool; 2],
+    emitted: crate::service::EmittedRecords,
+    retracted_a: std::vec::Vec<Ipv4Addr>,
+    retracted_aaaa: std::vec::Vec<Ipv6Addr>,
+    ceiling_at: I,
   }
 }
 
@@ -794,6 +821,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// holds none, and a teardown mid-rename owes two items for one route.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   withdrawals: std::vec::Vec<(WithdrawalToken, WithdrawalItem<I>)>,
+  /// Immutable snapshots of withdrawal datagrams produced by
+  /// `poll_withdrawal_transmit` and not yet confirmed by
+  /// `note_withdrawal_result`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  outstanding_withdrawal_offers: std::vec::Vec<(WithdrawalToken, OutstandingWithdrawalOffer<I>)>,
   /// Monotonic source of [`WithdrawalToken`] values. Incremented on every item
   /// insert and NEVER reused, so a token names exactly the item it was minted for
   /// (or nothing, once that item drained) — there is no ABA on the poll/note key.
@@ -876,6 +908,8 @@ where
       flushed: receive::FlushTracker::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       withdrawals: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      outstanding_withdrawal_offers: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       next_withdrawal_token: 0,
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

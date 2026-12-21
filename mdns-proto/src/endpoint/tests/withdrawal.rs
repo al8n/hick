@@ -5292,6 +5292,9 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   e.note_service_delivery(h, now, TransmitDelivery::V6_ONLY);
   assert!(!e.service(h).unwrap().has_fully_announced().get());
 
+  // Advance to the next withdrawal schedule tick so both families are due again
+  // (the rescue response may fire earlier than `WITHDRAWAL_INTERVAL`).
+  now = e.next_withdrawal_deadline().unwrap_or(now).max(now);
   let tx_both = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   assert!(tx_both.debt().v4_owed() && tx_both.debt().v6_owed());
   let r_both = MessageReader::try_parse(&buf[..tx_both.len()]).unwrap();
@@ -5883,6 +5886,10 @@ fn cross_family_sibling_goodbye_schedules_rescue_preserving_dual_stack_peer_cach
     }
   }
   assert!(matches!(svc_state(&e, hb), crate::ServiceState::Established));
+  // Advance past §6's 1-second spacing window so B is idle in Established.
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
   assert!(
     peer.cache.contains(&host, ResourceType::A, ResourceClass::In),
     "precondition: dual-stack peer holds B's live host A record"
@@ -5983,7 +5990,22 @@ fn cross_family_sibling_goodbye_schedules_rescue_preserving_dual_stack_peer_cach
   let tx_rescue = e
     .poll_service_transmit(hb, now, &mut buf)
     .unwrap()
-    .expect("rescue retry must emit unfiltered response");
+    .expect("rescue retry must emit targeted host A response");
+  assert_eq!(
+    tx_rescue.min_family_gap(),
+    core::time::Duration::from_secs(1),
+    "positive goodbye rescue must carry RFC 6762 §6's 1-second minimum gap"
+  );
+  let r_rescue = MessageReader::try_parse(&buf[..tx_rescue.size()]).unwrap();
+  assert!(
+    r_rescue.answers().all(|rr| rr.rtype() == ResourceType::A),
+    "sibling host-address rescue must emit ONLY the affected A record, not unrelated PTR/SRV/TXT"
+  );
+  assert_eq!(
+    r_rescue.additional().count(),
+    0,
+    "sibling host-address rescue must not emit unrelated NSEC"
+  );
   let _ = peer
     .handle(
       now,
@@ -6133,5 +6155,724 @@ fn cross_family_detached_goodbye_schedules_rescue_for_partial_replacement() {
   assert!(peer.cache.contains(&inst, ResourceType::Srv, ResourceClass::In));
   assert!(peer.cache.contains(&inst, ResourceType::Txt, ResourceClass::In));
   assert!(peer.cache.contains(&inst, ResourceType::Nsec, ResourceClass::In));
+}
+
+/// Regression: when a rescue response fits all positive records into a tight
+/// buffer while rolling back the trailing NSEC, delivery of the positives must
+/// NOT clear the NSEC rescue obligation; the service must immediately follow up
+/// with a compact standalone NSEC rescue within the rescue window.
+#[test]
+fn rescue_tight_buffer_follows_up_with_compact_standalone_nsec() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::ResourceClass,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut peer = build_endpoint();
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("TightNsec._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("tn.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_txt_segment(std::vec![b'z'; 220]);
+
+  let mut measure = [0u8; 1500];
+  let (pos_len, _) = crate::service::respond::write_rescue(
+    &recs,
+    &mut measure,
+    true,
+    true,
+    true,
+    &[],
+    &[],
+    &[],
+    false,
+  )
+  .unwrap();
+  let (full_len, _) = crate::service::respond::write_rescue(
+    &recs,
+    &mut measure,
+    true,
+    true,
+    true,
+    &[],
+    &[],
+    &[],
+    true,
+  )
+  .unwrap();
+  assert!(pos_len < full_len);
+
+  let both = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [both.clone(), both]),
+    now,
+    false,
+  );
+  let repl = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // Drive replacement to Established on IPv6 ONLY (so IPv4 detached debt stays
+  // owed and `lifecycle_deadline` is ~96 s away; dual-stack peer caches
+  // PTR/SRV/TXT/NSEC).
+  let mut big = std::vec![0u8; 4096];
+  for _ in 0..10 {
+    if matches!(svc_state(&e, repl), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(repl).unwrap_or(now).max(now);
+    e.handle_service_timeout(repl, now).unwrap();
+    while let Ok(Some(tx_ann)) = e.poll_service_transmit(repl, now, &mut big) {
+      let _ = peer
+        .handle(
+          now,
+          Received::new(peer_src_v6, &big[..tx_ann.size()], Provenance::NotFromUs),
+        )
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        repl,
+        now,
+        FamilyAttempt::NoSocket,
+        FamilyAttempt::Accepted { at: now },
+      );
+    }
+  }
+  assert!(matches!(svc_state(&e, repl), crate::ServiceState::Established));
+
+  // Advance 2 seconds (past §6's 1-second floor). Predecessor sends IPv4 goodbye.
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  let tx_gb = e.poll_withdrawal_transmit(now, &mut big).unwrap();
+  assert!(tx_gb.debt().v4_owed() && !tx_gb.debt().v6_owed());
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &big[..tx_gb.len()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Rescue #1 into `tight` (fits positives only; NSEC rolls back).
+  now = e.poll_service_timeout(repl).unwrap().max(now);
+  let mut tight = std::vec![0u8; pos_len];
+  let tx_pos = e
+    .poll_service_transmit(repl, now, &mut tight)
+    .unwrap()
+    .expect("positives must emit into tight buffer");
+  let r_pos = MessageReader::try_parse(&tight[..tx_pos.size()]).unwrap();
+  assert_eq!(r_pos.answers().count(), 3);
+  assert_eq!(r_pos.additional().count(), 0);
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v6, &tight[..tx_pos.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_service_delivery(repl, now, TransmitDelivery::V6_ONLY);
+
+  // NSEC rescue obligation MUST survive and immediately emit a compact
+  // standalone NSEC follow-up fitting in `tight` with zero driver gap.
+  assert!(
+    e.poll_service_timeout(repl).is_some_and(|d| d <= now),
+    "omitted NSEC must remain scheduled immediately for compact follow-up"
+  );
+  let tx_nsec = e
+    .poll_service_transmit(repl, now, &mut tight)
+    .unwrap()
+    .expect("compact standalone NSEC follow-up must fit in tight buffer");
+  assert_eq!(tx_nsec.min_family_gap(), core::time::Duration::ZERO);
+  let r_nsec = MessageReader::try_parse(&tight[..tx_nsec.size()]).unwrap();
+  assert_eq!(r_nsec.answers().count(), 0);
+  assert!(
+    r_nsec
+      .additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() > 0)
+  );
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v6, &tight[..tx_nsec.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_service_delivery(repl, now, TransmitDelivery::V6_ONLY);
+
+  // Advance past 1-second goodbye clamp: live NSEC survived in peer cache.
+  let after = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  peer.cache.sweep_expired(after);
+  assert!(peer.cache.contains(&inst, ResourceType::Nsec, ResourceClass::In));
+}
+
+/// Regression: if a replacement confirms on IPv4 BETWEEN `poll_withdrawal_transmit`
+/// and `note_withdrawal_result` (reclaiming and removing the detached item),
+/// confirming the already-encoded IPv4 goodbye must still schedule a rescue on
+/// the replacement, and if IPv4 is `GateShut` on the first rescue attempt while
+/// IPv6 delivers, IPv4 must still follow up once its 1-second §6 gap elapses.
+#[test]
+fn intervening_reclaim_between_poll_and_confirm_still_rescues_replacement() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::ResourceClass,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut v4_peer = build_endpoint();
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("RaceRepl._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("race.local.").unwrap();
+  let recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+
+  let v4_only = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [v4_only, EmittedRecords::default()]),
+    now,
+    false,
+  );
+  let repl = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // 1. Poll the detached IPv4 goodbye BEFORE the replacement confirms.
+  let mut gb_buf = std::vec![0u8; 1500];
+  let tx_gb = e.poll_withdrawal_transmit(now, &mut gb_buf).unwrap();
+  let gb_token = tx_gb.token();
+  let gb_len = tx_gb.len();
+
+  // 2. Intervening replacement confirms on IPv4, reclaiming and REMOVING the
+  // detached withdrawal item completely.
+  let mut buf = std::vec![0u8; 4096];
+  let repl_sent_at = now
+    .checked_add_duration(core::time::Duration::from_millis(5))
+    .unwrap();
+  now = repl_sent_at;
+  e.handle_service_timeout(repl, now).unwrap();
+  let tx_ann = e.poll_service_transmit(repl, now, &mut buf).unwrap().unwrap();
+  let _ = v4_peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &buf[..tx_ann.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    None,
+    "precondition: reclaim removed the detached item before goodbye confirm"
+  );
+
+  // 3. The already-encoded IPv4 goodbye now lands on the wire and is confirmed
+  // 10 ms later (clamping v4_peer to expire at `now + 1000 ms`).
+  now = now
+    .checked_add_duration(core::time::Duration::from_millis(10))
+    .unwrap();
+  let _ = v4_peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &gb_buf[..gb_len], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_withdrawal_result(
+    gb_token,
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+
+  // 4. Replacement schedules rescue. On the first attempt IPv4 is GateShut
+  // while IPv6 accepts -> `must_deliver_on[v4]` keeps IPv4 owed until
+  // `repl_sent_at + 1000 ms` (strictly before `now + 1000 ms` expiry!).
+  let first_due = e
+    .poll_service_timeout(repl)
+    .expect("intervening reclaim race must still schedule rescue");
+  assert!(e.poll_service_transmit(repl, first_due, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    first_due,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::Accepted { at: first_due },
+  );
+  let v4_due = e
+    .poll_service_timeout(repl)
+    .expect("GateShut on clobbered IPv4 family must schedule §6 floor follow-up");
+  let expected_floor = repl_sent_at
+    .checked_add_duration(core::time::Duration::from_secs(1))
+    .unwrap();
+  assert_eq!(v4_due, expected_floor);
+
+  // 5. At `expected_floor`, IPv4 delivers and rescues `v4_peer` before clamp!
+  let tx_v4_rescue = e
+    .poll_service_transmit(repl, v4_due, &mut buf)
+    .unwrap()
+    .expect("IPv4 rescue must emit at §6 floor");
+  let _ = v4_peer
+    .handle(
+      v4_due,
+      Received::new(
+        peer_src_v4,
+        &buf[..tx_v4_rescue.size()],
+        Provenance::NotFromUs,
+      ),
+    )
+    .unwrap();
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    v4_due,
+    FamilyAttempt::Accepted { at: v4_due },
+    FamilyAttempt::NoSocket,
+  );
+
+  let after = v4_due
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  v4_peer.cache.sweep_expired(after);
+  assert!(
+    v4_peer
+      .cache
+      .contains(&inst, ResourceType::Srv, ResourceClass::In),
+    "IPv4 peer must keep live replacement after same-family goodbye race"
+  );
+}
+
+/// Regression: repeated 250 ms cross-family goodbyes must pace rescue
+/// reassertions at least 1 second apart per RFC 6762 §6 (coalescing rounds 2
+/// and 3 into one rescue before the 1-second clamp expires) and pick at most
+/// one live sibling per shared host address.
+#[test]
+fn repeated_cross_family_goodbyes_pace_rescues_at_one_second_and_coalesce_siblings() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared-pace.local.").unwrap();
+  let ip = Ipv4Addr::new(10, 0, 0, 22);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("PaceA._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(ip);
+  let ha = e
+    .try_register_service(ServiceSpec::new(recs_a.clone()), now)
+    .unwrap();
+
+  let mut recs_b1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("PaceB1._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs_b1.add_a(ip);
+  let hb1 = e.try_register_service(ServiceSpec::new(recs_b1), now).unwrap();
+
+  let mut recs_b2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("PaceB2._ipp._tcp.local.").unwrap(),
+    host,
+    633,
+    120,
+  );
+  recs_b2.add_a(ip);
+  let hb2 = e.try_register_service(ServiceSpec::new(recs_b2), now).unwrap();
+
+  // Drive both B1 and B2 to Established on IPv6 ONLY, then advance 2 seconds past §6.
+  let mut buf = std::vec![0u8; 4096];
+  for h in [hb1, hb2] {
+    let mut t_h = now;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      t_h = e.poll_service_timeout(h).unwrap_or(t_h).max(t_h);
+      e.handle_service_timeout(h, t_h).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, t_h, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          t_h,
+          FamilyAttempt::NoSocket,
+          FamilyAttempt::Accepted { at: t_h },
+        );
+      }
+    }
+    assert!(matches!(svc_state(&e, h), crate::ServiceState::Established));
+    now = now.max(t_h);
+  }
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  // A withdraws IPv4-only (`ip` on v4).
+  let v4_exp = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    ha,
+    WithdrawalSnapshot::announced(recs_a, [v4_exp, EmittedRecords::default()]),
+    now,
+  );
+
+  // Round 1 at `t0`: exactly ONE sibling schedules a rescue.
+  let t0 = now;
+  let tx1 = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx1.token(),
+    t0,
+    FamilyAttempt::Accepted { at: t0 },
+    FamilyAttempt::NoSocket,
+  );
+  let r1_b1 = e.service(hb1).unwrap().has_pending_rescue();
+  let r1_b2 = e.service(hb2).unwrap().has_pending_rescue();
+  assert!(
+    r1_b1 ^ r1_b2,
+    "at most one live shared-host sibling may schedule a rescue for the shared address"
+  );
+  let rescuer = if r1_b1 { hb1 } else { hb2 };
+  let t_rescue1 = e.poll_service_timeout(rescuer).unwrap();
+  assert!(e.poll_service_transmit(rescuer, t_rescue1, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    rescuer,
+    t_rescue1,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::Accepted { at: t_rescue1 },
+  );
+
+  // Round 2 at `t0 + 250 ms`: rescue #2 must be paced >= 1 s after `t_rescue1`
+  // AND before Round 2's `t0 + 1250 ms` clamp expiry.
+  let t_r2 = t0
+    .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+    .unwrap();
+  let tx2 = e.poll_withdrawal_transmit(t_r2, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx2.token(),
+    t_r2,
+    FamilyAttempt::Accepted { at: t_r2 },
+    FamilyAttempt::NoSocket,
+  );
+  let t_rescue2 = e.poll_service_timeout(rescuer).unwrap();
+  assert!(
+    t_rescue2
+      .checked_duration_since(t_rescue1)
+      .is_some_and(|gap| gap >= core::time::Duration::from_secs(1)),
+    "consecutive rescues on the same transport must respect RFC 6762 §6's 1-second gap"
+  );
+  let r2_expiry = t_r2
+    .checked_add_duration(core::time::Duration::from_secs(1))
+    .unwrap();
+  assert!(
+    t_rescue2 < r2_expiry,
+    "paced rescue #2 must still land before Round 2's 1-second clamp expires"
+  );
+
+  // Round 3 at `t0 + 500 ms`: coalesces into the same `t_rescue2` without
+  // scheduling a second sibling or violating the 1-second gap.
+  let t_r3 = t_r2
+    .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+    .unwrap();
+  let tx3 = e.poll_withdrawal_transmit(t_r3, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx3.token(),
+    t_r3,
+    FamilyAttempt::Accepted { at: t_r3 },
+    FamilyAttempt::NoSocket,
+  );
+  let other = if rescuer == hb1 { hb2 } else { hb1 };
+  assert!(!e.service(other).unwrap().has_pending_rescue());
+  assert_eq!(e.poll_service_timeout(rescuer), Some(t_rescue2));
+}
+
+/// Regression: on a coarse 125 ms clock where `now + 100 ms == now` while
+/// `now + 950 ms > now`, an all-miss rescue must advance strictly past `now`
+/// (never spinning at a fixed `now`) and clear cleanly at `until`.
+#[test]
+fn coarse_clock_all_miss_rescue_advances_strictly_without_spinning() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+  use rand::SeedableRng;
+
+  #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+  struct Coarse125Ms(u64);
+
+  impl crate::Instant for Coarse125Ms {
+    fn checked_add_duration(self, dur: core::time::Duration) -> Option<Self> {
+      let ticks = u64::try_from(dur.as_millis()).ok()? / 125;
+      self.0.checked_add(ticks).map(Self)
+    }
+
+    fn checked_duration_since(self, earlier: Self) -> Option<core::time::Duration> {
+      self
+        .0
+        .checked_sub(earlier.0)
+        .and_then(|d| d.checked_mul(125))
+        .map(core::time::Duration::from_millis)
+    }
+  }
+
+  let mut e: CustomEndp<Coarse125Ms> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::from_seed([99u8; 32]),
+  );
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Coarse._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("coarse.local.").unwrap();
+  let recs = ServiceRecords::new(stype, inst, host, 631, 120);
+
+  let both = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [both.clone(), both]),
+    Coarse125Ms(0),
+    false,
+  );
+  let repl = e
+    .try_register_service(ServiceSpec::new(recs), Coarse125Ms(0))
+    .unwrap();
+
+  let mut buf = std::vec![0u8; 4096];
+  let mut t_est = Coarse125Ms(0);
+  for _ in 0..10 {
+    if matches!(
+      e.service(repl).unwrap().state(),
+      crate::ServiceState::Established
+    ) {
+      break;
+    }
+    t_est = e.poll_service_timeout(repl).unwrap_or(t_est).max(t_est);
+    e.handle_service_timeout(repl, t_est).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(repl, t_est, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        repl,
+        t_est,
+        FamilyAttempt::Accepted { at: t_est },
+        FamilyAttempt::NoSocket,
+      );
+    }
+  }
+  assert!(matches!(
+    e.service(repl).unwrap().state(),
+    crate::ServiceState::Established
+  ));
+
+  // Advance 16 ticks (2 seconds) past Established so §6's 1 s floor has elapsed.
+  let t = Coarse125Ms(t_est.0 + 16);
+  let tx_gb = e.poll_withdrawal_transmit(t, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    t,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: t },
+  );
+
+  let first_due = e.poll_service_timeout(repl).unwrap();
+  assert!(
+    e.poll_service_transmit(repl, first_due, &mut buf)
+      .unwrap()
+      .is_some()
+  );
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    first_due,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+  let retry_due = e
+    .poll_service_timeout(repl)
+    .expect("rescue retry should advance to rescue ceiling");
+  assert!(
+    retry_due > first_due,
+    "coarse clock all-miss retry must advance strictly past now"
+  );
+
+  // At `retry_due` (= `until`), a second all-miss clears the rescue cleanly.
+  assert!(
+    e.poll_service_transmit(repl, retry_due, &mut buf)
+      .unwrap()
+      .is_some()
+  );
+  let _ = e.note_service_transmit_outcome(
+    repl,
+    retry_due,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+  assert!(
+    !e.service(repl).unwrap().has_pending_rescue(),
+    "rescue must terminate cleanly at its ceiling without spinning"
+  );
+}
+
+/// Regression: under `with_re_announce(false)`, once a sibling's announced
+/// records have aged past their TTL, unregistering another same-host service
+/// must NOT schedule an unsolicited multicast rescue on the silent sibling.
+#[test]
+fn expired_non_announcing_sibling_stays_silent_on_cross_family_goodbye() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new()
+        .with_probe_unique_names(false)
+        .with_re_announce(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("silent.local.").unwrap();
+  let ip = Ipv4Addr::new(10, 0, 0, 33);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("SilentA._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    60,
+  );
+  recs_a.add_a(ip);
+  let ha = e
+    .try_register_service(ServiceSpec::new(recs_a.clone()), now)
+    .unwrap();
+
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("SilentB._ipp._tcp.local.").unwrap(),
+    host,
+    632,
+    60,
+  );
+  recs_b.add_a(ip);
+  let hb = e.try_register_service(ServiceSpec::new(recs_b), now).unwrap();
+
+  // Drive sibling B to complete startup on IPv6 ONLY under `re_announce(false)`.
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..40 {
+    if matches!(svc_state(&e, hb), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(hb).unwrap_or(now).max(now);
+    e.handle_service_timeout(hb, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(hb, now, &mut buf) {
+      let _ = e.note_service_transmit_outcome(
+        hb,
+        now,
+        FamilyAttempt::NoSocket,
+        FamilyAttempt::Accepted { at: now },
+      );
+    }
+  }
+  assert!(matches!(svc_state(&e, hb), crate::ServiceState::Established));
+  assert_eq!(
+    e.poll_service_timeout(hb),
+    None,
+    "precondition: non-announcing Established sibling is completely silent"
+  );
+
+  // Advance past B's 60-second TTL so peer caches have expired B's records.
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(65))
+    .unwrap();
+  let v4_exp = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip],
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    ha,
+    WithdrawalSnapshot::announced(recs_a, [v4_exp, EmittedRecords::default()]),
+    now,
+  );
+  let tx = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx.token(),
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+
+  assert!(
+    !e.service(hb).unwrap().has_pending_rescue(),
+    "expired non-announcing sibling must NOT schedule an unsolicited rescue"
+  );
+  assert_eq!(e.poll_service_timeout(hb), None);
+  assert!(e.poll_service_transmit(hb, now, &mut buf).unwrap().is_none());
 }
 
