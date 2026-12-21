@@ -8579,7 +8579,6 @@ fn response_spacing_uses_post_handoff_timestamp_not_pre_syscall_anchor() {
     )
   };
   let mut now = StdInstant::now();
-  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let host = Name::try_from_str("posthandoff.local.").unwrap();
   let ip = Ipv4Addr::new(10, 0, 0, 96);
@@ -8673,8 +8672,11 @@ fn response_spacing_uses_post_handoff_timestamp_not_pre_syscall_anchor() {
     FamilyAttempt::Accepted { at: t_pre },
   );
 
-  // Query both S1 and sibling S2 at `t_post + 50 ms`; at `t_pre + 1000 ms`
-  // (only 900 ms after handoff!), BOTH must still defer until `t_post + 1000 ms`!
+  // Query both S1 and sibling S2 on IPv6 (matching their IPv6-only transport)
+  // at `t_post + 50 ms`; at `t_pre + 1000 ms` (only 900 ms after handoff!),
+  // unrescued instance records may emit immediately while host A MUST stay
+  // deferred until `t_post + 1000 ms` on BOTH S1 and sibling S2!
+  let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
   let q_at = t_post
     .checked_add_duration(core::time::Duration::from_millis(50))
     .unwrap();
@@ -8695,28 +8697,46 @@ fn response_spacing_uses_post_handoff_timestamp_not_pre_syscall_anchor() {
     for _ in e
       .handle(
         q_at,
-        Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+        Received::new(peer_src_v6, &qbuf[..qlen], Provenance::NotFromUs),
       )
       .unwrap()
     {}
     e.handle_service_timeout(h, pre_floor).unwrap();
+    let tx_early = e
+      .poll_service_transmit(h, pre_floor, &mut buf)
+      .unwrap()
+      .expect("unrescued instance records emit immediately while host A defers");
+    let r_early = MessageReader::try_parse(&buf[..tx_early.size()]).unwrap();
     assert!(
-      e.poll_service_transmit(h, pre_floor, &mut buf)
-        .unwrap()
-        .is_none(),
-      "900 ms post-handoff must still defer under RFC 6762 §6"
+      r_early.answers().all(|rr| rr.rtype() != ResourceType::A),
+      "900 ms post-handoff must still withhold host A under RFC 6762 §6"
+    );
+    let _ = e.note_service_transmit_outcome(
+      h,
+      pre_floor,
+      FamilyAttempt::NoSocket,
+      FamilyAttempt::Accepted { at: pre_floor },
     );
     assert_eq!(
       e.poll_service_timeout(h),
       Some(post_floor),
-      "deferral floor must anchor at post-handoff timestamp + 1 s"
+      "host A deferral floor must anchor at post-handoff timestamp + 1 s"
     );
     e.handle_service_timeout(h, post_floor).unwrap();
+    let tx_post = e
+      .poll_service_transmit(h, post_floor, &mut buf)
+      .unwrap()
+      .expect("deferred host A must emit once post-handoff 1-second floor expires");
+    let r_post = MessageReader::try_parse(&buf[..tx_post.size()]).unwrap();
     assert!(
-      e.poll_service_transmit(h, post_floor, &mut buf)
-        .unwrap()
-        .is_some(),
-      "response must emit once post-handoff 1-second floor expires"
+      r_post.answers().any(|rr| rr.rtype() == ResourceType::A),
+      "post-floor follow-up must carry host A"
+    );
+    let _ = e.note_service_transmit_outcome(
+      h,
+      post_floor,
+      FamilyAttempt::NoSocket,
+      FamilyAttempt::Accepted { at: post_floor },
     );
   }
 }
