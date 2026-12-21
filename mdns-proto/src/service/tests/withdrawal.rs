@@ -582,12 +582,12 @@ fn record_exposure_tracks_individual_emitted_subtypes_per_family() {
     merged.emitted_subtypes(),
     &respond::EmittedSubtypes::Subset(std::vec![sub_a.clone(), sub_b.clone()])
   );
-  merged.keep_only_shared_ptrs(false, true, &[sub_a.clone()]);
+  merged.keep_only_shared_ptrs(false, true, &[sub_a.clone()], false);
   assert_eq!(
     merged.emitted_subtypes(),
     &respond::EmittedSubtypes::Subset(std::vec![sub_b.clone()])
   );
-  merged.keep_only_shared_ptrs(false, true, &[sub_b]);
+  merged.keep_only_shared_ptrs(false, true, &[sub_b], false);
   assert!(merged.is_empty());
 
   exp.reset_instance();

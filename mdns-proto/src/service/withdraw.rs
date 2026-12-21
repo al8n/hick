@@ -78,12 +78,9 @@ pub(super) struct RecordExposure {
   /// Which families the RFC 6762 §6.1 instance NSEC has gone out on. Reset on
   /// rename (the NSEC is owned by the INSTANCE name).
   ///
-  /// Not part of [`Self::any_instance`], and no goodbye withdraws it: this
-  /// latch is the record set's EXPOSURE, and the NSEC is exposed without being
-  /// retractable. `Endpoint::relinquished_asserts` is what reads it — a
-  /// relinquished set must disown an echo of every identity it transmitted,
-  /// and an instance NSEC is one of the three
-  /// [`respond::canonical_rdata_forms`] can name.
+  /// Not part of [`Self::any_instance`] (which tracks positive PTR/SRV/TXT/
+  /// subtype records), while both `write_goodbye` (TTL=0 NSEC withdrawal, #146)
+  /// and `Endpoint::relinquished_asserts` (echo screening) read it.
   pub(super) nsec: [bool; 2],
 }
 

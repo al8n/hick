@@ -581,6 +581,7 @@ fn wire_owner_types(records: &ServiceRecords) -> std::vec::Vec<(Name, ResourceTy
     true,
     true,
     &respond::EmittedSubtypes::All,
+    true,
     records.a_addrs_slice().iter().copied(),
     records.aaaa_addrs_slice().iter().copied(),
     true,
@@ -614,10 +615,10 @@ fn wire_owner_types(records: &ServiceRecords) -> std::vec::Vec<(Name, ResourceTy
 /// The lifecycle is asymmetric and the invariant has to be read the same way, or
 /// it would flag the very handover the endpoint is designed to allow:
 ///
-/// * a withdrawing route's §6.1 NSEC is NOT withdrawn by its §10.1 goodbye
-///   (#146) and stays cacheable for its full TTL, so its bitmap is still
-///   ASSERTED and still has to be exact — that is the whole of what makes its
-///   instance name stay reserved;
+/// * a withdrawing route's §6.1 NSEC is still in peer caches until its §10.1
+///   TTL=0 goodbye (#146) drains, so its bitmap is still ASSERTED and still has
+///   to be exact while withdrawing — that is what keeps its instance name
+///   reserved until withdrawal completes;
 /// * everything it can still SEND at any OTHER route's name is that goodbye —
 ///   TTL=0, a deletion — so it LANDS nothing there. Reading its retracted
 ///   addresses as live is what would make a replacement taking over its host
@@ -1457,4 +1458,400 @@ fn a_rename_never_regenerates_the_name_it_just_gave_up() {
     held.is_empty(),
     "a rename that MOVED leaves a reclaimable old name, never a held one: {held:?}"
   );
+}
+
+/// Regression for #146 + surviving-rename detached-goodbye cross-role guard:
+///
+/// An announced `instance == host` IPv4-only service (`Desk._ipp._tcp.local.`)
+/// suffers a §8.1/§9 conflict and renames to `Desk-1._ipp._tcp.local.`, keeping
+/// `host = Desk._ipp._tcp.local.` and leaving a surviving (`holds_name = false`)
+/// detached goodbye for `Desk._ipp._tcp.local.`.
+///
+/// While that detached goodbye is still draining:
+/// - registering an IPv6-only sibling with `host = Desk._ipp._tcp.local.` is
+///   rejected (`NameRoleTaken(..., Instance)`);
+/// - registering a service whose `service_type` is `Desk._ipp._tcp.local.` is
+///   rejected (`NameRoleTaken(..., Instance)`);
+/// - the detached goodbye emits the previously emitted instance NSEC with
+///   TTL=0 in Additional, which clamps a peer's cached NSEC to 1 s on receive;
+/// - once the detached goodbye drains, the IPv6-only sibling is admitted.
+/// - meanwhile, same-instance reclaim (including `instance == host`) remains
+///   admissible while the surviving rename's detached goodbye is still draining.
+#[test]
+fn surviving_rename_blocks_cross_role_reuse_until_ttl0_nsec_goodbye_drains() {
+  use crate::wire::{MessageReader, ResourceClass, ResourceType};
+
+  let mut now = StdInstant::now();
+  let mut e = build_endpoint();
+  let desk = Name::try_from_str("Desk._ipp._tcp.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let peer_src: SocketAddr = "192.168.1.50:5353".parse().unwrap();
+
+  let mut recs = ServiceRecords::new(stype.clone(), desk.clone(), desk.clone(), 631, 120);
+  recs.add_a(SWEEP_A);
+  let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // Drive to first confirmed announcement so the instance NSEC `{A, TXT, SRV}`
+  // goes out on both families, and feed that announcement into a peer cache.
+  let mut peer = build_endpoint();
+  let mut buf = std::vec![0u8; 4096];
+  let mut saw_announce_nsec = false;
+  for _ in 0..24 {
+    now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+    e.handle_service_timeout(h, now).unwrap();
+    while let Ok(Some(tx)) = e.poll_service_transmit(h, now, &mut buf) {
+      let bytes = buf.get(..tx.len()).unwrap();
+      let r = MessageReader::try_parse(bytes).unwrap();
+      if r.header().flags().is_response()
+        && r
+          .additional()
+          .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() > 0)
+      {
+        saw_announce_nsec = true;
+        let _ = peer
+          .handle(now, Received::new(peer_src, bytes, Provenance::NotFromUs))
+          .unwrap();
+      }
+      e.note_service_delivery(h, now, TransmitDelivery::ALL);
+    }
+    if saw_announce_nsec {
+      break;
+    }
+  }
+  assert!(
+    saw_announce_nsec,
+    "precondition: announcement emitted positive-TTL NSEC"
+  );
+  assert!(
+    peer
+      .cache
+      .contains(&desk, ResourceType::Nsec, ResourceClass::In),
+    "precondition: peer cached Desk's NSEC"
+  );
+
+  // Trigger a §9 conflict at `Desk._ipp._tcp.local.` so `h` renames to `Desk-1`
+  // while keeping `host = Desk._ipp._tcp.local.` and queuing a surviving
+  // (`holds_name = false`) detached goodbye for `Desk._ipp._tcp.local.`.
+  let conflict_target = Name::try_from_str("elsewhere.local.").unwrap();
+  let mut cbuf = std::vec![0u8; 1024];
+  let cn = build_instance_srv_response(&mut cbuf, &desk, 9999, &conflict_target);
+  assert_eq!(deliver_to_service(&mut e, h, &cbuf[..cn], now), 1);
+  // Service reverts to Init; drive its first probe and defeat it so it renames.
+  let probed_at = probe_once_confirmed(&mut e, h, now);
+  now = probed_at;
+  assert_eq!(deliver_to_service(&mut e, h, &cbuf[..cn], now), 1);
+  e.handle_service_timeout(h, now).unwrap();
+
+  assert_eq!(
+    e.service(h).unwrap().name().as_str(),
+    "Desk-1._ipp._tcp.local.",
+    "service renamed away from Desk"
+  );
+  assert!(
+    e.detached_withdrawal_owed_for(&desk).is_some(),
+    "surviving rename queued a detached goodbye for Desk"
+  );
+
+  // While the detached goodbye is draining:
+  // (1) IPv6-only sibling sharing `host = Desk._ipp._tcp.local.` is REJECTED.
+  let err = e
+    .try_register_service(
+      spec_of(
+        "_ipp._tcp.local.",
+        "Other._ipp._tcp.local.",
+        desk.as_str(),
+        &[],
+        false,
+        true,
+      ),
+      now,
+    )
+    .unwrap_err();
+  assert_role_taken(err, desk.as_str(), crate::NameRole::Instance);
+
+  // (2) A service trying to use `Desk._ipp._tcp.local.` as PTR owner is REJECTED.
+  let err = e
+    .try_register_service(
+      spec_of(
+        desk.as_str(),
+        "sub.Desk._ipp._tcp.local.",
+        "subhost.local.",
+        &[],
+        true,
+        false,
+      ),
+      now,
+    )
+    .unwrap_err();
+  assert_role_taken(err, desk.as_str(), crate::NameRole::Instance);
+
+  // (3) Same-instance reclaim (including Exception 1 `instance == host` with
+  // superset families) stays ADMISSIBLE on a fresh clone of this state.
+  // Verify on a parallel endpoint so we still drain `e`'s detached goodbye below.
+  {
+    let mut e2 = build_endpoint();
+    let mut recs2 = ServiceRecords::new(stype.clone(), desk.clone(), desk.clone(), 631, 120);
+    recs2.add_a(SWEEP_A);
+    e2.enqueue_rename_withdrawal(
+      crate::service::RenameGoodbyeHandoff::announced(
+        recs2.clone(),
+        on_both(
+          crate::service::EmittedRecords::new(
+            true,
+            true,
+            true,
+            std::vec::Vec::new(),
+            std::vec::Vec::new(),
+            false,
+            true,
+          ),
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+        ),
+      ),
+      now,
+      false,
+    );
+    e2.try_register_service(ServiceSpec::new(recs2), now)
+      .expect("same-instance Exception 1 reclaim of a surviving rename must succeed");
+  }
+
+  // Drain the detached goodbye; verify it carries a TTL=0 NSEC in Additional
+  // and that feeding it to `peer` clamps the cached NSEC to expire after 1 s.
+  let mut saw_ttl0_nsec = false;
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  for _ in 0..10 {
+    if e.detached_withdrawal_owed_for(&desk).is_none() {
+      break;
+    }
+    if let Some(tx) = e.poll_withdrawal_transmit(now, &mut buf) {
+      let bytes = buf.get(..tx.len()).unwrap();
+      let r = MessageReader::try_parse(bytes).unwrap();
+      if r
+        .additional()
+        .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0)
+      {
+        saw_ttl0_nsec = true;
+        let _ = peer
+          .handle(now, Received::new(peer_src, bytes, Provenance::NotFromUs))
+          .unwrap();
+      }
+      e.note_withdrawal_sends(
+        tx.token(),
+        now,
+        super::super::WithdrawalSend::Sent,
+        super::super::WithdrawalSend::Sent,
+      );
+      e.drain_completed_withdrawals(now, &mut done);
+    }
+    now = now
+      .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap();
+  }
+  assert!(
+    saw_ttl0_nsec,
+    "detached goodbye must emit TTL=0 NSEC in Additional (#146)"
+  );
+  assert!(
+    e.detached_withdrawal_owed_for(&desk).is_none(),
+    "detached goodbye finished draining"
+  );
+  // After RFC 6762 §10.1's 1-second clamp passes, peer's cached NSEC expires.
+  let after_clamp = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  peer.cache.sweep_expired(after_clamp);
+  assert!(
+    !peer
+      .cache
+      .contains(&desk, ResourceType::Nsec, ResourceClass::In),
+    "TTL=0 NSEC goodbye must evict the peer's cached negative entry"
+  );
+
+  // Now that the detached goodbye has drained, the IPv6-only sibling sharing
+  // `host = Desk._ipp._tcp.local.` is admitted cleanly.
+  e.try_register_service(
+    spec_of(
+      "_ipp._tcp.local.",
+      "Other._ipp._tcp.local.",
+      desk.as_str(),
+      &[],
+      false,
+      true,
+    ),
+    now,
+  )
+  .expect("IPv6-only sibling is admitted once Desk's detached NSEC goodbye has drained");
+  assert_nsec_bitmaps_are_exact(&e);
+}
+
+/// Intra-spec Host vs PtrOwner check: even on an empty endpoint, a spec whose
+/// `host` equals its own `service_type` or any of its own subtype browse names
+/// is rejected with `NameRoleTaken(_, PtrOwner)`, while `instance == host`
+/// (exception 1) remains admitted.
+#[test]
+fn registration_rejects_host_equal_to_own_ptr_owners() {
+  let now = StdInstant::now();
+
+  // Case-insensitive `host == service_type` on an empty endpoint.
+  let mut e = build_endpoint();
+  let err = e
+    .try_register_service(
+      spec_of(
+        "_ipp._tcp.local.",
+        "Printer._ipp._tcp.local.",
+        "_IPP._TCP.local.",
+        &[],
+        true,
+        false,
+      ),
+      now,
+    )
+    .unwrap_err();
+  assert_role_taken(err, "_IPP._TCP.local.", crate::NameRole::PtrOwner);
+
+  // `host == subtype` browse name on an empty endpoint.
+  let mut e = build_endpoint();
+  let err = e
+    .try_register_service(
+      spec_of(
+        "_ipp._tcp.local.",
+        "Printer._ipp._tcp.local.",
+        "_universal._sub._ipp._tcp.local.",
+        &["_universal"],
+        true,
+        false,
+      ),
+      now,
+    )
+    .unwrap_err();
+  assert_role_taken(
+    err,
+    "_universal._sub._ipp._tcp.local.",
+    crate::NameRole::PtrOwner,
+  );
+
+  // Control: Exception (1) (`instance == host`) still succeeds.
+  let mut e = build_endpoint();
+  e.try_register_service(
+    spec_of(
+      "_ipp._tcp.local.",
+      "Printer._ipp._tcp.local.",
+      "Printer._ipp._tcp.local.",
+      &["_universal"],
+      true,
+      false,
+    ),
+    now,
+  )
+  .expect("instance == host (exception 1) remains admitted");
+  assert_nsec_bitmaps_are_exact(&e);
+}
+
+/// Suffix seeding falls back to shorter/lower suffixes (`1..seed`) instead of
+/// retiring into `Conflicting` when advancing past `seed` hits the 63-byte DNS
+/// label limit or the `u32::MAX` ceiling, and retires cleanly only when every
+/// fitting suffix is genuinely exhausted.
+#[test]
+fn rename_falls_back_to_shorter_suffixes_at_label_limit_and_u32_ceiling() {
+  let now = StdInstant::now();
+  let base61: std::string::String = core::iter::repeat_n('b', 61).collect();
+
+  // (1) `<61 'b's>-9`: advancing to `-10` is 64 bytes (`LabelTooLong`);
+  // fallback picks `-1` (63 bytes).
+  {
+    let mut e = build_endpoint();
+    let inst = Name::try_from_str(&std::format!("{base61}-9._ipp._tcp.local.")).unwrap();
+    let target = Name::try_from_str("h.local.").unwrap();
+    let h = register_probing_successor(&mut e, &inst, &target, 80, SWEEP_A, now);
+    let probed_at = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 512];
+    let n = build_instance_srv_response(&mut buf, &inst, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n], probed_at), 1);
+    e.handle_service_timeout(h, probed_at).unwrap();
+    assert_ne!(svc_state(&e, h), crate::ServiceState::Conflicting);
+    assert_eq!(
+      e.service(h).unwrap().name().as_str(),
+      std::format!("{base61}-1._ipp._tcp.local.")
+    );
+  }
+
+  // (2) `web-4294967295` (`u32::MAX`): `checked_add(1)` overflows; fallback
+  // picks `web-1`.
+  {
+    let mut e = build_endpoint();
+    let inst = Name::try_from_str("web-4294967295._ipp._tcp.local.").unwrap();
+    let target = Name::try_from_str("h.local.").unwrap();
+    let h = register_probing_successor(&mut e, &inst, &target, 80, SWEEP_A, now);
+    let probed_at = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 512];
+    let n = build_instance_srv_response(&mut buf, &inst, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n], probed_at), 1);
+    e.handle_service_timeout(h, probed_at).unwrap();
+    assert_ne!(svc_state(&e, h), crate::ServiceState::Conflicting);
+    assert_eq!(
+      e.service(h).unwrap().name().as_str(),
+      "web-1._ipp._tcp.local."
+    );
+  }
+
+  // (3) `web-4294967294` with `web-4294967295` taken: phase 1 sees `-4294967295`
+  // taken, hits overflow on next step, and fallback picks `web-1`.
+  {
+    let mut e = build_endpoint();
+    let inst = Name::try_from_str("web-4294967294._ipp._tcp.local.").unwrap();
+    let target = Name::try_from_str("h.local.").unwrap();
+    e.try_register_service(
+      spec_of(
+        "_ipp._tcp.local.",
+        "web-4294967295._ipp._tcp.local.",
+        "sib.local.",
+        &[],
+        true,
+        false,
+      ),
+      now,
+    )
+    .unwrap();
+    let h = register_probing_successor(&mut e, &inst, &target, 80, SWEEP_A, now);
+    let probed_at = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 512];
+    let n = build_instance_srv_response(&mut buf, &inst, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n], probed_at), 1);
+    e.handle_service_timeout(h, probed_at).unwrap();
+    assert_ne!(svc_state(&e, h), crate::ServiceState::Conflicting);
+    assert_eq!(
+      e.service(h).unwrap().name().as_str(),
+      "web-1._ipp._tcp.local."
+    );
+  }
+
+  // (4) `<61 'b's>-9` with `-1..=-8` ALL taken: no fitting suffix remains, so
+  // the service retires cleanly into `Conflicting`.
+  {
+    let mut e = build_endpoint();
+    let inst = Name::try_from_str(&std::format!("{base61}-9._ipp._tcp.local.")).unwrap();
+    let target = Name::try_from_str("h.local.").unwrap();
+    for n in 1..=8u32 {
+      e.try_register_service(
+        spec_of(
+          "_ipp._tcp.local.",
+          &std::format!("{base61}-{n}._ipp._tcp.local."),
+          "sib.local.",
+          &[],
+          true,
+          false,
+        ),
+        now,
+      )
+      .unwrap();
+    }
+    let h = register_probing_successor(&mut e, &inst, &target, 80, SWEEP_A, now);
+    let probed_at = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 512];
+    let n = build_instance_srv_response(&mut buf, &inst, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n], probed_at), 1);
+    e.handle_service_timeout(h, probed_at).unwrap();
+    assert_eq!(svc_state(&e, h), crate::ServiceState::Conflicting);
+  }
 }

@@ -466,6 +466,7 @@ where
             target.srv(),
             target.txt(),
             target.emitted_subtypes(),
+            target.nsec(),
             target
               .a_slice()
               .iter()
@@ -586,7 +587,7 @@ where
         route.name().clone()
       };
       if fully_announced {
-        self.reclaim_detached_goodbyes(handle, &name);
+        self.reclaim_detached_goodbyes(handle, &name, [true, true]);
       }
     }
 
@@ -635,7 +636,12 @@ where
     ///
     /// A no-op unless something is actually draining for `name`: the common
     /// announce confirm never reads the replacement's record set.
-    pub(crate) fn reclaim_detached_goodbyes(&mut self, handle: ServiceHandle, name: &Name) {
+    pub(crate) fn reclaim_detached_goodbyes(
+      &mut self,
+      handle: ServiceHandle,
+      name: &Name,
+      nsec_superseded: [bool; 2],
+    ) {
       if !self
         .withdrawals
         .iter()
@@ -665,17 +671,19 @@ where
           .records
           .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
         let subtypes_left = !item.records.subtype_names().is_empty();
-        for ((half, debt), offered) in item
+        for (((half, debt), offered), nsec_done) in item
           .owned
           .iter_mut()
           .zip(item.owed.iter_mut())
           .zip(item.offered.iter_mut())
+          .zip(nsec_superseded)
         {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes, !nsec_done);
           // A family left with nothing to retract owes no further round, and
           // must not be sent one: it would carry the OTHER family's surviving
-          // PTR as a TTL=0 record this family never advertised, which is the
-          // over-withdrawal `owed_per_family` closes at the item's birth.
+          // PTR or NSEC as a TTL=0 record this family never advertised, which
+          // is the over-withdrawal `owed_per_family` closes at the item's
+          // birth.
           if half.is_empty() {
             *debt = 0;
             *offered = false;
@@ -685,8 +693,8 @@ where
         // more than the goodbye half does. `multicast` is a subset of `owned` by
         // construction and this keeps it one; what either stops answering for,
         // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
-        for half in item.multicast.iter_mut() {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+        for (half, nsec_done) in item.multicast.iter_mut().zip(nsec_superseded) {
+          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes, !nsec_done);
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.
@@ -1117,6 +1125,7 @@ cfg_heap! {
       || owned.srv()
       || owned.txt()
       || owned.subtypes()
+      || owned.nsec()
       || owned
         .a_slice()
         .iter()
@@ -1145,7 +1154,11 @@ cfg_heap! {
     v6: &crate::service::EmittedRecords,
     retained_v6: &[core::net::IpAddr],
   ) -> bool {
-    if v4.ptr() != v6.ptr() || v4.srv() != v6.srv() || v4.txt() != v6.txt() {
+    if v4.ptr() != v6.ptr()
+      || v4.srv() != v6.srv()
+      || v4.txt() != v6.txt()
+      || v4.nsec() != v6.nsec()
+    {
       return false;
     }
     let subs4 = resolved_subtypes(records, v4.emitted_subtypes());
@@ -1211,10 +1224,8 @@ cfg_heap! {
   /// class `EmittedRecords`' per-record granularity closes, one dimension over.
   ///
   /// [`EmittedRecords::is_empty`](crate::service::EmittedRecords::is_empty) is
-  /// the right test and the §6.1 NSEC's absence from it is deliberate: a goodbye
-  /// emits no NSEC, so an exposure that is nothing BUT an NSEC owes no rounds.
-  /// The relinquished-RRset screen still sees it — that is a different question,
-  /// asked of what we TRANSMITTED rather than of what peers can be told to drop.
+  /// the right test: a goodbye also retracts any emitted §6.1 instance NSEC
+  /// with TTL=0 (#146), so an NSEC-only exposure still owes withdrawal rounds.
   pub(crate) fn owed_per_family(owned: &[crate::service::EmittedRecords; 2]) -> [u8; 2] {
     let [v4, v6] = owned;
     let budget = |e: &crate::service::EmittedRecords| {

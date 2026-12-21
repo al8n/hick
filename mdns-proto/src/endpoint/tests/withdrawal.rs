@@ -4864,3 +4864,143 @@ fn mixed_all_and_subset_duplicate_subtypes_fit_in_512b_goodbye() {
   assert!(owners[0].same_owner(&sub_a));
 }
 
+/// Regression for #146:
+/// - NSEC-only exposure owes TTL=0 withdrawal rounds and emits the instance
+///   NSEC with TTL=0 in Additional (no answers);
+/// - per-family asymmetric NSEC exposure splits the goodbye payloads across
+///   families rather than emitting TTL=0 NSEC on a family that never sent one;
+/// - partial-NSEC reclaim keeps retracting NSEC on the family where the
+///   replacement did not emit a superseding NSEC while cancelling the family
+///   that did.
+#[test]
+fn nsec_only_exposure_and_per_family_asymmetry_withdraw_nsec_with_ttl0() {
+  use crate::service::{EmittedRecords, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("NsecOnly._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+
+  // (1) NSEC-only on IPv4, nothing on IPv6 -> only IPv4 owes rounds, and the
+  // emitted goodbye carries a TTL=0 NSEC in Additional.
+  let nsec_only = EmittedRecords::new(
+    false,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [nsec_only.clone(), EmittedRecords::default()]),
+    t0,
+    false,
+  );
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([super::super::WITHDRAWAL_SENDS, 0]),
+    "NSEC-only exposure on IPv4 owes IPv4 withdrawal rounds"
+  );
+  let mut buf = [0u8; 1500];
+  let tx = e.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(tx.debt().v4_owed() && !tx.debt().v6_owed());
+  let r = MessageReader::try_parse(&buf[..tx.len()]).unwrap();
+  assert_eq!(r.answers().count(), 0);
+  let nsecs: std::vec::Vec<_> = r
+    .additional()
+    .filter(|rr| rr.rtype() == ResourceType::Nsec)
+    .collect();
+  assert_eq!(nsecs.len(), 1);
+  assert_eq!(nsecs[0].ttl(), 0);
+  assert!(nsecs[0].mdns_class().high_bit());
+
+  // (2) Asymmetric NSEC across families: both families emitted PTR, only IPv4
+  // emitted NSEC -> payloads differ so they must be emitted in separate rounds.
+  let mut e2 = build_endpoint();
+  let v4_with_nsec = EmittedRecords::new(
+    true,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  let v6_without_nsec = EmittedRecords::new(
+    true,
+    false,
+    false,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e2.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [v4_with_nsec, v6_without_nsec]),
+    t0,
+    false,
+  );
+  let tx1 = e2.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(
+    tx1.debt().v4_owed() && !tx1.debt().v6_owed(),
+    "asymmetric NSEC must split v4 and v6 into distinct goodbye rounds"
+  );
+  let r1 = MessageReader::try_parse(&buf[..tx1.len()]).unwrap();
+  assert!(
+    r1.additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0)
+  );
+  e2.note_withdrawal_sends(
+    tx1.token(),
+    t0,
+    super::super::WithdrawalSend::Sent,
+    super::super::WithdrawalSend::WriteOff,
+  );
+  let tx2 = e2.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(!tx2.debt().v4_owed() && tx2.debt().v6_owed());
+  let r2 = MessageReader::try_parse(&buf[..tx2.len()]).unwrap();
+  assert!(
+    r2.additional().all(|rr| rr.rtype() != ResourceType::Nsec),
+    "v6 never emitted NSEC so its goodbye must not emit a TTL=0 NSEC"
+  );
+
+  // (3) Partial-NSEC reclaim: detached item emitted NSEC on both families; a
+  // replacement reclaims the name having emitted NSEC on IPv4 only -> IPv4 is
+  // cancelled, IPv6 still owes its TTL=0 NSEC retraction.
+  let mut e3 = build_endpoint();
+  let both_full = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e3.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs.clone(), [both_full.clone(), both_full]),
+    t0,
+    false,
+  );
+  let repl = e3
+    .try_register_service(ServiceSpec::new(recs), t0)
+    .unwrap();
+  e3.reclaim_detached_goodbyes(repl, &inst, [true, false]);
+  assert_eq!(
+    e3.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS]),
+    "IPv4 NSEC was superseded; IPv6 still owes TTL=0 NSEC withdrawal"
+  );
+  let tx3 = e3.poll_withdrawal_transmit(t0, &mut buf).unwrap();
+  assert!(!tx3.debt().v4_owed() && tx3.debt().v6_owed());
+  let r3 = MessageReader::try_parse(&buf[..tx3.len()]).unwrap();
+  assert_eq!(r3.answers().count(), 0);
+  assert!(
+    r3.additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0)
+  );
+}
+

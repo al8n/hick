@@ -1183,6 +1183,13 @@ where
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
   }
+
+  /// Per-family mask `[v4, v6]` of whether this service confirmed-emitted its
+  /// RFC 6762 §6.1 instance NSEC record on each family.
+  #[inline]
+  pub(crate) const fn nsec_emitted_on(&self) -> [bool; 2] {
+    self.goodbye.all.nsec
+  }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
   /// This is the minimum of `lifecycle_deadline` and `response_deadline`
@@ -2441,13 +2448,11 @@ where
           s.conflicts(1);
           s.renames(1);
         }
-        // `|| nsec` covers the one exposure a §10.1 goodbye cannot: a
-        // §7.1-filtered response that emitted only host addresses still carried
-        // the instance NSEC, so the OLD name has an identity on the wire while
-        // owning no retractable instance record. The handoff is what carries
-        // that fact to `Endpoint::enqueue_rename_withdrawal`, which retains it —
-        // and the goodbye ITEM is still not created, because `owned.is_empty()`
-        // decides that and an NSEC is not withdrawable.
+        // `|| nsec` covers a §7.1-filtered response that emitted only host
+        // addresses alongside the instance NSEC: the old name still has a
+        // negative entry in peer caches, so the rename handoff carries it to
+        // `Endpoint::enqueue_rename_withdrawal` both for echo screening and for
+        // TTL=0 NSEC withdrawal (#146).
         if self.goodbye.any_instance() || any_family(self.goodbye.all.nsec) {
           // capture WHICH instance records the old name actually put on
           // the wire (§7.1 KAS may have emitted only a subset), so the rename
@@ -2492,33 +2497,53 @@ where
         // PICK A NAME THIS ENDPOINT DOES NOT ALREADY HOLD. `taken` is the route
         // table's own answer, read in the same call, so the name this rename
         // settles on is one the route table will accept — there is no second
-        // party to refuse it and no collision arm to write. Each attempt yields a
-        // distinct suffix, so stepping over at most `taken.len()` of them always
-        // reaches a free one; the loop cannot spin.
+        // party to refuse it and no collision arm to write.
+        //
+        // Phase 1 walks forward from `seed + 1` using `checked_add(1)` (never
+        // saturating at `u32::MAX`), stopping on overflow or when a wider
+        // suffix exceeds the 63-byte DNS label limit. If phase 1 exhausts
+        // upward without finding a free name and `seed > 1`, phase 2 falls back
+        // to the shorter/lower suffixes `1..seed` (bounded to `taken.len() + 2`
+        // attempts, skipping the current owner and `taken`), so a name like
+        // `<61B>-9` or `name-4294967295` renames to `-1` instead of retiring
+        // into `Conflicting` while shorter suffixes remain free.
         let chosen = {
+          let seed = self.rename_attempt;
           let mut found = None;
+          let mut next_attempt = seed;
           for _ in 0..=taken.len() {
-            self.rename_attempt = self.rename_attempt.saturating_add(1);
-            let candidate =
-              rename_with_suffix(self.records.instance().as_str(), self.rename_attempt);
+            let Some(attempt) = next_attempt.checked_add(1) else {
+              break;
+            };
+            next_attempt = attempt;
+            let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
             match crate::Name::try_from_str(&candidate) {
-              // THE ONE NAME THIS RENAME EXISTS TO GIVE UP. The seeding above
-              // makes this unreachable except at the `u32` ceiling, where
-              // `saturating_add` stops advancing and every attempt repeats one
-              // candidate — and accepting it is worse than finding nothing:
-              // `set_instance` becomes a no-op, so `drain_rename_goodbye` sees a
-              // route still on the handoff's name and marks it `holds_name`, and
-              // that detached goodbye then emits TTL=0 for the PTR/SRV/TXT the
-              // live service is at that moment re-probing and re-announcing.
               Ok(name) if name.same_owner(self.records.instance()) => continue,
               Ok(name) if taken.holds(&name) => continue,
               Ok(name) => {
+                self.rename_attempt = attempt;
                 found = Some(name);
                 break;
               }
               // The suffixed name is not a valid DNS name (too long, most
-              // likely). A longer suffix cannot help, so stop here.
+              // likely). A longer suffix cannot help; fall back to `1..seed`.
               Err(_) => break,
+            }
+          }
+          if found.is_none() && seed > 1 {
+            let fallback_limit = taken.len().saturating_add(2);
+            for attempt in (1..seed).take(fallback_limit) {
+              let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
+              match crate::Name::try_from_str(&candidate) {
+                Ok(name) if name.same_owner(self.records.instance()) => continue,
+                Ok(name) if taken.holds(&name) => continue,
+                Ok(name) => {
+                  self.rename_attempt = attempt;
+                  found = Some(name);
+                  break;
+                }
+                Err(_) => break,
+              }
             }
           }
           found

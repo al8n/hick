@@ -295,13 +295,11 @@ where
   /// carry entries of their own, and the rule for both is the same one: the
   /// INSTANCE role survives retirement, the other three do not.
   ///
-  /// * a route with `withdrawing` set still holds its INSTANCE name. Everything
-  ///   it can still SEND is a §10.1 goodbye — TTL=0, a deletion rather than an
-  ///   assertion — but the §6.1 NSEC it already announced at its instance name
-  ///   is NOT withdrawn by that goodbye and stays cacheable for its full TTL
-  ///   (#146). A sibling that took that name as a host or a PTR owner would put
-  ///   A/AAAA or PTR under a negative answer still resident in peer caches, and
-  ///   nothing on the wire would correct it.
+  /// * a route with `withdrawing` set still holds its INSTANCE name until its
+  ///   §10.1 goodbye (including the TTL=0 retraction of any emitted §6.1 NSEC,
+  ///   #146) finishes draining. A sibling taking that name as a host or PTR
+  ///   owner mid-drain would race the in-flight withdrawal and any still-cached
+  ///   negative entry.
   ///
   ///   Its HOST, service type and subtype browse names are released, which is
   ///   the point of the skip: those names carry only positive records, the
@@ -311,15 +309,14 @@ where
   ///   for exactly that reason, and `endpoint::relinquished` is the screen that
   ///   makes the handover safe.
   ///
-  /// * a DETACHED rename-collision goodbye with `holds_name` holds its INSTANCE
-  ///   name on the same warrant: the service is dead, its records are not yet
-  ///   retracted, and its NSEC is on the wire. `try_register_service` already
-  ///   refuses an equal INSTANCE name with
-  ///   [`RegisterServiceError::NameAlreadyRegistered`] before this runs, so what
-  ///   this adds is the CROSS-ROLE half — a spec taking that name as its host,
-  ///   service type or subtype browse name. A reclaimable (`holds_name == false`)
-  ///   old name is not held: the service is alive under a new name and a fresh
-  ///   registration supersedes the goodbye.
+  /// * a DETACHED rename goodbye (`item.route.is_none()`) holds its INSTANCE
+  ///   name against CROSS-ROLE reuse regardless of `holds_name` until its TTL=0
+  ///   goodbye (including any emitted NSEC) drains or is superseded by a
+  ///   reclaiming same-instance announcement. Same-instance reclaimability
+  ///   (`!holds_name`, including exception (1) where the reclaiming spec takes
+  ///   that name as both its instance and its own host) remains open; a
+  ///   `holds_name` collision teardown continues to refuse same-instance reuse
+  ///   via [`RegisterServiceError::NameAlreadyRegistered`].
   ///
   /// A force-removal ([`Self::force_remove_service`]) is the documented
   /// exception: it releases every name at once, by design, and retains only what
@@ -365,6 +362,23 @@ where
       }
     }
 
+    // Intra-spec Host vs PtrOwner check: `is_parent_of` and `add_subtype`
+    // separate `instance` from `service_type` and every subtype by label count,
+    // so only `host` can collide with this spec's own PTR owners. Preserves
+    // exception (1) (`instance == host`), because `instance` never equals a PTR
+    // owner of its own spec.
+    if records.host().same_owner(records.service_type())
+      || records
+        .subtype_names()
+        .iter()
+        .any(|sub| records.host().same_owner(sub))
+    {
+      return Some(NameRoleTakenDetail::new(
+        records.host().clone(),
+        NameRole::PtrOwner,
+      ));
+    }
+
     let families = spec_families(records);
     let spec_instance_is_host = records.instance().same_owner(records.host());
     for (_, route) in self.services.iter() {
@@ -399,18 +413,40 @@ where
         }
       }
     }
-    // The detached name-holding goodbyes. No exception applies to them: a dead
-    // service publishes no address record to share a host name with, so the
-    // `Instance` entry is absolute.
+    // Detached rename goodbyes (both `holds_name` collision teardowns and
+    // surviving renames): separate same-instance reclaimability from cross-role
+    // protection. While the detached TTL=0 goodbye (including any emitted NSEC)
+    // is still draining, no spec may claim the old instance name as a Host of a
+    // different instance or as a PtrOwner. A reclaimable (`!holds_name`) spec
+    // taking that same name as its Instance — including exception (1) where it
+    // also uses that name as its own Host — stays admissible because its fresh
+    // announcement supersedes the old NSEC.
     #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
     for (_, item) in self.withdrawals.iter() {
-      if !(item.route.is_none() && item.holds_name) {
+      if item.route.is_some() {
         continue;
       }
+      // Once a reclaimable (`!holds_name`) detached goodbye has been narrowed
+      // by a replacement's announcement to dropped shared PTRs only, it no
+      // longer holds any record owned by `old_inst` (SRV, TXT, or NSEC), and
+      // the live replacement route itself governs `old_inst`.
+      let owns_instance_record = item
+        .owned
+        .iter()
+        .any(|half| half.srv() || half.txt() || half.nsec());
+      if !item.holds_name && !owns_instance_record {
+        continue;
+      }
+      let old_inst = item.records.instance();
+      let reclaiming_instance = !item.holds_name && old_inst.same_owner(records.instance());
       for (name, role) in spec_owner_names(records) {
-        if role != NameRole::Instance && item.records.instance().same_owner(name) {
-          return Some(NameRoleTakenDetail::new(name.clone(), NameRole::Instance));
+        if role == NameRole::Instance || !old_inst.same_owner(name) {
+          continue;
         }
+        if reclaiming_instance && role == NameRole::Host {
+          continue;
+        }
+        return Some(NameRoleTakenDetail::new(name.clone(), NameRole::Instance));
       }
     }
     None
@@ -1257,13 +1293,17 @@ where
       // Cloned only when a reclaim is actually owed, which is the rare case: the
       // gate is the ALL-delivered fact, and this hook runs after every confirm.
       let announced = route.proto.has_fully_announced();
-      let announced_name = announced
-        .get()
-        .then(|| (announced.handle(), route.name().clone()));
+      let announced_name = announced.get().then(|| {
+        (
+          announced.handle(),
+          route.name().clone(),
+          route.proto.nsec_emitted_on(),
+        )
+      });
       (confirm, announced_name)
     };
-    if let Some((announced_handle, name)) = announced_name {
-      self.reclaim_detached_goodbyes(announced_handle, &name);
+    if let Some((announced_handle, name, nsec_emitted)) = announced_name {
+      self.reclaim_detached_goodbyes(announced_handle, &name, nsec_emitted);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

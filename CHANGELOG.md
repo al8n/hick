@@ -36,18 +36,17 @@
   IPv4-only/IPv6-only siblings remain admitted at a host name that is nobody's
   instance name.
 - `mdns-proto`: **the owner set spans the whole lifecycle, not only live
-  routes.** A name is held for as long as an unwithdrawn §6.1 NSEC vouches for
-  it. So a route that is WITHDRAWING keeps its instance name — its §10.1 goodbye
-  does not retract the NSEC it announced there (#146), which stays cacheable for
-  its full TTL — while releasing its host name, service type and subtype browse
-  names, which carry only positive records the goodbye does retract. A detached
-  rename-collision goodbye that still HOLDS its name is now refused in every
-  role, not only as a duplicate instance name. Without the first half, a
-  registration made after an `unregister_service` could publish A/AAAA or PTRs
-  under a negative answer still resident in peer caches; the release half is what
-  keeps a replacement able to take over a host name from a draining predecessor,
-  which is the same reading `host_addresses_disagree` and
-  `endpoint::relinquished` already apply.
+  routes, and §10.1 goodbyes now retract emitted §6.1 NSECs with TTL=0 (#146).**
+  A route that is WITHDRAWING keeps its instance name until its TTL=0 goodbye
+  (including the TTL=0 NSEC in Additional) drains, while releasing its host
+  name, service type and subtype browse names so a replacement can take over a
+  host name from a draining predecessor. Detached rename goodbyes — both
+  `holds_name` collision teardowns and surviving renames — now refuse
+  cross-role reuse (`Host` of another instance or any `PtrOwner`) until the
+  detached TTL=0 NSEC goodbye drains or is superseded by a reclaiming
+  same-instance announcement. Intra-registration collisions between `host` and
+  the spec's own `service_type` or subtype browse names are also rejected with
+  `NameRoleTaken`. Closes **#146**.
 - `mdns-proto`: an RFC 6762 §8.1 rename may now land on the renaming route's OWN
   host name when no sibling makes the merge unsafe — the same directional family
   check the shared-host exception uses, plus a refusal when any route holds that
@@ -79,10 +78,10 @@
   old-name handoff was marked name-holding, whose detached goodbye emits TTL=0
   for the very PTR/SRV/TXT the live service was at that moment re-probing and
   re-announcing. The counter is now seeded past whatever suffix the label already
-  carries, so the sequence makes progress, and a candidate equal to the current
-  instance name is refused outright for the `u32` ceiling where the counter can
-  no longer advance. This defect predates the owner-set work and is present on
-  `main`.
+  carries, refuses the current instance name outright, and performs a bounded
+  fallback over shorter suffixes (`1..seed`) if the forward sequence hits the
+  63-byte DNS label limit or the `u32` ceiling. This defect predates the
+  owner-set work and is present on `main`.
 
 ## §8.1's five seconds now run from the instant the limit ENGAGED
 

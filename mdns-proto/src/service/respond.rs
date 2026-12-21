@@ -465,9 +465,10 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType>
 ///
 /// TWO LIMITS REMAIN, and neither is this function's to fix. A PTR another HOST
 /// on the link publishes at our instance name is unknowable to any responder,
-/// and denying it is the RFC's own limit on a name probed as unique. And an NSEC
-/// can outlive the owner that emitted it (#146), which is about the record's
-/// lifetime rather than its contents.
+/// and denying it is the RFC's own limit on a name probed as unique. On graceful
+/// retirement or rename, [`write_goodbye`] withdraws an emitted instance NSEC
+/// with TTL=0 per RFC 6762 §10.1 (#146), while `force_remove_service` skips
+/// goodbyes by design.
 ///
 /// # Why the answer is not to withhold the record
 ///
@@ -1097,6 +1098,7 @@ pub(crate) fn write_goodbye(
   include_srv: bool,
   include_txt: bool,
   subtypes: &EmittedSubtypes,
+  include_nsec: bool,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
@@ -1115,6 +1117,7 @@ pub(crate) fn write_goodbye(
     include_srv,
     include_txt,
     subtypes,
+    include_nsec,
     a_addrs,
     aaaa_addrs,
     flush_a,
@@ -1125,8 +1128,8 @@ pub(crate) fn write_goodbye(
 
 /// Append one service's TTL=0 goodbye records (selected per-record) into an
 /// EXISTING [`MessageBuilder`]. Factored out of [`write_goodbye`] so the
-/// per-record goodbye selection (PTR/SRV/TXT/subtypes + host A/AAAA) lives in
-/// one place.
+/// per-record goodbye selection (PTR/SRV/TXT/subtypes/NSEC + host A/AAAA) lives
+/// in one place.
 // Internal helper mirroring `write_goodbye`'s independent record-selection flags.
 #[allow(clippy::too_many_arguments)]
 fn push_goodbye_records<const COMP_N: usize>(
@@ -1136,6 +1139,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   include_srv: bool,
   include_txt: bool,
   subtypes: &EmittedSubtypes,
+  include_nsec: bool,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
@@ -1185,6 +1189,15 @@ fn push_goodbye_records<const COMP_N: usize>(
   }
   for a in aaaa_addrs {
     b.push_aaaa_answer(records.host(), 0, a, flush_aaaa)?;
+  }
+  // RFC 6762 §6.1 / §10.1: retract any previously emitted instance NSEC with
+  // TTL=0 so peers evict the negative cache entry within one second instead of
+  // letting it outlive the service or rename (#146). Placed in Additional
+  // matching `push_service_nsec` and `transmitted_envelope`.
+  if include_nsec {
+    let (types, len) = instance_rrset_types_array(records);
+    let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+    b.push_nsec_additional(records.instance(), 0, types, true)?;
   }
   Ok(())
 }
@@ -1278,30 +1291,29 @@ pub(crate) struct EmittedRecords {
   /// announcement always carries it, a §7.1-filtered response carries it only
   /// when some positive answer survived, a §6.7 legacy unicast reply never
   /// carries it — and [`push_service_nsec`] rolls it back when the buffer is
-  /// full. It is not a goodbye-able record (a §10.1 goodbye emits no NSEC), so
-  /// it is deliberately outside [`Self::is_empty`] and
-  /// `GoodbyeOwnership::any_instance`; what reads it is the endpoint's
-  /// relinquished-RRset screen, which must know which record IDENTITIES this
-  /// endpoint actually put on the wire.
+  /// full. Included in [`Self::is_empty`] so a §10.1 goodbye withdraws any
+  /// emitted NSEC with TTL=0 (#146), and also read by the endpoint's
+  /// relinquished-RRset screen.
   nsec: bool,
 }
 
 impl EmittedRecords {
-  /// True when nothing positive-TTL reached the wire (every record was §7.1
-  /// suppressed → a header-only response): the caller must not send it and
-  /// latches no goodbye ownership.
-  ///
-  /// [`Self::nsec`] is NOT a term here, and cannot be: the NSEC is an
-  /// Additional-section hint that only ever rides a message some positive answer
-  /// already survived into, so it can never be the sole emitted record. Counting
-  /// it would make this predicate — which is the SEND decision — circular.
+  /// True when at least one positive record (PTR, SRV, TXT, subtype PTR, A, or
+  /// AAAA) was emitted.
+  pub(crate) fn has_positive(&self) -> bool {
+    self.ptr
+      || self.srv
+      || self.txt
+      || !self.subtypes.is_empty()
+      || !self.a.is_empty()
+      || !self.aaaa.is_empty()
+  }
+
+  /// True when nothing reached the wire (no positive record and no §6.1 NSEC):
+  /// the caller must not send a header-only response and owes no §10.1
+  /// goodbye.
   pub fn is_empty(&self) -> bool {
-    !self.ptr
-      && !self.srv
-      && !self.txt
-      && self.subtypes.is_empty()
-      && self.a.is_empty()
-      && self.aaaa.is_empty()
+    !self.has_positive() && !self.nsec
   }
 
   /// True when this send put a record the INSTANCE NAME uniquely owns on the
@@ -1408,19 +1420,23 @@ impl EmittedRecords {
   /// PTRs survive is a question about the REPLACEMENT'S record set, which only
   /// the endpoint can answer — hence the two flags rather than a rule here.
   ///
-  /// The §6.1 NSEC goes with the superseded records: a goodbye never emits one,
-  /// so keeping it could only ever hold an item open with nothing to send.
+  /// `keep_nsec` retains the §6.1 instance NSEC when the replacement did not
+  /// emit a superseding cache-flushed NSEC on this family (e.g. its best-effort
+  /// NSEC push rolled back under a tight buffer), so the old negative entry is
+  /// still retracted with TTL=0.
   pub(crate) fn keep_only_shared_ptrs(
     &mut self,
     type_ptr: bool,
     subtypes_left: bool,
     superseded_subtypes: &[crate::Name],
+    keep_nsec: bool,
   ) {
     let mut kept_subtypes = core::mem::take(&mut self.subtypes);
     kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
     *self = Self {
       ptr: self.ptr && type_ptr,
       subtypes: kept_subtypes,
+      nsec: self.nsec && keep_nsec,
       ..Self::default()
     };
   }
@@ -1593,17 +1609,10 @@ where
     }
   }
 
-  // RFC 6762 §6.1 negative responses (Additional section). Only ride along when
-  // at least one positive answer survived §7.1 suppression: an all-suppressed
-  // response is header-only and the caller drops it (it keys the send decision on
-  // `emitted.is_empty()`), so a lone NSEC there would never reach the wire — and
-  // a querier that already holds every record we own does not need it.
-  //
-  // It is not a goodbye-able owned record, so it changes neither `is_empty` nor
-  // what a §10.1 goodbye withdraws — but it IS a record identity this endpoint
-  // put on its instance name, so it is reported, and reported only when the
-  // best-effort push actually kept it.
-  if !emitted.is_empty() {
+  // RFC 6762 §6.1 negative responses (Additional section). Ride along when at
+  // least one positive answer survived §7.1 suppression, and report whether
+  // the best-effort push actually kept the NSEC.
+  if emitted.has_positive() {
     emitted.nsec = push_service_nsec(&mut b, records);
   }
 
