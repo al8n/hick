@@ -46,6 +46,27 @@ probes here are statement and match-ARM REORDERINGS — the loopback block moved
 after the snapshot lookup, the IPv4-mapped arm removed from ahead of the
 multicast test — which no operator it has can generate. Running it as well would
 add breadth; it would not add these.
+
+Historical #107 probe-ID cross-reference (original 13 probes reconstructed into
+the executable set below):
+  * M1 wrong-interface             -> link-gate-precedes-the-group-arm
+  * M2 capability-fallback-open    -> iface-witness-lost-refuses,
+                                      destination-witness-lost-refuses
+  * M3 loopback-by-source-address  -> loopback-source-is-scoped-to-the-binding
+  * M4 scope-witness-dropped       -> scope-id-is-a-second-link-witness
+  * M5 group-arm-widened           -> mdns-group-is-two-addresses-not-a-scope
+  * M6 foreign-multicast fallthrough -> the-empty-snapshot-arm-defers-only-the-residual
+  * M7 link-local third arm        -> the-link-local-prefix-is-seeded-not-derived,
+                                      the-seed-needs-the-link-to-have-been-established
+  * M8 refresh-wrong-interface     -> lives in hick-udp/src/onlink.rs (covered
+                                      by hick-udp's refresh unit tests)
+  * N1 directed-broadcast          -> held-destination-is-identity-not-prefix,
+                                      unenumerated-ipv4-residual-refused-with-ipv4-prefixes
+  * N2 drop limited broadcast      -> limited-broadcast-is-classified-and-refused
+  * N3 both broadcast guards       -> N1 + N2 probes combined
+  * N4 drop is_unspecified         -> unspecified-ipv4-destination-is-classified-and-refused,
+                                      unspecified-ipv6-destination-is-classified-and-refused
+  * N5 prefix bounds               -> an-over-wide-prefix-is-rejected-not-clamped
 """
 
 from __future__ import annotations
@@ -291,6 +312,50 @@ PROBES: tuple[Probe, ...] = (
         find="    return link.is_loopback() && arrived_on_bound_interface(src, link, iface).is_ok();",
         replace="    return true;",
         caught_by="loopback_is_on_link_for_a_loopback_bound_endpoint_and_nobody_else",
+    ),
+    Probe(
+        name="limited-broadcast-is-classified-and-refused",
+        why=(
+            "RFC 919's limited broadcast `255.255.255.255` is named directly by "
+            "`classify_unheld` so even an unenumerated snapshot refuses it as "
+            "`BroadcastAddressed` instead of letting it fall into the residual."
+        ),
+        file=LIB,
+        find="      } else if a == Ipv4Addr::BROADCAST {",
+        replace="      } else if false {",
+        caught_by="an_empty_snapshot_refuses_the_destination_classes_it_can_still_decide",
+    ),
+    Probe(
+        name="unspecified-ipv4-destination-is-classified-and-refused",
+        why=(
+            "An unspecified IPv4 destination (`0.0.0.0`) has no §11 arm and must "
+            "be refused explicitly as `UnspecifiedDestination`, even when the "
+            "local address snapshot is unenumerated."
+        ),
+        file=LIB,
+        find="""      } else if a.is_unspecified() {
+        Refuse::UnspecifiedDestination
+      } else if a == Ipv4Addr::BROADCAST {""",
+        replace="""      } else if false {
+        Refuse::UnspecifiedDestination
+      } else if a == Ipv4Addr::BROADCAST {""",
+        caught_by="an_empty_snapshot_refuses_the_destination_classes_it_can_still_decide",
+    ),
+    Probe(
+        name="unspecified-ipv6-destination-is-classified-and-refused",
+        why=(
+            "An unspecified IPv6 destination (`::`) has no §11 arm and must be "
+            "refused explicitly as `UnspecifiedDestination`, even when the "
+            "local address snapshot is unenumerated."
+        ),
+        file=LIB,
+        find="""      } else if a.is_unspecified() {
+        Refuse::UnspecifiedDestination
+      } else if a.to_ipv4_mapped().is_some() {""",
+        replace="""      } else if false {
+        Refuse::UnspecifiedDestination
+      } else if a.to_ipv4_mapped().is_some() {""",
+        caught_by="an_empty_snapshot_refuses_the_destination_classes_it_can_still_decide",
     ),
     Probe(
         name="ipv4-mapped-arm-precedes-the-multicast-test",
