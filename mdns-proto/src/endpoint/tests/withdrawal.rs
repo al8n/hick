@@ -10484,11 +10484,16 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
     )
   };
   let mut t_m = StdInstant::now();
+  let mut recs_m1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("Merge1._ipp._tcp.local.").unwrap(),
+    host_m.clone(),
+    634,
+    120,
+  );
+  recs_m1.add_a(ip4);
   let h_m1 = e
-    .try_register_service(
-      ServiceSpec::new(make_dual("Merge1._ipp._tcp.local.", &host_m, 634, false)),
-      t_m,
-    )
+    .try_register_service(ServiceSpec::new(recs_m1), t_m)
     .unwrap();
   let h_m2 = e
     .try_register_service(
@@ -10554,14 +10559,23 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
     FamilyAttempt::Accepted { at: t_m },
     FamilyAttempt::NoSocket,
   );
-  // All three survivors hold pending host rescues; retire h_m1 onto h_m2
-  // (merging into h_m2's existing pending_rescue), then retire h_m2 onto h_m3.
+  // Shared-host coalescing elects h_m1 (A-only) for A and h_m2 (dual-stack)
+  // for AAAA; retiring h_m1 merges A into h_m2's existing AAAA rescue, and
+  // retiring h_m2 hands both A and AAAA to h_m3.
   assert!(e.service(h_m1).unwrap().has_pending_rescue());
   assert!(e.service(h_m2).unwrap().has_pending_rescue());
-  assert!(e.service(h_m3).unwrap().has_pending_rescue());
+  assert!(!e.service(h_m3).unwrap().has_pending_rescue());
   e.unregister_service(h_m1, t_m);
   assert!(e.service(h_m2).unwrap().has_pending_rescue());
   e.unregister_service(h_m2, t_m);
   assert!(e.service(h_m3).unwrap().has_pending_rescue());
+  let t_m3 = e.poll_service_timeout(h_m3).unwrap().max(t_m);
+  let tx_m3 = e
+    .poll_service_transmit(h_m3, t_m3, &mut buf)
+    .unwrap()
+    .expect("h_m3 must emit merged A and AAAA rescues");
+  let r_m3 = MessageReader::try_parse(&buf[..tx_m3.size()]).unwrap();
+  assert!(r_m3.answers().any(|rr| rr.rtype() == ResourceType::A));
+  assert!(r_m3.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
 }
 
