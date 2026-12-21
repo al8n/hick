@@ -10253,7 +10253,7 @@ fn probe_defense_ipv6_spacing_failure_fairness_and_sibling_clear() {
 #[test]
 fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
   use crate::{
-    service::{EmittedRecords, EmittedSubtypes, WithdrawalSnapshot},
+    service::{EmittedRecords, EmittedSubtypes, RenameGoodbyeHandoff, WithdrawalSnapshot},
     transmit::FamilyAttempt,
     wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
   };
@@ -10289,20 +10289,31 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
     r
   };
 
-  // Part A: Subtype goodbye rescue + asymmetric two-family response re-encoding
-  // with non-spinning NoSocket on the larger family.
+  // Part A: Detached subtype goodbye rescue + asymmetric two-family response
+  // re-encoding with non-spinning NoSocket on the larger family.
   let recs_live = make_dual("SubLive._ipp._tcp.local.", &host, 631, true);
   let recs_sib = make_dual("SubSib._ipp._tcp.local.", &host, 632, false);
-  let recs_w = make_dual("SubW._ipp._tcp.local.", &host, 633, false);
+  let sub_name = recs_live.subtype_names()[0].clone();
+  let w_v4 = EmittedRecords::with_emitted_subtypes(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_name]),
+    false,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs_live.clone(), [w_v4, EmittedRecords::default()]),
+    now,
+    false,
+  );
 
   let h_live = e
     .try_register_service(ServiceSpec::new(recs_live.clone()), now)
     .unwrap();
   let h_sib = e
     .try_register_service(ServiceSpec::new(recs_sib), now)
-    .unwrap();
-  let h_w = e
-    .try_register_service(ServiceSpec::new(recs_w), now)
     .unwrap();
 
   let mut buf = std::vec![0u8; 4096];
@@ -10329,23 +10340,8 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
     .checked_add_duration(core::time::Duration::from_secs(2))
     .unwrap();
 
-  // Trigger a goodbye from an old instance matching `SubLive` (with subtype)
-  // so `SubLive` rescues its subtype PTR + A on IPv4 via `write_rescue`.
-  let sub_name = recs_live.subtype_names()[0].clone();
-  let w_v4 = EmittedRecords::with_emitted_subtypes(
-    true,
-    true,
-    true,
-    std::vec![ip4],
-    std::vec::Vec::new(),
-    EmittedSubtypes::Subset(std::vec![sub_name]),
-    false,
-  );
-  e.begin_withdrawal(
-    h_w,
-    WithdrawalSnapshot::announced(recs_live.clone(), [w_v4, EmittedRecords::default()]),
-    now,
-  );
+  // Detached predecessor emits its IPv4 goodbye carrying PTR + subtype PTR ->
+  // triggers cross-family subtype rescue on `h_live` via `write_rescue`.
   let tx_gb = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   e.note_withdrawal_result(
     tx_gb.token(),
@@ -10357,7 +10353,7 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
   let tx_res = e
     .poll_service_transmit(h_live, t_res, &mut buf)
     .unwrap()
-    .expect("h_live must rescue subtype PTR and host A");
+    .expect("h_live must rescue subtype PTR");
   let r_res = MessageReader::try_parse(&buf[..tx_res.size()]).unwrap();
   assert!(r_res.answers().any(|rr| rr.rtype() == ResourceType::Ptr));
   let _ = e.note_service_transmit_outcome(
@@ -10370,22 +10366,7 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
       FamilyAttempt::GateShut
     },
   );
-  // Drain sibling's matching rescue too so `h_sib` is quiescent.
-  if let Some(t_s) = e.poll_service_timeout(h_sib)
-    && t_s
-      <= t_res
-        .checked_add_duration(core::time::Duration::from_secs(1))
-        .unwrap()
-    && let Ok(Some(_)) = e.poll_service_transmit(h_sib, t_s, &mut buf)
-  {
-    let _ = e.note_service_transmit_outcome(
-      h_sib,
-      t_s,
-      FamilyAttempt::Accepted { at: t_s },
-      FamilyAttempt::Accepted { at: t_s },
-    );
-  }
-  assert!(e.force_remove_service(h_w, t_res));
+  assert!(!e.service(h_live).unwrap().has_pending_rescue());
 
   // Advance 1100 ms past rescue (`rescue_spacing_active` is STILL true within
   // 2 s, while all prior 1-second floors have expired!).
@@ -10495,9 +10476,14 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
   // retire in sequence onto a survivor that already holds a pending rescue
   // (exercises `apply_host_rescue_handoff` merge onto existing `pending_rescue`
   // AND `HostRescueHandoff::merge`).
-  let mut t_m = t_second
-    .checked_add_duration(core::time::Duration::from_secs(3))
-    .unwrap();
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut t_m = StdInstant::now();
   let h_m1 = e
     .try_register_service(
       ServiceSpec::new(make_dual("Merge1._ipp._tcp.local.", &host_m, 634, false)),
