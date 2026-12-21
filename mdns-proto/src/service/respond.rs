@@ -507,17 +507,22 @@ pub(crate) fn same_srv_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
     && a.host().same_owner(b.host())
 }
 
-/// Whether `a` and `b` assert the exact same canonical TXT RDATA (treating
-/// RFC 6763 §6.1's empty slice and single zero-length segment as identical).
+/// Whether `a` and `b` assert the exact same canonical TXT RDATA (matching
+/// [`write_canonical_txt`]: segments longer than 255 bytes are skipped, and an
+/// empty segment sequence is identical to a single zero-length segment per RFC
+/// 6763 §6.1).
 pub(crate) fn same_txt_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
-  fn normalize_txt(segs: &[std::vec::Vec<u8>]) -> &[std::vec::Vec<u8>] {
-    if segs.len() == 1 && segs.first().is_some_and(std::vec::Vec::is_empty) {
-      &[]
-    } else {
-      segs
-    }
+  let mut ia = a
+    .txt_segments()
+    .filter(|seg| seg.len() <= usize::from(u8::MAX));
+  let mut ib = b
+    .txt_segments()
+    .filter(|seg| seg.len() <= usize::from(u8::MAX));
+  match (ia.next(), ib.next()) {
+    (None, None) => true,
+    (None, Some(s)) | (Some(s), None) => s.is_empty() && ia.next().is_none() && ib.next().is_none(),
+    (Some(sa), Some(sb)) => sa == sb && ia.eq(ib),
   }
-  normalize_txt(a.txt_segments()) == normalize_txt(b.txt_segments())
 }
 
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the

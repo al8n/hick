@@ -5377,13 +5377,13 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
 
 /// Regression: when a same-name replacement changes SRV, TXT, or the RFC 6762
 /// §6.1 NSEC bitmap within §10.2's 1-second cache-flush grace period (e.g.
-/// reclaiming with `host = instance` and a new TXT record while probing is
-/// disabled), supersession must NOT cancel the predecessor's changed SRV, TXT,
-/// or NSEC withdrawals:
+/// reclaiming with its host name equal to the instance name and a new TXT
+/// record while probing is disabled), supersession must NOT cancel the
+/// predecessor's changed SRV, TXT, or NSEC withdrawals:
 /// - Inside the 1 s grace window: matching PTR is retired immediately, while
 ///   changed SRV, TXT, and NSEC stay owed and drain explicitly with TTL=0 and
-///   `cache_flush = false`, evicting only the stale old entries from peer
-///   caches while leaving the replacement's live entries intact (even if the
+///   cache-flush cleared, evicting only the stale old entries from peer caches
+///   while leaving the replacement's live entries intact (even if the
 ///   replacement immediately unregisters).
 /// - Outside the 1 s grace window: a confirmed multicast send retires changed
 ///   unique RRtypes ONLY for the RRtypes that post-grace send actually emitted
