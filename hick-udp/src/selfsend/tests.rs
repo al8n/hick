@@ -843,7 +843,7 @@ fn full_tracker(sent: ClockPair, aged_from: Option<StdInstant>) -> SelfSendTrack
           // Derived here as `record` derives it, so a fixture cannot seed a
           // class its own bytes disagree with. See `SendClass`.
           class: SendClass::of(&body),
-          is_goodbye: is_goodbye_candidate(&body),
+          is_goodbye: super::is_goodbye_candidate(&body),
           body,
           generation: 0,
           superseded: false,

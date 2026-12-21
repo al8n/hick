@@ -3768,7 +3768,7 @@ fn external_counting_pools_route_services_and_queries_in_linear_passes() {
     next_calls: &'a Cell<usize>,
   }
 
-  impl<'a, I: Iterator> Iterator for CountingIter<'a, I> {
+  impl<I: Iterator> Iterator for CountingIter<'_, I> {
     type Item = I::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -3931,19 +3931,12 @@ fn external_counting_pools_route_services_and_queries_in_linear_passes() {
   // Response packet carrying:
   // - 1 Answer A for `other-target.local.` (matches 2 of 20 queries)
   // - 1 Additional A for `ext-pool.local.` (host conflict for h1, matches 0 of 20 queries)
-  let mut rbuf = [0u8; 256];
-  let r_len = {
-    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
-      &mut rbuf,
-      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
-    )
-    .unwrap();
-    b.push_a_answer(&target_q, 120, Ipv4Addr::new(192, 0, 2, 77), true)
-      .unwrap();
-    b.push_a_additional(&host, 120, Ipv4Addr::new(192, 0, 2, 100), true)
-      .unwrap();
-    b.finish().unwrap()
-  };
+  let mut rbuf = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  rbuf.extend_from_slice(b"\x0cother-target\x05local\x00");
+  rbuf.extend_from_slice(&[0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 77]);
+  rbuf.extend_from_slice(b"\x08ext-pool\x05local\x00");
+  rbuf.extend_from_slice(&[0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 100]);
+  let r_len = rbuf.len();
 
   ep.dispatched.clear();
   ep.services.iter_calls.set(0);
@@ -4369,6 +4362,6 @@ fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_ques
     2,
     "Endpoint::handle must use for_each_mut for both eager answers and duplicate questions"
   );
-  assert_eq!(ep.collected_answers(qh).unwrap().count(), 1);
+  assert_eq!(ep.collected_answers(qh).count(), 1);
 }
 
