@@ -1216,7 +1216,7 @@ where
             let mut chosen_key: Option<usize> = None;
             let mut chosen_has_rescue = false;
             let mut chosen_exposed = false;
-            let mut chosen_raw = usize::MAX;
+            let mut chosen_raw = u32::MAX;
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle
@@ -1290,7 +1290,7 @@ where
             let mut chosen_key: Option<usize> = None;
             let mut chosen_has_rescue = false;
             let mut chosen_exposed = false;
-            let mut chosen_raw = usize::MAX;
+            let mut chosen_raw = u32::MAX;
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle

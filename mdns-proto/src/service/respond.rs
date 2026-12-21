@@ -1788,7 +1788,7 @@ pub(crate) fn write_rescue(
         }
         emitted.a = distinct_a;
       } else if b
-        .try_with_checkpoint(|scope| {
+        .try_with_checkpoint(|scope| -> Result<(), EncodeError> {
           for a in &distinct_a {
             scope.push_a_answer(records.host(), ttl, *a, true)?;
           }
@@ -1814,7 +1814,7 @@ pub(crate) fn write_rescue(
         }
         emitted.aaaa = distinct_aaaa;
       } else if b
-        .try_with_checkpoint(|scope| {
+        .try_with_checkpoint(|scope| -> Result<(), EncodeError> {
           for a in &distinct_aaaa {
             scope.push_aaaa_answer(records.host(), ttl, *a, true)?;
           }
