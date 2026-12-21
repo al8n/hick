@@ -498,6 +498,28 @@ pub(crate) fn same_nsec_bitmap(a: &ServiceRecords, b: &ServiceRecords) -> bool {
   la == lb && ta.get(..la) == tb.get(..lb)
 }
 
+/// Whether `a` and `b` assert the exact same SRV RDATA (priority, weight, port,
+/// and case-folded target owner name).
+pub(crate) fn same_srv_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  a.priority() == b.priority()
+    && a.weight() == b.weight()
+    && a.port() == b.port()
+    && a.host().same_owner(b.host())
+}
+
+/// Whether `a` and `b` assert the exact same canonical TXT RDATA (treating
+/// RFC 6763 §6.1's empty slice and single zero-length segment as identical).
+pub(crate) fn same_txt_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  fn normalize_txt(segs: &[std::vec::Vec<u8>]) -> &[std::vec::Vec<u8>] {
+    if segs.len() == 1 && segs.first().is_some_and(std::vec::Vec::is_empty) {
+      &[]
+    } else {
+      segs
+    }
+  }
+  normalize_txt(a.txt_segments()) == normalize_txt(b.txt_segments())
+}
+
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the
 /// identity form [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) yields
 /// for a peer's record: `next_name` — the owner name itself (§6.1) — in
@@ -1111,7 +1133,7 @@ pub(crate) fn write_goodbye(
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
-  flush_nsec: bool,
+  flush_instance: bool,
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
@@ -1131,7 +1153,7 @@ pub(crate) fn write_goodbye(
     aaaa_addrs,
     flush_a,
     flush_aaaa,
-    flush_nsec,
+    flush_instance,
   )?;
   b.finish()
 }
@@ -1154,7 +1176,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
-  flush_nsec: bool,
+  flush_instance: bool,
 ) -> Result<(), EncodeError> {
   // the instance-owned PTR/SRV/TXT are withdrawn INDEPENDENTLY — §7.1
   // known-answer suppression can put only a subset of them on the wire, and a
@@ -1170,13 +1192,13 @@ fn push_goodbye_records<const COMP_N: usize>(
       records.weight(),
       records.port(),
       records.host(),
-      true,
+      flush_instance,
     )?;
   }
   if include_txt {
     // Pass the TXT segments straight through: push_txt_answer takes an iterator of
     // `AsRef<[u8]>`, so no per-segment `Vec` clone is needed on this path.
-    b.push_txt_answer(records.instance(), 0, records.txt_segments(), true)?;
+    b.push_txt_answer(records.instance(), 0, records.txt_segments(), flush_instance)?;
   }
   // RFC 6763 §7.1 subtype PTRs are instance-associated (target = instance), so
   // they are withdrawn with the instance records (TTL 0, shared → no flush bit).
@@ -1208,7 +1230,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   if include_nsec {
     let (types, len) = instance_rrset_types_array(records);
     let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
-    b.push_nsec_additional(records.instance(), 0, types, flush_nsec)?;
+    b.push_nsec_additional(records.instance(), 0, types, flush_instance)?;
   }
   Ok(())
 }
@@ -1427,39 +1449,37 @@ impl EmittedRecords {
     self.nsec |= other.nsec;
   }
 
-  /// Narrow this report to the SHARED PTRs a caller says are still owed a
-  /// retraction, dropping everything else it recorded.
-  ///
-  /// The one caller is the reclaim-cancel in
-  /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome),
-  /// and the asymmetry it needs is RFC 6762's own. A same-name replacement's
-  /// §10.2 announcement carries the SRV and TXT with the cache-flush bit, so it
-  /// SUPERSEDES the stale unique records at that instance name and the goodbye
-  /// for them has nothing left to do. It supersedes no SHARED record it does not
-  /// itself carry: a PTR is owned by a browse name, arrives with no cache-flush
-  /// bit, and is retracted only by its own §10.1 TTL=0 goodbye. So which shared
-  /// PTRs survive is a question about the REPLACEMENT'S record set, which only
-  /// the endpoint can answer — hence the two flags rather than a rule here.
-  ///
-  /// `keep_nsec` retains the §6.1 instance NSEC when the replacement did not
-  /// emit a superseding cache-flushed NSEC on this family (e.g. its best-effort
-  /// NSEC push rolled back under a tight buffer), so the old negative entry is
-  /// still retracted with TTL=0.
-  pub(crate) fn keep_only_shared_ptrs(
+  /// Clear the specific instance records that a same-name replacement's
+  /// confirmed multicast transmission superseded on this family, preserving
+  /// any record the replacement did not emit (e.g. KAS-suppressed records,
+  /// dropped subtype PTRs, omitted NSEC) or whose RDATA changed inside RFC
+  /// 6762 §10.2's 1-second cache-flush grace window.
+  pub(crate) fn clear_superseded(
     &mut self,
-    type_ptr: bool,
+    clear_ptr: bool,
+    clear_srv: bool,
+    clear_txt: bool,
     configured_subtypes: &[crate::Name],
     superseded_subtypes: &[crate::Name],
-    keep_nsec: bool,
+    clear_nsec: bool,
   ) {
-    let mut kept_subtypes = core::mem::take(&mut self.subtypes);
-    kept_subtypes.keep_excluding(configured_subtypes, superseded_subtypes);
-    *self = Self {
-      ptr: self.ptr && type_ptr,
-      subtypes: kept_subtypes,
-      nsec: self.nsec && keep_nsec,
-      ..Self::default()
-    };
+    if clear_ptr {
+      self.ptr = false;
+    }
+    if clear_srv {
+      self.srv = false;
+    }
+    if clear_txt {
+      self.txt = false;
+    }
+    if !superseded_subtypes.is_empty() {
+      self
+        .subtypes
+        .keep_excluding(configured_subtypes, superseded_subtypes);
+    }
+    if clear_nsec {
+      self.nsec = false;
+    }
   }
 
   /// Whether the instance PTR was emitted.

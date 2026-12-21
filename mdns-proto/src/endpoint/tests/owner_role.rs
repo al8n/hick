@@ -1545,7 +1545,7 @@ fn surviving_rename_blocks_cross_role_reuse_until_ttl0_nsec_goodbye_drains() {
 
   assert_eq!(
     e.service(h).unwrap().name().as_str(),
-    "Desk-1._ipp._tcp.local.",
+    "desk-1._ipp._tcp.local.",
     "service renamed away from Desk"
   );
   assert!(

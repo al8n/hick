@@ -69,6 +69,12 @@ cfg_heap! {
   /// pending sends, to prevent a stale withdrawing route from pinning the name
   /// slot indefinitely.
   const WITHDRAWAL_CEILING: core::time::Duration = core::time::Duration::from_secs(2);
+
+  /// RFC 6762 §10.2 cache-flush grace period: peer caches protect records less
+  /// than one second old from cache-flush eviction, so a same-name replacement
+  /// with changed SRV/TXT/NSEC RDATA cannot rely on cache-flush supersession
+  /// until a confirmed multicast send lands at or after this bound.
+  const CACHE_FLUSH_GRACE: core::time::Duration = core::time::Duration::from_secs(1);
 }
 
 cfg_heap! {
@@ -382,6 +388,11 @@ cfg_heap! {
     /// Hard force-complete deadline.  The item is terminated at or after this
     /// instant regardless of debt (anti-pin guard).
     ceiling_at: I,
+    /// Earliest instant at which RFC 6762 §10.2 cache-flush from a same-name
+    /// replacement can evict predecessor records whose RDATA changed (`now +
+    /// CACHE_FLUSH_GRACE`). `None` on clock overflow (fails closed: changed
+    /// identities continue draining explicitly with TTL=0).
+    grace_until: Option<I>,
     /// Per-family flag set once a FINAL goodbye has been emitted AT/past the
     /// ceiling for that family. When both owing families carry identical
     /// payloads both flags flip together; when their payloads differ each

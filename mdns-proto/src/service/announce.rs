@@ -136,16 +136,33 @@ where
   /// no patience bound rescues it: the core's patience excuses a MISSING family,
   /// not a round that can succeed on none of them. A §6 / §6.7 / RFC 6763 §9
   /// reply never retires anything.
+  /// Additionally returns any multicast [`respond::EmittedRecords`] confirmed
+  /// for the current name in THIS call together with each family's acceptance
+  /// timestamp so the endpoint can retire superseded records on detached
+  /// goodbyes per record and per family.
   pub(crate) fn note_transmit_outcome(
     &mut self,
     now: I,
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
-  ) -> TransmitConfirm {
+  ) -> (
+    TransmitConfirm,
+    Option<(respond::EmittedRecords, [Option<I>; 2])>,
+  ) {
     let kind = match self.awaiting_confirm.take() {
       Some(k) => k,
-      None => return TransmitConfirm::NOTHING,
+      None => return (TransmitConfirm::NOTHING, None),
     };
+    let accepted_at = [
+      match v4 {
+        FamilyAttempt::Accepted { at } => Some(at),
+        _ => None,
+      },
+      match v6 {
+        FamilyAttempt::Accepted { at } => Some(at),
+        _ => None,
+      },
+    ];
     let delivery = FamilyAttempt::project(v4, v6);
     // THE anchor, folded here rather than by the driver: earliest acceptance
     // across families, falling back to the driver's own instant for a round that
@@ -170,8 +187,8 @@ where
       delivery.any_delivered(),
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
-    self.settle_confirm(now, kind, delivery);
-    confirm
+    let mcast_emitted = self.settle_confirm(now, kind, delivery);
+    (confirm, mcast_emitted.map(|e| (e, accepted_at)))
   }
 
   /// Test-only: confirm from a projected delivery SHAPE, discarding the verdict.
@@ -196,7 +213,12 @@ where
   /// and the attempts are projected. Split out so the projection, the anchor fold
   /// and the retirement decision read as one block above the lifecycle arms they
   /// feed.
-  pub(super) fn settle_confirm(&mut self, now: I, kind: AwaitingConfirm, delivery: TransmitDelivery) {
+  pub(super) fn settle_confirm(
+    &mut self,
+    now: I,
+    kind: AwaitingConfirm,
+    delivery: TransmitDelivery,
+  ) -> Option<respond::EmittedRecords> {
     match kind {
       AwaitingConfirm::Probe => {
         // §8.1's conflict window opens at the FIRST probe packet that is sent,
@@ -304,7 +326,7 @@ where
           ) {
             self.lifecycle_deadline = announce_deadline(now, 1);
           }
-          return;
+          return None;
         }
         // At least one obligated link accepted it → peers reachable over THAT
         // link may now hold these records, so latch goodbye ownership for
@@ -318,9 +340,6 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
-        for (slot, delivered) in self.announced_on.iter_mut().zip(delivery.delivered_on()) {
-          *slot |= delivered;
-        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -334,7 +353,7 @@ where
           // so the first all-delivered confirm resumes from here.
           self.arm_announcement(now, advance);
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
-          return;
+          return Some(emitted);
         }
         // The phase advances. Only a genuine delivery earns the credit that goes
         // with it: `announcements_tx` counts datagrams confirmed by every
@@ -397,6 +416,7 @@ where
           // rather than reset by it.
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
         }
+        return Some(emitted);
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
@@ -448,6 +468,9 @@ where
           // on the link, and the next winning `ProbeProposal` was then dropped
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
+          if matches!(class, SendClass::Multicast) {
+            return Some(emitted);
+          }
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -493,7 +516,7 @@ where
           }
         }
         if !delivery.any_delivered() {
-          return;
+          return None;
         }
         match records {
           // A probe is a QUESTION (§8.1): it advertised nothing, so there is
@@ -547,7 +570,7 @@ where
             if instance.is_empty() {
               // §7.1 trimmed every instance record: the old name put nothing in
               // any peer cache, so it has nothing to withdraw.
-              return;
+              return None;
             }
             // The old name's exposure is per family for the same reason the
             // live latch is: only the families that ACCEPTED this datagram put
@@ -593,6 +616,7 @@ where
         }
       }
     }
+    None
   }
 
   /// Void the LIFECYCLE meaning of a live commit token at a regression to

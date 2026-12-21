@@ -4988,7 +4988,26 @@ fn nsec_only_exposure_and_per_family_asymmetry_withdraw_nsec_with_ttl0() {
   let repl = e3
     .try_register_service(ServiceSpec::new(recs), t0)
     .unwrap();
-  e3.reclaim_detached_goodbyes(repl, &inst, [true, true], [true, false]);
+  let v4_full = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  let v6_no_nsec = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e3.reclaim_detached_goodbyes(repl, &inst, &v4_full, [Some(t0), None], false);
+  e3.reclaim_detached_goodbyes(repl, &inst, &v6_no_nsec, [None, Some(t0)], false);
   assert_eq!(
     e3.detached_withdrawal_owed_for(&inst),
     Some([0, super::super::WITHDRAWAL_SENDS]),
@@ -5356,13 +5375,19 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   );
 }
 
-/// Regression: when a same-name replacement changes the RFC 6762 §6.1 NSEC
-/// bitmap (e.g. `{TXT, SRV}` -> `{A, TXT, SRV}` by reclaiming the name as its
-/// own host) within §10.2's 1-second cache-flush grace period, supersession
-/// must NOT cancel the predecessor's old NSEC withdrawal. The predecessor must
-/// explicitly retire the old `{TXT, SRV}` NSEC with TTL=0 and `cache_flush=false`,
-/// evicting only the stale negative entry from peer caches while leaving the
-/// replacement's live `{A, TXT, SRV}` NSEC intact.
+/// Regression: when a same-name replacement changes SRV, TXT, or the RFC 6762
+/// §6.1 NSEC bitmap within §10.2's 1-second cache-flush grace period (e.g.
+/// reclaiming with `host = instance` and a new TXT record while probing is
+/// disabled), supersession must NOT cancel the predecessor's changed SRV, TXT,
+/// or NSEC withdrawals:
+/// - Inside the 1 s grace window: matching PTR is retired immediately, while
+///   changed SRV, TXT, and NSEC stay owed and drain explicitly with TTL=0 and
+///   `cache_flush = false`, evicting only the stale old entries from peer
+///   caches while leaving the replacement's live entries intact (even if the
+///   replacement immediately unregisters).
+/// - Outside the 1 s grace window: a confirmed multicast send retires changed
+///   unique RRtypes ONLY for the RRtypes that post-grace send actually emitted
+///   (e.g. if NSEC was omitted under buffer pressure, old NSEC still drains).
 #[test]
 fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replacement() {
   use crate::{
@@ -5370,7 +5395,14 @@ fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replac
     wire::ResourceClass,
   };
 
-  let mut e = build_endpoint();
+  let build_no_probe = || {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut e = build_no_probe();
   let mut peer = build_endpoint();
   let mut now = StdInstant::now();
   let peer_src: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
@@ -5379,24 +5411,42 @@ fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replac
   let old_host = Name::try_from_str("other.local.").unwrap();
   let ip = Ipv4Addr::new(192, 168, 1, 88);
 
-  // Predecessor had `host = other.local.` -> NSEC bitmap `{TXT, SRV}`.
+  // Predecessor had `host = other.local.` and TXT `v=1` -> NSEC `{TXT, SRV}`.
   let mut old_recs = ServiceRecords::new(stype.clone(), desk.clone(), old_host, 631, 120);
   old_recs.add_a(ip);
+  old_recs.add_txt_segment(b"v=1".to_vec());
   let mut buf = std::vec![0u8; 4096];
   let (n_old, wrote_old) = crate::service::respond::write_announce(&old_recs, &mut buf).unwrap();
   assert!(wrote_old);
   let _ = peer
-    .handle(now, Received::new(peer_src, &buf[..n_old], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer_src, &buf[..n_old], Provenance::NotFromUs),
+    )
     .unwrap();
   assert_eq!(
-    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    1
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Srv, ResourceClass::In),
+    1
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Txt, ResourceClass::In),
     1
   );
 
   // Predecessor renames away, leaving a reclaimable detached goodbye.
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff::announced(
-      old_recs,
+      old_recs.clone(),
       on_both(
         EmittedRecords::new(
           true,
@@ -5415,68 +5465,108 @@ fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replac
     false,
   );
 
-  // Replacement rapidly reclaims `desk` with `host = desk` (bitmap `{A, TXT, SRV}`).
+  // Replacement rapidly reclaims `desk` with `host = desk` (SRV + NSEC changed)
+  // and TXT `v=2` (TXT changed), with probing disabled.
   let mut repl_recs = ServiceRecords::new(stype, desk.clone(), desk.clone(), 631, 120);
   repl_recs.add_a(ip);
+  repl_recs.add_txt_segment(b"v=2".to_vec());
   let repl = e
     .try_register_service(ServiceSpec::new(repl_recs.clone()), now)
     .unwrap();
 
   // Replacement announces within 1 second of `old`'s announcement so RFC 6762
-  // §10.2's grace window preserves BOTH NSEC bitmaps in the peer cache.
+  // §10.2's grace window preserves BOTH old and new SRV/TXT/NSEC in peer cache.
   let within_grace = now
     .checked_add_duration(core::time::Duration::from_millis(200))
     .unwrap();
-  let (n_repl, wrote_repl) = crate::service::respond::write_announce(&repl_recs, &mut buf).unwrap();
-  assert!(wrote_repl);
+  e.handle_service_timeout(repl, within_grace).unwrap();
+  let tx_repl = e
+    .poll_service_transmit(repl, within_grace, &mut buf)
+    .unwrap()
+    .expect("no-probe replacement announces immediately");
   let _ = peer
     .handle(
       within_grace,
-      Received::new(peer_src, &buf[..n_repl], Provenance::NotFromUs),
+      Received::new(peer_src, &buf[..tx_repl.size()], Provenance::NotFromUs),
     )
     .unwrap();
   assert_eq!(
-    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Srv, ResourceClass::In),
     2,
-    "precondition: RFC 6762 §10.2 1-second grace window preserves both NSEC bitmaps"
+    "precondition: §10.2 1-second grace window preserves both SRV targets"
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Txt, ResourceClass::In),
+    2
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    2
   );
 
-  // Confirm replacement announcement on both families: live PTR/SRV/TXT are
-  // superseded, but the changed `{TXT, SRV}` NSEC MUST remain owed!
-  e.reclaim_detached_goodbyes(repl, &desk, [true, true], [true, true]);
+  // Confirm replacement announcement inside grace: matching PTR is retired,
+  // while changed SRV, TXT, and NSEC ALL stay owed!
+  e.note_service_delivery(repl, within_grace, TransmitDelivery::ALL);
+  let full_emitted = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
   assert_eq!(
     e.detached_withdrawal_owed_for(&desk),
-    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
-    "changed NSEC bitmap must NOT cancel the predecessor's old NSEC withdrawal"
+    Some([
+      super::super::WITHDRAWAL_SENDS,
+      super::super::WITHDRAWAL_SENDS
+    ]),
+    "changed SRV/TXT/NSEC inside grace must NOT cancel predecessor withdrawal"
   );
 
-  // Poll the detached goodbye: must carry 0 answers and 1 TTL=0 NSEC with
-  // `cache_flush == false` (so it retires `{TXT, SRV}` without flushing
-  // `{A, TXT, SRV}`).
+  // Poll the detached goodbye: carries TTL=0 old SRV + old TXT + old NSEC,
+  // zero PTRs, and `cache_flush == false` on every unique instance record.
   now = within_grace;
   let tx = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   assert!(tx.debt().v4_owed() && tx.debt().v6_owed());
   let bytes = &buf[..tx.len()];
   let r = MessageReader::try_parse(bytes).unwrap();
-  assert_eq!(
-    r.answers().count(),
-    0,
-    "live PTR/SRV/TXT were superseded; only the changed NSEC remains"
+  assert!(
+    r.answers().all(|rr| rr.rtype() != ResourceType::Ptr),
+    "live matching service-type PTR was superseded"
   );
+  let srvs: std::vec::Vec<_> = r
+    .answers()
+    .filter(|rr| rr.rtype() == ResourceType::Srv)
+    .collect();
+  let txts: std::vec::Vec<_> = r
+    .answers()
+    .filter(|rr| rr.rtype() == ResourceType::Txt)
+    .collect();
   let nsecs: std::vec::Vec<_> = r
     .additional()
     .filter(|rr| rr.rtype() == ResourceType::Nsec)
     .collect();
+  assert_eq!(srvs.len(), 1);
+  assert_eq!(txts.len(), 1);
   assert_eq!(nsecs.len(), 1);
+  assert_eq!(srvs[0].ttl(), 0);
+  assert_eq!(txts[0].ttl(), 0);
   assert_eq!(nsecs[0].ttl(), 0);
-  assert!(
-    !nsecs[0].mdns_class().high_bit(),
-    "TTL=0 NSEC must clear cache-flush when a live replacement owns the name"
-  );
+  assert!(!srvs[0].mdns_class().high_bit());
+  assert!(!txts[0].mdns_class().high_bit());
+  assert!(!nsecs[0].mdns_class().high_bit());
 
-  // Feed the TTL=0 NSEC goodbye into `peer`, then advance past the 1 s clamp:
-  // only the stale `{TXT, SRV}` NSEC is evicted; the replacement's live
-  // `{A, TXT, SRV}` NSEC survives untouched.
+  // Feed the TTL=0 goodbye into `peer`, then advance past the 1 s clamp:
+  // only the stale old SRV, TXT, and NSEC are evicted; the replacement's live
+  // SRV, TXT, and NSEC survive untouched.
   let _ = peer
     .handle(now, Received::new(peer_src, bytes, Provenance::NotFromUs))
     .unwrap();
@@ -5485,9 +5575,243 @@ fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replac
     .unwrap();
   peer.cache.sweep_expired(after_clamp);
   assert_eq!(
-    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
-    1,
-    "stale old-bitmap NSEC is evicted while the replacement's new-bitmap NSEC survives"
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Srv, ResourceClass::In),
+    1
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Txt, ResourceClass::In),
+    1
+  );
+  assert_eq!(
+    peer
+      .cache
+      .count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    1
+  );
+
+  // Even if the replacement immediately unregisters inside the grace window,
+  // the detached goodbye for `old` remains active and drains independently.
+  e.unregister_service(repl, within_grace);
+  assert!(
+    e.detached_withdrawal_owed_for(&desk).is_some(),
+    "unregistering replacement does not drop predecessor's changed-identity cleanup"
+  );
+
+  // Post-grace supersession test: a replacement announcement confirmed >= 1 s
+  // after rename with NSEC omitted under buffer pressure (`nsec = false`)
+  // supersedes changed SRV/TXT via §10.2 cache-flush on that family while
+  // keeping old NSEC owed until NSEC is emitted post-grace (or drains).
+  let mut e2 = build_no_probe();
+  let t0 = StdInstant::now();
+  e2.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      old_recs,
+      on_both(
+        full_emitted.clone(),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    t0,
+    false,
+  );
+  let repl2 = e2
+    .try_register_service(ServiceSpec::new(repl_recs), t0)
+    .unwrap();
+  let past_grace = t0
+    .checked_add_duration(core::time::Duration::from_millis(1100))
+    .unwrap();
+  let post_grace_no_nsec = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e2.reclaim_detached_goodbyes(
+    repl2,
+    &desk,
+    &post_grace_no_nsec,
+    [Some(past_grace), None],
+    false,
+  );
+  let tx_pg = e2.poll_withdrawal_transmit(past_grace, &mut buf).unwrap();
+  assert!(tx_pg.debt().v4_owed() && !tx_pg.debt().v6_owed());
+  let r_pg = MessageReader::try_parse(&buf[..tx_pg.len()]).unwrap();
+  assert_eq!(
+    r_pg.answers().count(),
+    0,
+    "post-grace IPv4 announcement flushed old SRV and TXT"
+  );
+  assert!(
+    r_pg
+      .additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0),
+    "omitted post-grace NSEC must keep old NSEC owed on IPv4"
+  );
+  // Once a post-grace announcement DOES emit NSEC on IPv4, IPv4's old NSEC is
+  // retired while IPv6 stays owed.
+  e2.reclaim_detached_goodbyes(
+    repl2,
+    &desk,
+    &full_emitted,
+    [Some(past_grace), None],
+    false,
+  );
+  assert_eq!(
+    e2.detached_withdrawal_owed_for(&desk),
+    Some([0, super::super::WITHDRAWAL_SENDS])
+  );
+}
+
+/// Regression: after an IPv4-only partial announcement, a multicast query
+/// response confirmed on the missed family (IPv6) must immediately retire the
+/// matching positive records it actually emitted (`PTR`, kept subtype `PTR`,
+/// `SRV`, `NSEC`) on IPv6 so the predecessor's detached goodbye cannot delete
+/// them, while preserving debt for KAS-suppressed records (`TXT`) and dropped
+/// subtype PTRs (`_old`).
+#[test]
+fn multicast_query_response_on_missed_family_protects_live_records_from_detached_goodbye() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("QueryResp._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("qr.local.").unwrap();
+
+  let mut old_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  old_recs.add_subtype("_kept").unwrap();
+  old_recs.add_subtype("_old").unwrap();
+  old_recs.add_txt_segment(b"k=v".to_vec());
+  let old_sub = old_recs.subtype_names()[1].clone();
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      old_recs,
+      on_both(
+        EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          true,
+          true,
+        ),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    now,
+    false,
+  );
+
+  // Replacement reclaims `inst` with identical PTR/SRV/TXT/NSEC and `_kept`
+  // (dropping `_old`), probing disabled so it starts in Announcing(0).
+  let mut repl_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  repl_recs.add_subtype("_kept").unwrap();
+  repl_recs.add_txt_segment(b"k=v".to_vec());
+  repl_recs.add_a(Ipv4Addr::new(192, 168, 1, 91));
+  let h = e
+    .try_register_service(ServiceSpec::new(repl_recs.clone()), now)
+    .unwrap();
+
+  // First announcement lands on IPv4 ONLY: IPv4 retires matching records (leaving
+  // only `_old`), while IPv6 still owes PTR/SRV/TXT/`_kept`/`_old`/NSEC.
+  let mut buf = std::vec![0u8; 4096];
+  now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+  e.handle_service_timeout(h, now).unwrap();
+  assert!(e.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
+  e.note_service_delivery(h, now, TransmitDelivery::V4_ONLY);
+  assert!(matches!(svc_state(&e, h), crate::ServiceState::Announcing(0)));
+
+  // While still Announcing(0), a peer sends a multicast query for `inst` with
+  // a known-answer suppressing TXT (`k=v`, full TTL 120s).
+  let mut qbuf = [0u8; 512];
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+  qb.push_question(&inst, ResourceType::Any, ResourceClass::In, false)
+    .unwrap();
+  qb.push_txt_answer(&inst, 120, repl_recs.txt_segments(), false)
+    .unwrap();
+  let qlen = qb.finish().unwrap();
+  let querier: core::net::SocketAddr = "192.168.1.99:5353".parse().unwrap();
+  for _ in e
+    .handle(
+      now,
+      Received::new(querier, &qbuf[..qlen], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+
+  // Drive the jittered response deadline (~20-120ms, well before the 1s
+  // announcement retry) and confirm the multicast query response on IPv6 ONLY.
+  now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+  e.handle_service_timeout(h, now).unwrap();
+  let tx_resp = e
+    .poll_service_transmit(h, now, &mut buf)
+    .unwrap()
+    .expect("jittered multicast response must be emitted");
+  let r_resp = MessageReader::try_parse(&buf[..tx_resp.size()]).unwrap();
+  assert!(
+    r_resp.answers().any(|rr| rr.rtype() == ResourceType::Srv),
+    "precondition: response carried SRV"
+  );
+  assert!(
+    r_resp.answers().all(|rr| rr.rtype() != ResourceType::Txt),
+    "precondition: known-answer suppressed TXT from the response"
+  );
+  e.note_service_delivery(h, now, TransmitDelivery::V6_ONLY);
+
+  // Now poll the detached goodbye on IPv4 and IPv6:
+  // - IPv4 owes ONLY `_old` subtype PTR.
+  // - IPv6 retired PTR, SRV, `_kept`, and NSEC via the multicast query
+  //   response, and STILL owes ONLY the KAS-suppressed `TXT` and dropped `_old`.
+  let tx_v4 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(tx_v4.debt().v4_owed() && !tx_v4.debt().v6_owed());
+  e.note_withdrawal_sends(
+    tx_v4.token(),
+    now,
+    super::super::WithdrawalSend::Sent,
+    super::super::WithdrawalSend::WriteOff,
+  );
+
+  let tx_v6 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(!tx_v6.debt().v4_owed() && tx_v6.debt().v6_owed());
+  let r_v6 = MessageReader::try_parse(&buf[..tx_v6.len()]).unwrap();
+  let v6_answers: std::vec::Vec<_> = r_v6.answers().collect();
+  assert_eq!(
+    v6_answers.len(),
+    2,
+    "IPv6 detached goodbye must carry ONLY KAS-suppressed TXT and dropped `_old` subtype PTR"
+  );
+  assert!(v6_answers.iter().any(|rr| rr.rtype() == ResourceType::Txt));
+  assert!(v6_answers.iter().any(|rr| {
+    rr.rtype() == ResourceType::Ptr
+      && Name::from_wire_labels(rr.name().labels()).is_some_and(|n| n.same_owner(&old_sub))
+  }));
+  assert!(
+    v6_answers.iter().all(|rr| rr.rtype() != ResourceType::Srv),
+    "IPv6 multicast query response protected live SRV"
+  );
+  assert!(
+    r_v6.additional().all(|rr| rr.rtype() != ResourceType::Nsec),
+    "IPv6 multicast query response protected live NSEC"
   );
 }
 

@@ -2139,7 +2139,7 @@ fn a_permanently_oversized_sustained_datagram_retires_its_service() {
   let mut buf = std::vec![0u8; 4096];
   let now = draw_first_probe(&mut svc, &mut buf);
 
-  let confirm = svc.note_transmit_outcome(
+  let (confirm, _) = svc.note_transmit_outcome(
     now,
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::NoSocket,
@@ -2190,7 +2190,7 @@ fn a_transient_failure_never_retires_a_service() {
     let mut svc = make_service(120);
     let mut buf = std::vec![0u8; 4096];
     let now = draw_first_probe(&mut svc, &mut buf);
-    let confirm = svc.note_transmit_outcome(now, v4, v6);
+    let (confirm, _) = svc.note_transmit_outcome(now, v4, v6);
     assert!(
       !confirm.retire_producer(),
       "{} / {}: a family that may carry the same datagram on a later round is \
@@ -2238,7 +2238,7 @@ fn a_permanently_oversized_one_shot_reply_never_retires_a_service() {
     "a reply is fire-and-forget; the core never re-arms it"
   );
 
-  let confirm = svc.note_transmit_outcome(
+  let (confirm, _) = svc.note_transmit_outcome(
     now,
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::Refused { permanent: true },

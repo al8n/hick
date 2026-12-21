@@ -684,10 +684,6 @@ cfg_heap! {
   /// exposure latch: see [`Service::has_fully_announced`] for why the endpoint's
   /// reclaim-cancel needs the all-delivered fact and not the exposure one.
   fully_announced: bool,
-  /// Per-family mask `[v4, v6]` of whether the CURRENT name has confirmed-
-  /// delivered at least one complete multicast announcement on that family.
-  /// Reset on conflict rename alongside `fully_announced`.
-  announced_on: [bool; 2],
   /// Consecutive `PartiallyDelivered` announcement confirms since the last phase
   /// advance — the exponent of the RFC §8.3 doubling ladder
   /// (`partial_announce_deadline`). A partial announcement puts a real datagram
@@ -951,7 +947,6 @@ where
       generation_advertised: false,
       goodbye: GoodbyeOwnership::default(),
       fully_announced: false,
-      announced_on: [false, false],
       partial_announce_streak: 0,
       partial_rounds: [FamilyPatience::default(); 2],
       last_delivered: [None, None],
@@ -1202,21 +1197,6 @@ where
       .iter()
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
-  }
-
-  /// Per-family mask `[v4, v6]` of whether this service's current name has
-  /// confirmed-delivered at least one complete multicast announcement on each
-  /// family.
-  #[inline]
-  pub(crate) const fn announced_on(&self) -> [bool; 2] {
-    self.announced_on
-  }
-
-  /// Per-family mask `[v4, v6]` of whether this service confirmed-emitted its
-  /// RFC 6762 §6.1 instance NSEC record on multicast on each family.
-  #[inline]
-  pub(crate) const fn multicast_nsec_emitted_on(&self) -> [bool; 2] {
-    self.goodbye.multicast.nsec
   }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
@@ -1531,7 +1511,6 @@ where
     // The NEW name has announced nothing, so it cannot yet supersede the old
     // name's in-flight goodbye — the reclaim-cancel gate must re-earn its `true`.
     self.fully_announced = false;
-    self.announced_on = [false, false];
     // A fresh name restarts the §8.3 announcement sequence at the bottom rung.
     self.partial_announce_streak = 0;
     // The NEW name has been announced to nobody, so no family is owed a refresh
@@ -2659,7 +2638,6 @@ where
             self.response_deadline = None;
             self.goodbye.reset_instance();
             self.fully_announced = false;
-            self.announced_on = [false, false];
             self.partial_announce_streak = 0;
             self.clear_response_cycle_state();
           }

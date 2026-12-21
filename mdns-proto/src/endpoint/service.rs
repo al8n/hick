@@ -1267,7 +1267,7 @@ where
       let Some(route) = services.get_mut(key) else {
         return TransmitConfirm::NOTHING;
       };
-      let confirm = route.proto.note_transmit_outcome(now, v4, v6);
+      let (confirm, mcast_emitted) = route.proto.note_transmit_outcome(now, v4, v6);
       // The CONFIRMED-ADVERTISED host addresses, mirrored into the route so
       // sibling retention reads what peers actually hold rather than what was
       // configured. Disjoint fields of one route, so no clone is needed.
@@ -1296,25 +1296,22 @@ where
           }
         }
       }
-      // Reclaim superseded records on detached goodbyes PER FAMILY as soon as
-      // a complete multicast announcement (or multicast NSEC) is confirmed on
-      // that family — even under partial or alternating delivery before
-      // `has_fully_announced` flips true — so the predecessor's detached
-      // goodbye cannot withdraw the live replacement's PTR/SRV/TXT/NSEC on a
-      // delivered family while missed families keep draining intact.
-      let announced_on = route.proto.announced_on();
-      let multicast_nsec = route.proto.multicast_nsec_emitted_on();
-      let reclaim_work = if (announced_on != [false, false] || multicast_nsec != [false, false])
-        && !withdrawals.is_empty()
-      {
-        Some((route.name().clone(), announced_on, multicast_nsec))
+      // Reclaim superseded records on detached goodbyes PER RECORD and PER
+      // FAMILY directly from this confirmed multicast transmission (covering
+      // both announcements and multicast query responses), honoring RFC 6762
+      // §10.2's 1-second cache-flush grace period for changed identities.
+      let reclaim_work = if !withdrawals.is_empty() {
+        mcast_emitted.map(|(emitted, accepted_at)| {
+          let svc_handle = route.proto.has_fully_announced().handle();
+          (svc_handle, route.name().clone(), emitted, accepted_at)
+        })
       } else {
         None
       };
       (confirm, reclaim_work)
     };
-    if let Some((name, announced_on, nsec_emitted)) = reclaim_work {
-      self.reclaim_detached_goodbyes(handle, &name, announced_on, nsec_emitted);
+    if let Some((svc_handle, name, emitted, accepted_at)) = reclaim_work {
+      self.reclaim_detached_goodbyes(svc_handle, &name, &emitted, accepted_at, false);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

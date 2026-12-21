@@ -97,6 +97,7 @@ where
       // next_at = now (first send fires immediately); ceiling_at = now +
       // WITHDRAWAL_CEILING (hard anti-pin deadline).
       let ceiling_at = now.checked_add_duration(WITHDRAWAL_CEILING).unwrap_or(now);
+      let grace_until = now.checked_add_duration(CACHE_FLUSH_GRACE);
 
       // Route-attached item: the CURRENT (live / re-announced) name.
       // A family owes a goodbye iff IT actually advertised an instance record or
@@ -127,6 +128,7 @@ where
           owed: current_owed,
           next_at: [now, now],
           ceiling_at,
+          grace_until,
           final_attempt: [false, false],
           offered: [false, false],
           nsec_owed: [0, 0],
@@ -219,6 +221,7 @@ where
         return;
       }
       let ceiling_at = now.checked_add_duration(WITHDRAWAL_CEILING).unwrap_or(now);
+      let grace_until = now.checked_add_duration(CACHE_FLUSH_GRACE);
       let token = self.mint_withdrawal_token();
       self.withdrawals.push((
         token,
@@ -229,6 +232,7 @@ where
           owed,
           next_at: [now, now],
           ceiling_at,
+          grace_until,
           final_attempt: [false, false],
           offered: [false, false],
           nsec_owed: [0, 0],
@@ -500,6 +504,9 @@ where
             }
             if w.owed == [0, 0] {
               w.next_at = [now, now];
+              if w.nsec_owed == [0, 0] {
+                w.nsec_next_at = [now, now];
+              }
             }
           }
           // Rescan after clearing a retained-only family's debt so its earlier
@@ -554,11 +561,12 @@ where
           // not evict the sibling's surviving address.
           let flush_a = !retained_for_target.iter().any(core::net::IpAddr::is_ipv4);
           let flush_aaaa = !retained_for_target.iter().any(core::net::IpAddr::is_ipv6);
-          // Clear cache-flush on TTL=0 NSEC whenever another live route owns
-          // this instance name (e.g. a same-name replacement publishing a
-          // different NSEC bitmap), so no peer can flush the live route's
-          // distinct NSEC under RFC 6762 §10.2.
-          let flush_nsec = !services.iter().any(|(_, r)| {
+          // Clear cache-flush on TTL=0 unique instance records (SRV, TXT, NSEC)
+          // whenever another live route owns this instance name (e.g. a
+          // same-name replacement publishing changed RDATA inside RFC 6762
+          // §10.2's 1-second grace window), so peers evict only the stale old
+          // identity without flushing the live replacement's records.
+          let flush_instance = !services.iter().any(|(_, r)| {
             !r.withdrawing && Some(r.handle()) != route && r.name().same_owner(w.records.instance())
           });
           let encoded = crate::service::write_goodbye(
@@ -581,7 +589,7 @@ where
               .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip))),
             flush_a,
             flush_aaaa,
-            flush_nsec,
+            flush_instance,
           );
           (debt, encoded)
         };
@@ -635,23 +643,11 @@ where
             if split_any {
               continue;
             }
-            self.advance_lane_after_encode_failure(
-              idx,
-              now,
-              WithdrawalLane::Primary,
-              offer,
-              is_final,
-            );
+            self.advance_after_encode_failure(idx, now, offer, is_final);
             continue;
           }
           Err(_) => {
-            self.advance_lane_after_encode_failure(
-              idx,
-              now,
-              WithdrawalLane::Primary,
-              offer,
-              is_final,
-            );
+            self.advance_after_encode_failure(idx, now, offer, is_final);
             continue;
           }
         }
@@ -740,7 +736,7 @@ where
       a: &[Ipv4Addr],
       aaaa: &[Ipv6Addr],
     ) {
-      let name = {
+      let (name, has_subtypes) = {
         let Some((_, route)) = self.services.iter_mut().find(|(_, r)| r.handle() == handle) else {
           return;
         };
@@ -752,10 +748,19 @@ where
           slot.clear();
           slot.extend_from_slice(aaaa);
         }
-        route.name().clone()
+        (route.name().clone(), !route.subtypes.is_empty())
       };
       if fully_announced {
-        self.reclaim_detached_goodbyes(handle, &name, [true, true], [true, true]);
+        let full = crate::service::EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          has_subtypes,
+          true,
+        );
+        self.reclaim_detached_goodbyes(handle, &name, &full, [None, None], true);
       }
     }
 
@@ -808,10 +813,11 @@ where
       &mut self,
       handle: ServiceHandle,
       name: &Name,
-      announced_on: [bool; 2],
-      nsec_superseded: [bool; 2],
+      emitted: &crate::service::EmittedRecords,
+      accepted_at: [Option<I>; 2],
+      past_grace_override: bool,
     ) {
-      if announced_on == [false, false] && nsec_superseded == [false, false] {
+      if accepted_at.iter().all(Option::is_none) && !past_grace_override {
         return;
       }
       if !self
@@ -821,77 +827,83 @@ where
       {
         return;
       }
-      // WHAT THE REPLACEMENT ITSELF ASSERTS at a shared owner name — its service
-      // type, its subtype browse names, and its §6.1 instance NSEC bitmap. The
-      // route was resolved a moment ago by the only caller, so this cannot miss;
-      // if it ever did, cancelling nothing is the safe answer, because
-      // "superseded" is a claim about the replacement's records and there would
-      // be none to read.
+      // WHAT THE REPLACEMENT ITSELF ASSERTS — its service type, subtype browse
+      // names, SRV, TXT, and §6.1 instance NSEC bitmap. The route was resolved a
+      // moment ago by the caller, so this cannot miss; if it ever did,
+      // cancelling nothing is the safe answer.
       let Some((_, route)) = self.services.iter().find(|(_, r)| r.handle() == handle) else {
         return;
       };
-      let service_type = route.service_type().clone();
-      let subtypes = route.subtypes.clone();
       let repl_records = route.proto.records().clone();
+      let emitted_subtypes = resolved_subtypes(&repl_records, emitted.emitted_subtypes());
       self.withdrawals.retain_mut(|(_, item)| {
         if !reclaimable_for(item, name) {
           return true;
         }
-        // Only an IDENTICAL §6.1 NSEC bitmap can be superseded by the
-        // replacement's announcement without explicit withdrawal: when the
-        // bitmap changed (e.g. `{TXT, SRV}` -> `{A, TXT, SRV}` on same-name
-        // host reclaim), RFC 6762 §10.2's 1-second cache-flush grace period
-        // protects the old bitmap from flushing, so the old NSEC must keep
-        // draining with TTL=0 (cache-flush=false) to retire the stale negative
-        // entry explicitly.
-        let same_nsec_bitmap =
-          crate::service::respond::same_nsec_bitmap(&item.records, &repl_records);
-        // A shared PTR survives on an announced family iff the replacement
-        // publishes no record at its owner name. Their rdata needs no
-        // comparison: both PTRs point at the instance name, and that the two
-        // names are the same is what put this item in scope.
-        let type_ptr = !item.records.service_type().same_owner(&service_type);
+        let same_type_ptr = item
+          .records
+          .service_type()
+          .same_owner(repl_records.service_type());
+        let same_srv = crate::service::respond::same_srv_rdata(&item.records, &repl_records);
+        let same_txt = crate::service::respond::same_txt_rdata(&item.records, &repl_records);
+        let same_nsec = crate::service::respond::same_nsec_bitmap(&item.records, &repl_records);
         let configured_subtypes = item.records.subtype_names();
-        for (((((half, mcast), (debt, offered)), (nsec_debt, nsec_off)), fam_announced), fam_nsec) in
-          item
-            .owned
-            .iter_mut()
-            .zip(item.multicast.iter_mut())
-            .zip(item.owed.iter_mut().zip(item.offered.iter_mut()))
-            .zip(item.nsec_owed.iter_mut().zip(item.nsec_offered.iter_mut()))
-            .zip(announced_on)
-            .zip(nsec_superseded)
+        for ((((half, mcast), (debt, offered)), (nsec_debt, nsec_off)), fam_at) in item
+          .owned
+          .iter_mut()
+          .zip(item.multicast.iter_mut())
+          .zip(item.owed.iter_mut().zip(item.offered.iter_mut()))
+          .zip(item.nsec_owed.iter_mut().zip(item.nsec_offered.iter_mut()))
+          .zip(accepted_at)
         {
-          let nsec_done = same_nsec_bitmap && fam_nsec;
-          if fam_announced {
-            half.keep_only_shared_ptrs(type_ptr, configured_subtypes, &subtypes, !nsec_done);
-            mcast.keep_only_shared_ptrs(type_ptr, configured_subtypes, &subtypes, !nsec_done);
-            // A family left with nothing to retract owes no further round, and
-            // must not be sent one: it would carry the OTHER family's surviving
-            // PTR or NSEC as a TTL=0 record this family never advertised, which
-            // is the over-withdrawal `owed_per_family` closes at the item's
-            // birth.
-            if half.is_empty() {
-              *debt = 0;
-              *offered = false;
-            }
-            if nsec_done {
-              *nsec_debt = 0;
-              *nsec_off = false;
-            }
-          } else if nsec_done {
-            half.clear_nsec();
-            mcast.clear_nsec();
-            if half.is_empty() {
-              *debt = 0;
-              *offered = false;
-            }
+          if !past_grace_override && fam_at.is_none() {
+            continue;
+          }
+          // Identical RDATA records are retired immediately on the delivered
+          // family so the predecessor goodbye never deletes the live
+          // replacement's records. Changed unique identities (SRV, TXT, NSEC)
+          // are protected from cache-flush during RFC 6762 §10.2's 1-second
+          // grace window, so they keep draining explicitly with TTL=0
+          // (cache-flush=false) until a confirmed multicast send emits that
+          // RRtype at or after `grace_until`.
+          let past_grace = past_grace_override
+            || fam_at.is_some_and(|at| item.grace_until.is_some_and(|g| at >= g));
+          let clear_ptr = emitted.ptr() && same_type_ptr;
+          let clear_srv = emitted.srv() && (same_srv || past_grace);
+          let clear_txt = emitted.txt() && (same_txt || past_grace);
+          let clear_nsec = emitted.nsec() && (same_nsec || past_grace);
+          half.clear_superseded(
+            clear_ptr,
+            clear_srv,
+            clear_txt,
+            configured_subtypes,
+            emitted_subtypes,
+            clear_nsec,
+          );
+          mcast.clear_superseded(
+            clear_ptr,
+            clear_srv,
+            clear_txt,
+            configured_subtypes,
+            emitted_subtypes,
+            clear_nsec,
+          );
+          // A family left with nothing to retract owes no further round, and
+          // must not be sent one: it would carry the OTHER family's surviving
+          // PTR or NSEC as a TTL=0 record this family never advertised, which
+          // is the over-withdrawal `owed_per_family` closes at the item's
+          // birth.
+          if half.is_empty() {
+            *debt = 0;
+            *offered = false;
+          }
+          if clear_nsec {
             *nsec_debt = 0;
             *nsec_off = false;
           }
         }
-        // Kept only while some family still owes a record the announcement
-        // cannot supersede. Otherwise this IS the whole-item cancel.
+        // Kept only while some family still owes a record the replacement's
+        // confirmed multicast traffic has not superseded.
         item.owed != [0, 0] || item.nsec_owed != [0, 0]
       });
     }
@@ -1041,6 +1053,10 @@ where
         // deadline so a deadline-driven caller drains and frees the route once
         // both lanes settle without waiting another resend interval or ceiling.
         *lane_next_at = [now, now];
+        if w.owed == [0, 0] && w.nsec_owed == [0, 0] {
+          w.next_at = [now, now];
+          w.nsec_next_at = [now, now];
+        }
         return;
       }
       let gap = if progressed {
