@@ -2,21 +2,31 @@
 
 cfg_heap! {
   use crate::trace::*;
-
-  // `pub(crate)` for the PATH only. The seal this module keeps is that nothing
-  // outside it picks an `RdataForm` for §8.2 — see its own documentation — and
-  // that is enforced by what it exports (a finished `Verdict`), not by where it
-  // can be named from. The endpoint's routing tests adjudicate real datagrams
-  // through `adjudicate` rather than restating the fold, which is the whole
-  // point of `routing_over_approximates_what_the_fold_adjudicates`.
-  mod announce;
-  mod conflict;
-  mod probe;
-  pub(crate) mod proposal;
-  mod respond;
-  pub(crate) mod schedule;
-  mod withdraw;
 }
+
+// `pub(crate)` for the PATH only. The seal this module keeps is that nothing
+// outside it picks an `RdataForm` for §8.2 — see its own documentation — and
+// that is enforced by what it exports (a finished `Verdict`), not by where it
+// can be named from. The endpoint's routing tests adjudicate real datagrams
+// through `adjudicate` rather than restating the fold, which is the whole
+// point of `routing_over_approximates_what_the_fold_adjudicates`.
+//
+// Declared outside `cfg_heap!` so `cargo fmt` discovers and formats every
+// submodule file rather than silently skipping macro-hidden modules.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod announce;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod conflict;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod probe;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod proposal;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod respond;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+pub(crate) mod schedule;
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod withdraw;
 mod state;
 
 cfg_heap! {

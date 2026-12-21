@@ -25,8 +25,10 @@ pub const UNICAST_RESPONSE_BIT: u16 = MDNS_HIGH_BIT;
 mod builder;
 pub use builder::{BuilderCheckpoint, BuilderScope, MessageBuilder};
 
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod canonical;
+
 cfg_heap! {
-  mod canonical;
   pub(crate) use canonical::{
     canonical_rdata, canonical_rdata_folded, with_canonical_rdata, write_canonical_rdata,
   };

@@ -54,10 +54,9 @@ pub mod constants;
 
 mod trace;
 
-cfg_heap! {
-  // Refcounted byte / `Arc` storage-backend aliases (atomic vs portable-atomic).
-  mod backend;
-}
+// Refcounted byte / `Arc` storage-backend aliases (atomic vs portable-atomic).
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+mod backend;
 
 /// Pluggable backing storage for protocol state machines.
 pub mod pool;
@@ -134,10 +133,13 @@ cfg_heap! {
 /// Configuration types.
 pub mod config;
 
-cfg_heap! {
-  /// Records published by a registered Service.
-  pub mod records;
-}
+/// Records published by a registered Service.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
+pub mod records;
 
 pub use config::EndpointConfig;
 
@@ -150,9 +152,15 @@ cfg_heap! {
   pub use config::QuerySpec;
 }
 
+/// Passive record cache.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
+pub mod cache;
+
 cfg_heap! {
-  /// Passive record cache.
-  pub mod cache;
   pub use cache::{Cache, CacheEntry};
 }
 
@@ -163,42 +171,63 @@ pub use service::ServiceState;
 
 cfg_heap! {
   pub use service::{FullyAnnounced, Service};
+}
 
-  /// Query state machine.
-  pub mod query;
+/// Query state machine.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
+pub mod query;
+
+cfg_heap! {
   pub use query::{CollectedAnswer, Query};
+}
 
-  /// Endpoint orchestrator.
-  pub mod endpoint;
+/// Endpoint orchestrator.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
+pub mod endpoint;
+
+cfg_heap! {
   pub use endpoint::{
     Endpoint, EndpointEventEntry, FamilyDebt, Provenance, PublicationDelta, Received, RouteEvents,
     ServiceRoute, WithdrawalToken, WithdrawalTransmit,
   };
+}
 
-  /// Internal wire canonicalization forwarders for fuzz targets.
-  ///
-  /// Hidden from the documented surface and exempt from semver.
-  #[doc(hidden)]
-  pub mod __fuzz_internals {
-    use crate::{
-      error::ParseError,
-      wire::{CanonicalRdataForm, Ref, write_canonical_rdata},
-    };
+/// Internal wire canonicalization forwarders for fuzz targets.
+///
+/// Hidden from the documented surface and exempt from semver.
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+#[cfg_attr(
+  docsrs,
+  doc(cfg(any(feature = "alloc", feature = "std", feature = "no-atomic")))
+)]
+#[doc(hidden)]
+pub mod __fuzz_internals {
+  use crate::{
+    error::ParseError,
+    wire::{CanonicalRdataForm, Ref, write_canonical_rdata},
+  };
 
-    /// Appends RFC 6762 §8.2 `MDNS_AS_SENT` decompressed RDATA for `rec` to `out`.
-    pub fn write_canonical_rdata_as_sent(
-      rec: &Ref<'_>,
-      out: &mut std::vec::Vec<u8>,
-    ) -> Result<(), ParseError> {
-      write_canonical_rdata(rec, CanonicalRdataForm::MDNS_AS_SENT, out)
-    }
+  /// Appends RFC 6762 §8.2 `MDNS_AS_SENT` decompressed RDATA for `rec` to `out`.
+  pub fn write_canonical_rdata_as_sent(
+    rec: &Ref<'_>,
+    out: &mut std::vec::Vec<u8>,
+  ) -> Result<(), ParseError> {
+    write_canonical_rdata(rec, CanonicalRdataForm::MDNS_AS_SENT, out)
+  }
 
-    /// Appends RFC 6762 §16 `MDNS_FOLDED` case-folded canonical RDATA for `rec` to `out`.
-    pub fn write_canonical_rdata_folded(
-      rec: &Ref<'_>,
-      out: &mut std::vec::Vec<u8>,
-    ) -> Result<(), ParseError> {
-      write_canonical_rdata(rec, CanonicalRdataForm::MDNS_FOLDED, out)
-    }
+  /// Appends RFC 6762 §16 `MDNS_FOLDED` case-folded canonical RDATA for `rec` to `out`.
+  pub fn write_canonical_rdata_folded(
+    rec: &Ref<'_>,
+    out: &mut std::vec::Vec<u8>,
+  ) -> Result<(), ParseError> {
+    write_canonical_rdata(rec, CanonicalRdataForm::MDNS_FOLDED, out)
   }
 }
