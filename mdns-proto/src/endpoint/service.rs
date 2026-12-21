@@ -277,6 +277,22 @@ impl PublicationDelta {
       }
     }
   }
+  fn ensure_instance_mut(
+    &mut self,
+    records: &crate::records::ServiceRecords,
+  ) -> &mut InstancePublicationDelta {
+    self.instance.get_or_insert_with(|| InstancePublicationDelta {
+      instance: records.instance().clone(),
+      service_type: records.service_type().clone(),
+      ptr: [false, false],
+      srv: [false, false],
+      txt: [false, false],
+      srv_rdata: None,
+      txt_rdata: None,
+      subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
+    })
+  }
+
   /// Merge one concrete reconfirmed goodbye identity into this delta on
   /// `family_idx` (`0` = IPv4, `1` = IPv6).
   pub(crate) fn merge_pending_identity(
@@ -285,18 +301,6 @@ impl PublicationDelta {
     records: &crate::records::ServiceRecords,
     identity: PendingGoodbyeIdentity,
   ) {
-    let ensure_instance = |slot: &mut Option<InstancePublicationDelta>| {
-      slot.get_or_insert_with(|| InstancePublicationDelta {
-        instance: records.instance().clone(),
-        service_type: records.service_type().clone(),
-        ptr: [false, false],
-        srv: [false, false],
-        txt: [false, false],
-        srv_rdata: None,
-        txt_rdata: None,
-        subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
-      })
-    };
     match identity {
       PendingGoodbyeIdentity::HostA { addr, .. } => {
         self.host.get_or_insert_with(|| records.host().clone());
@@ -315,13 +319,13 @@ impl PublicationDelta {
         }
       }
       PendingGoodbyeIdentity::InstancePtr { .. } => {
-        let inst = ensure_instance(&mut self.instance);
+        let inst = self.ensure_instance_mut(records);
         if let Some(flag) = inst.ptr.get_mut(family_idx) {
           *flag = true;
         }
       }
       PendingGoodbyeIdentity::SubtypePtr { subtype, .. } => {
-        let inst = ensure_instance(&mut self.instance);
+        let inst = self.ensure_instance_mut(records);
         if let Some(subs) = inst.subtypes.get_mut(family_idx)
           && !subs.iter().any(|existing| existing.same_owner(&subtype))
         {
@@ -329,18 +333,113 @@ impl PublicationDelta {
         }
       }
       PendingGoodbyeIdentity::InstanceSrv { rdata, .. } => {
-        let inst = ensure_instance(&mut self.instance);
+        let inst = self.ensure_instance_mut(records);
         if let Some(flag) = inst.srv.get_mut(family_idx) {
           *flag = true;
         }
         inst.srv_rdata.get_or_insert(rdata);
       }
       PendingGoodbyeIdentity::InstanceTxt { rdata, .. } => {
-        let inst = ensure_instance(&mut self.instance);
+        let inst = self.ensure_instance_mut(records);
         if let Some(flag) = inst.txt.get_mut(family_idx) {
           *flag = true;
         }
         inst.txt_rdata.get_or_insert(rdata);
+      }
+    }
+  }
+
+  /// Merge every concrete record emitted in one confirmed multicast
+  /// transmission on `family_idx` (`0` = IPv4, `1` = IPv6) into this delta.
+  ///
+  /// Invoked only while per-family pending-goodbye tracking is in bounded
+  /// overflow fallback, ensuring no evicted goodbye credit can escape targeted
+  /// invalidation on the affected family while keeping matching exact to
+  /// `(owner, type, rdata)` and scoped strictly to `family_idx`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pub(crate) fn merge_emitted(
+    &mut self,
+    family_idx: usize,
+    records: &crate::records::ServiceRecords,
+    emitted: &crate::service::EmittedRecords,
+    include_instance: bool,
+  ) {
+    if !emitted.a_slice().is_empty() {
+      self.host.get_or_insert_with(|| records.host().clone());
+      if let Some(addrs) = self.a.get_mut(family_idx) {
+        for &addr in emitted.a_slice() {
+          if !addrs.contains(&addr) {
+            addrs.push(addr);
+          }
+        }
+      }
+    }
+    if !emitted.aaaa_slice().is_empty() {
+      self.host.get_or_insert_with(|| records.host().clone());
+      if let Some(addrs) = self.aaaa.get_mut(family_idx) {
+        for &addr in emitted.aaaa_slice() {
+          if !addrs.contains(&addr) {
+            addrs.push(addr);
+          }
+        }
+      }
+    }
+    if !include_instance {
+      return;
+    }
+    let has_subtypes = match emitted.emitted_subtypes() {
+      crate::service::EmittedSubtypes::None => false,
+      crate::service::EmittedSubtypes::All => !records.subtype_names().is_empty(),
+      crate::service::EmittedSubtypes::Subset(names) => !names.is_empty(),
+    };
+    if !emitted.ptr() && !emitted.srv() && !emitted.txt() && !has_subtypes {
+      return;
+    }
+    let inst = self.ensure_instance_mut(records);
+    if emitted.ptr()
+      && let Some(flag) = inst.ptr.get_mut(family_idx)
+    {
+      *flag = true;
+    }
+    if emitted.srv() {
+      if let Some(flag) = inst.srv.get_mut(family_idx) {
+        *flag = true;
+      }
+      if inst.srv_rdata.is_none() {
+        inst.srv_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
+          .into_iter()
+          .next();
+      }
+    }
+    if emitted.txt() {
+      if let Some(flag) = inst.txt.get_mut(family_idx) {
+        *flag = true;
+      }
+      if inst.txt_rdata.is_none() {
+        inst.txt_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
+          .into_iter()
+          .next();
+      }
+    }
+    if has_subtypes
+      && let Some(subs) = inst.subtypes.get_mut(family_idx)
+    {
+      match emitted.emitted_subtypes() {
+        crate::service::EmittedSubtypes::None => {}
+        crate::service::EmittedSubtypes::All => {
+          for sub in records.subtype_names() {
+            if !subs.iter().any(|existing| existing.same_owner(sub)) {
+              subs.push(sub.clone());
+            }
+          }
+        }
+        crate::service::EmittedSubtypes::Subset(names) => {
+          for sub in names {
+            if !subs.iter().any(|existing| existing.same_owner(sub)) {
+              subs.push(sub.clone());
+            }
+          }
+        }
       }
     }
   }
@@ -464,7 +563,7 @@ where
   /// # Withdrawing routes are skipped
   ///
   /// A withdrawing route is skipped by every conflict fan-out in
-  /// [`RouteEvents`](super::RouteEvents), so it can neither raise nor receive the
+  /// [`RouteEvents`], so it can neither raise nor receive the
   /// event this guards against, and `withdrawing` is set once and never cleared.
   /// Counting one would block a replacement service from taking over a host name
   /// with a new address set until the outgoing goodbye drained.
@@ -1216,11 +1315,15 @@ where
     let Some(key) = self.service_key(handle) else {
       return (TransmitConfirm::NOTHING, PublicationDelta::default());
     };
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let retention = self.pending_goodbye_retention();
     let (confirm, mut delta, announced_name) = {
       let Self {
         services,
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         pending_goodbye_reconfirm,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_overflow_since,
         ..
       } = self;
       let Some(route) = services.get_mut(key) else {
@@ -1231,8 +1334,34 @@ where
       let (confirm, transition) = if collect_delta {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         let capture_emitted = {
-          let [ref p4, ref p6] = *pending_goodbye_reconfirm;
-          [!p4.is_empty(), !p6.is_empty()]
+          let [p4, p6] = &mut *pending_goodbye_reconfirm;
+          let [ov4, ov6] = &mut *pending_goodbye_overflow_since;
+          let mut flags = [false, false];
+          for (flag, (attempt, (pending, ov))) in flags
+            .iter_mut()
+            .zip([(v4, (p4, ov4)), (v6, (p6, ov6))])
+          {
+            let FamilyAttempt::Accepted { at } = attempt else {
+              continue;
+            };
+            let check_at = at.min(now);
+            if let Some(since) = *ov
+              && check_at
+                .checked_duration_since(since)
+                .is_some_and(|age| age > retention)
+            {
+              *ov = None;
+            }
+            if !pending.is_empty() {
+              pending.retain(|entry| {
+                !check_at
+                  .checked_duration_since(entry.recorded_at)
+                  .is_some_and(|age| age > retention)
+              });
+            }
+            *flag = ov.is_some() || !pending.is_empty();
+          }
+          flags
         };
         #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
         let capture_emitted = [false, false];
@@ -1324,21 +1453,30 @@ where
         if let Some((ref emitted, [on4, on6], include_instance)) = transition.reconfirm_emitted {
           let records = route.proto.records();
           let [p4, p6] = pending_goodbye_reconfirm;
-          for (family_idx, (delivered, pending)) in [(on4, p4), (on6, p6)].into_iter().enumerate() {
-            if !delivered || pending.is_empty() {
+          let [ov4, ov6] = *pending_goodbye_overflow_since;
+          for (family_idx, (delivered, pending, overflow_active)) in
+            [(on4, p4, ov4.is_some()), (on6, p6, ov6.is_some())]
+              .into_iter()
+              .enumerate()
+          {
+            if !delivered {
               continue;
             }
-            let mut i = 0usize;
-            while let Some(reconfirmed) = pending
-              .get(i)
-              .map(|id| pending_identity_reconfirmed(id, records, emitted, include_instance))
-            {
-              if reconfirmed {
-                let matched = pending.remove(i);
-                delta.merge_pending_identity(family_idx, records, matched);
-              } else {
-                i = i.saturating_add(1);
+            if !pending.is_empty() {
+              let mut i = 0usize;
+              while let Some(reconfirmed) = pending.get(i).map(|entry| {
+                pending_identity_reconfirmed(&entry.identity, records, emitted, include_instance)
+              }) {
+                if reconfirmed {
+                  let matched = pending.remove(i);
+                  delta.merge_pending_identity(family_idx, records, matched.identity);
+                } else {
+                  i = i.saturating_add(1);
+                }
               }
+            }
+            if overflow_active {
+              delta.merge_emitted(family_idx, records, emitted, include_instance);
             }
           }
         }

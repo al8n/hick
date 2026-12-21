@@ -567,26 +567,28 @@ where
           // QR=0 known-answer hints which should not inflate the counter.
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           self.stats.answers_rx(1);
-          for (_, q) in self.queries.iter_mut() {
-            // skip on `is_done` AND `terminal_emitted`, not
-            // just the latter.  `handle_query_timeout` flips
-            // `done = true` BEFORE `poll_query` flips
-            // `terminal_emitted` — without the `is_done` arm, an
-            // answer arriving in that gap would still mutate
-            // `collected_answers`.
-            if q.is_done() || q.terminal_emitted() {
-              continue;
-            }
-            if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-              // `now` is this datagram's processing instant, and every effect it
-              // has is anchored to it — the cache entry inserted below expires
-              // from the same reading. A query whose `QuerySpec::with_timeout`
-              // window has shut as of `now` refuses the answer (see
-              // `Query::handle_event`), which is what keeps the result set from
-              // depending on whether this drain runs before or after the
-              // caller's timer pump.
-              q.handle_event(QueryEvent::Answer(r), now);
-            }
+          if !self.queries.is_empty() {
+            self.queries.for_each_mut(|_, q| {
+              // skip on `is_done` AND `terminal_emitted`, not
+              // just the latter.  `handle_query_timeout` flips
+              // `done = true` BEFORE `poll_query` flips
+              // `terminal_emitted` — without the `is_done` arm, an
+              // answer arriving in that gap would still mutate
+              // `collected_answers`.
+              if q.is_done() || q.terminal_emitted() {
+                return;
+              }
+              if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
+                // `now` is this datagram's processing instant, and every effect it
+                // has is anchored to it — the cache entry inserted below expires
+                // from the same reading. A query whose `QuerySpec::with_timeout`
+                // window has shut as of `now` refuses the answer (see
+                // `Query::handle_event`), which is what keeps the result set from
+                // depending on whether this drain runs before or after the
+                // caller's timer pump.
+                q.handle_event(QueryEvent::Answer(r), now);
+              }
+            });
           }
         }
 
@@ -697,6 +699,7 @@ where
       && src.port() == crate::constants::MDNS_PORT
       && reader.header().answer_count() == 0
       && !reader.header().flags().is_truncated()
+      && !self.queries.is_empty()
     {
       for q in reader.questions() {
         // A QU (unicast-response) question is answered unicast to the asker, so
@@ -706,9 +709,11 @@ where
         if qmc.high_bit() || qmc.class() != ResourceClass::In {
           continue;
         }
-        for (_, query) in self.queries.iter_mut() {
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        let stats = &self.stats;
+        self.queries.for_each_mut(|_, query| {
           if query.is_done() {
-            continue;
+            return;
           }
           // Same question: identical qtype + qclass and a case-insensitive
           // qname match (an ANY query is only a duplicate of another ANY).
@@ -722,10 +727,10 @@ where
             let _suppressed = query.note_duplicate_question(now);
             #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if suppressed {
-              self.stats.duplicate_questions_suppressed(1);
+              stats.duplicate_questions_suppressed(1);
             }
           }
-        }
+        });
       }
     }
 

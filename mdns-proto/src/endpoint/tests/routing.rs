@@ -4117,3 +4117,258 @@ fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
   );
 }
 
+#[test]
+fn route_events_preserves_generic_covariance_and_reborrow_after_mut_ref_drain() {
+  use rand::SeedableRng;
+
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  // Compile-time covariance check over `'e` for generic `P: EndpointPools<I>`.
+  fn shorten<'a, 'long: 'short, 'short, I, R, P>(
+    it: RouteEvents<'a, 'long, I, R, P>,
+  ) -> RouteEvents<'a, 'short, I, R, P>
+  where
+    I: crate::Instant,
+    R: rand_core::Rng,
+    P: crate::EndpointPools<I>,
+  {
+    it
+  }
+
+  // Generic caller draining `RouteEvents` by `&mut` reference and immediately
+  // reborrowing `ep` mutably before `events` leaves scope (E0499 regression).
+  fn drain_then_reborrow<I, R, P>(
+    ep: &mut Endpoint<I, R, P>,
+    now: I,
+    peer: SocketAddr,
+    packet: &[u8],
+  ) -> usize
+  where
+    I: crate::Instant,
+    R: rand_core::Rng,
+    P: crate::EndpointPools<I>,
+  {
+    let mut events = shorten(
+      ep.handle(now, Received::new(peer, packet, Provenance::NotFromUs))
+        .unwrap(),
+    );
+    let mut count = 0usize;
+    for ev in &mut events {
+      let _ = ev.unwrap();
+      count += 1;
+    }
+    let _ = ep.poll_timeout();
+    let _ = ep.sweep_terminated_queries();
+    count
+  }
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(909));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.94:5353".parse().unwrap();
+  let qname = Name::try_from_str("covariant.local.").unwrap();
+  let _q = ep
+    .try_start_query(QuerySpec::new(qname.clone(), ResourceType::A), now)
+    .unwrap();
+
+  let mut buf = [0u8; 256];
+  let len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut buf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&qname, 120, Ipv4Addr::new(192, 0, 2, 44), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  let yielded = drain_then_reborrow(&mut ep, now, peer, &buf[..len]);
+  assert_eq!(yielded, 1);
+}
+
+#[test]
+fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_question() {
+  use core::cell::Cell;
+
+  use rand::SeedableRng;
+
+  use crate::{
+    pool::{ArrayPool, ArrayPoolIter, ArrayPoolIterMut, Pool},
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  struct ForEachTrackingPool<V, const N: usize> {
+    inner: ArrayPool<V, N>,
+    iter_mut_calls: Cell<usize>,
+    for_each_mut_calls: Cell<usize>,
+  }
+
+  impl<V, const N: usize> Pool<V> for ForEachTrackingPool<V, N> {
+    type Error = <ArrayPool<V, N> as Pool<V>>::Error;
+    type Iter<'a>
+      = ArrayPoolIter<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+    type IterMut<'a>
+      = ArrayPoolIterMut<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: ArrayPool::new(),
+        iter_mut_calls: Cell::new(0),
+        for_each_mut_calls: Cell::new(0),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: ArrayPool::with_capacity(capacity)?,
+        iter_mut_calls: Cell::new(0),
+        for_each_mut_calls: Cell::new(0),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      self.inner.vacant_key()
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&V> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+      self.inner.insert(value)
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<V> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.iter_mut_calls.set(self.iter_mut_calls.get() + 1);
+      self.inner.iter_mut()
+    }
+
+    fn preserves_insertion_order(&self) -> bool {
+      self.inner.preserves_insertion_order()
+    }
+
+    fn for_each_mut<F>(&mut self, visit: F)
+    where
+      F: FnMut(usize, &mut V),
+    {
+      self
+        .for_each_mut_calls
+        .set(self.for_each_mut_calls.get() + 1);
+      self.inner.for_each_mut(visit);
+    }
+  }
+
+  struct TrackingPools;
+
+  impl EndpointPools<StdInstant> for TrackingPools {
+    type Cache = slab::Slab<crate::cache::CacheEntry<StdInstant>>;
+    type Answers = slab::Slab<crate::query::CollectedAnswer>;
+    type QueryUpdates = slab::Slab<crate::event::QueryUpdate>;
+    type Transmits = slab::Slab<crate::transmit::Transmit>;
+    type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
+    type Services =
+      ForEachTrackingPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>, 16>;
+    type Queries =
+      ForEachTrackingPool<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>, 64>;
+    type EndpointEvents = slab::Slab<EndpointEventEntry>;
+  }
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, TrackingPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(910));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.95:5353".parse().unwrap();
+  let qname = Name::try_from_str("sparse-q.local.").unwrap();
+
+  let mut rbuf = [0u8; 256];
+  let r_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut rbuf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&qname, 120, Ipv4Addr::new(192, 0, 2, 88), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+  let mut qbuf = [0u8; 256];
+  let q_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&qname, ResourceType::A, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  // With 0 active queries in a 64-slot ArrayPool, neither path touches iter_mut or for_each_mut.
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert_eq!(ep.queries.iter_mut_calls.get(), 0);
+  assert_eq!(ep.queries.for_each_mut_calls.get(), 0);
+
+  // With 1 active query, both eager response answer delivery and §7.3 duplicate
+  // question suppression use `for_each_mut` (O(len) on ArrayPool), never `iter_mut`.
+  let qh = ep
+    .try_start_query(QuerySpec::new(qname, ResourceType::A), now)
+    .unwrap();
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert_eq!(
+    ep.queries.iter_mut_calls.get(),
+    0,
+    "Endpoint::handle must never call iter_mut on queries"
+  );
+  assert_eq!(
+    ep.queries.for_each_mut_calls.get(),
+    2,
+    "Endpoint::handle must use for_each_mut for both eager answers and duplicate questions"
+  );
+  assert_eq!(ep.collected_answers(qh).unwrap().count(), 1);
+}
+

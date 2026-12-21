@@ -76,6 +76,16 @@ cfg_heap! {
   /// reconfirmation by a live multicast transmission.
   const MAX_PENDING_GOODBYE_IDENTITIES: usize = 256;
 
+  /// Minimum retention window for pending goodbye identities and per-family
+  /// overflow fallback, strictly outlasting driver self-send recency windows
+  /// (`2 s` in `hick-udp`, `5 s` in `hick-smoltcp`) even when
+  /// `EndpointConfig::relinquished_retention` is configured lower.
+  const PENDING_GOODBYE_MIN_RETENTION: core::time::Duration = core::time::Duration::from_secs(10);
+
+  /// Steady-state capacity floor retained for [`Endpoint::route_query_scratch`]
+  /// before shrinking after a transient burst of matching queries.
+  const ROUTE_QUERY_SCRATCH_CAP: usize = 64;
+
   /// One concrete TTL=0 goodbye record identity accepted on a transport family
   /// that may still sit in a driver's self-send tracker until a live service
   /// reconfirms the identical record via multicast on that same family.
@@ -159,6 +169,14 @@ cfg_heap! {
         _ => false,
       }
     }
+  }
+
+  /// One accepted goodbye identity together with its acceptance timestamp so
+  /// stale entries expire once every driver self-send credit for that goodbye
+  /// has aged out.
+  pub(crate) struct PendingGoodbyeEntry<I> {
+    pub(crate) identity: PendingGoodbyeIdentity,
+    pub(crate) recorded_at: I,
   }
 
   /// Concrete identities encoded by the most recent `poll_withdrawal_transmit`
@@ -864,6 +882,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// when a fresh allocation per tick is least welcome.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   rename_scratch: std::vec::Vec<Name>,
+  /// Reusable per-record scratch holding matching [`QueryHandle`]s during
+  /// [`RouteEvents`] query fan-out so iteration runs in linear `O(N)` time
+  /// without retaining a `Pool::Iter<'e>` (preserving `RouteEvents` covariance
+  /// and borrow-drop behavior over `'e`).
+  route_query_scratch: std::vec::Vec<QueryHandle>,
   /// Per-packet `(name, rtype, rclass)` cache-flush dedup tracker with `O(1)`
   /// hash-bucketed lookup, steady-state capacity reuse, and bounded post-packet
   /// retention caps.
@@ -892,7 +915,15 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// Concrete TTL=0 goodbye identities accepted on `[v4, v6]` that have not yet
   /// been reconfirmed by a subsequent live multicast transmit on that family.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeIdentity>; 2],
+  pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeEntry<I>>; 2],
+  /// Timestamp of the most recent overflow eviction from
+  /// [`Self::pending_goodbye_reconfirm`] or [`Self::in_flight_goodbye_offers`]
+  /// per transport family `[v4, v6]`. While active within
+  /// [`Self::pending_goodbye_retention`], confirmed multicast transmits on that
+  /// family include their actual emitted records in [`PublicationDelta`] so no
+  /// evicted live goodbye credit can escape targeted invalidation.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pending_goodbye_overflow_since: [Option<I>; 2],
   /// Record sets this endpoint recently ASSERTED AND RELINQUISHED, screened
   /// against every conflict candidate before it reaches a service so our own
   /// past cannot retire our own present. See the [`relinquished`] module for the
@@ -967,6 +998,7 @@ where
       dispatched: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       rename_scratch: std::vec::Vec::new(),
+      route_query_scratch: std::vec::Vec::new(),
       flushed: receive::FlushTracker::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       withdrawals: std::vec::Vec::new(),
@@ -976,6 +1008,8 @@ where
       in_flight_goodbye_offers: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       pending_goodbye_reconfirm: [std::vec::Vec::new(), std::vec::Vec::new()],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      pending_goodbye_overflow_since: [None, None],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

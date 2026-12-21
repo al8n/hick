@@ -5911,3 +5911,183 @@ fn refused_goodbye_offer_records_no_pending_invalidation() {
   );
 }
 
+#[test]
+fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_after_retention() {
+  use rand::SeedableRng;
+
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::seed_from_u64(1179),
+  );
+  let t0 = StdInstant::now();
+  let mut t = t0;
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let pred_inst = Name::try_from_str("Target._ipp._tcp.local.").unwrap();
+  let pred_host = Name::try_from_str("target-host.local.").unwrap();
+  let pred_ip = Ipv4Addr::new(10, 0, 9, 1);
+
+  let mut pred_recs = ServiceRecords::new(stype.clone(), pred_inst.clone(), pred_host.clone(), 631, 120);
+  pred_recs.add_a(pred_ip);
+  let pred_emitted = EmittedRecords::new(true, true, true, std::vec![pred_ip], std::vec::Vec::new(), false, false);
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: pred_recs.clone(),
+      owned: [pred_emitted.clone(), EmittedRecords::default()],
+      multicast: [pred_emitted, EmittedRecords::default()],
+    },
+    t,
+    false,
+  );
+
+  // Replacement registers and partially announces on IPv4 BEFORE predecessor's
+  // final detached goodbye is accepted.
+  let repl = e
+    .try_register_service(ServiceSpec::new(pred_recs), t)
+    .unwrap();
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(repl).unwrap_or(t).max(t);
+  e.handle_service_timeout(repl, t).unwrap();
+  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome_with_delta(
+    repl,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Drain all 3 rounds of predecessor's IPv4 detached goodbye and capture its
+  // wire bytes; after round 3 the detached item is drained and removed.
+  let mut pred_goodbye = std::vec::Vec::new();
+  for _ in 0..WITHDRAWAL_SENDS {
+    let wtx = e
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("predecessor goodbye due");
+    pred_goodbye = buf[..wtx.len()].to_vec();
+    e.note_withdrawal_result(
+      wtx.token(),
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::NoSocket,
+    );
+    t += WITHDRAWAL_INTERVAL;
+  }
+  let mut done = std::vec::Vec::new();
+  e.drain_completed_withdrawals(t, &mut done);
+  assert!(
+    e.withdrawals.is_empty(),
+    "predecessor detached goodbye must be drained"
+  );
+
+  // Overflow the 256-identity IPv4 pending table with 65 distinct withdrawals
+  // carrying 4 identities each (260 > MAX_PENDING_GOODBYE_IDENTITIES = 256),
+  // evicting predecessor's tracked identities while its UDP credit stays live.
+  let mut unrelated_goodbye = std::vec::Vec::new();
+  for i in 0u16..65 {
+    let ip = Ipv4Addr::new(10, 1, u8::try_from(i / 200).unwrap(), u8::try_from((i % 200) + 1).unwrap());
+    let inst = Name::try_from_str(&std::format!("Flood{i}._ipp._tcp.local.")).unwrap();
+    let host = Name::try_from_str(&std::format!("flood-{i}.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host, 631 + i, 120);
+    recs.add_a(ip);
+    let em = EmittedRecords::new(true, true, true, std::vec![ip], std::vec::Vec::new(), false, false);
+    e.enqueue_rename_withdrawal(
+      RenameGoodbyeHandoff {
+        records: recs,
+        owned: [em.clone(), EmittedRecords::default()],
+        multicast: [em, EmittedRecords::default()],
+      },
+      t,
+      false,
+    );
+    let wtx = e
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("flood goodbye due");
+    if i == 0 {
+      unrelated_goodbye = buf[..wtx.len()].to_vec();
+    }
+    e.note_withdrawal_result(
+      wtx.token(),
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::NoSocket,
+    );
+  }
+  assert!(
+    e.pending_goodbye_overflow_since[0].is_some(),
+    "exceeding 256 distinct IPv4 identities must arm IPv4 overflow fallback"
+  );
+  assert!(
+    e.pending_goodbye_overflow_since[1].is_none(),
+    "IPv6 was untouched and must not arm overflow fallback"
+  );
+
+  // Replacement's next IPv4 confirmation (still inside retention) has no new
+  // exposure and predecessor's identities were evicted, yet overflow fallback
+  // emits a delta covering the replacement's actual IPv4 emitted records.
+  let next_t = e.poll_service_timeout(repl).expect("repl second announce").max(t);
+  t = next_t;
+  e.handle_service_timeout(repl, t).unwrap();
+  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  let (_, delta) = e.note_service_transmit_outcome_with_delta(
+    repl,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    delta.invalidates_goodbye_v4(&pred_goodbye),
+    "overflow fallback must still invalidate predecessor's live IPv4 goodbye"
+  );
+  assert!(
+    !delta.has_v6() && !delta.invalidates_goodbye_v6(&pred_goodbye),
+    "IPv4 overflow fallback must never widen invalidation onto IPv6"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&unrelated_goodbye),
+    "overflow fallback must stay exact to emitted records and leave unrelated goodbyes intact"
+  );
+
+  // Also encode an unrelated IPv4 goodbye on another host to double-check exactness.
+  let other_host = Name::try_from_str("other-unrelated.local.").unwrap();
+  let other_gb = {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut bbuf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&other_host, 0, Ipv4Addr::new(192, 0, 2, 200), true)
+      .unwrap();
+    let len = b.finish().unwrap();
+    bbuf.truncate(len);
+    bbuf
+  };
+  assert!(!delta.invalidates_goodbye_v4(&other_gb));
+
+  // Once the pending retention window elapses past the burst, steady-state
+  // periodic announcements clear the overflow watermark and return empty deltas.
+  t = e
+    .poll_service_timeout(repl)
+    .expect("repl periodic refresh scheduled")
+    .max(t + e.pending_goodbye_retention() + core::time::Duration::from_secs(1));
+  e.handle_service_timeout(repl, t).unwrap();
+  assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
+  let (_, steady_delta) = e.note_service_transmit_outcome_with_delta(
+    repl,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    steady_delta.is_empty(),
+    "steady-state refreshes after retention must clear overflow and return an empty delta"
+  );
+  assert!(e.pending_goodbye_overflow_since[0].is_none());
+  assert!(e.pending_goodbye_reconfirm[0].is_empty());
+}
+

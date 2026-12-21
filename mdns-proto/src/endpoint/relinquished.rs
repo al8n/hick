@@ -584,26 +584,29 @@ where
     /// `RouteEvents::relinquished_screen`, because only the iterator knows when
     /// the record advances.
     pub(crate) fn relinquished_asserts(
-      withdrawals: &[(WithdrawalToken, WithdrawalItem<I>)],
-      relinquished: &[Relinquished<I>],
-      relinquished_identities: &[RelinquishedIdentity<I>],
+      &self,
       r: &crate::wire::Ref<'_>,
       now: I,
       family: crate::transmit::Family,
       section: crate::service::RecordSection,
     ) -> bool {
-      if withdrawals.is_empty() && relinquished.is_empty() && relinquished_identities.is_empty() {
+      if self.withdrawals.is_empty()
+        && self.relinquished.is_empty()
+        && self.relinquished_identities.is_empty()
+      {
         return false;
       }
       let check_all = |peer: Option<&[u8]>| {
-        withdrawals
+        self
+          .withdrawals
           .iter()
           .any(|(_, w)| relinquished::asserts(&w.records, &w.multicast, r, peer, family, section))
-          || relinquished.iter().any(|e| {
+          || self.relinquished.iter().any(|e| {
             now < e.expires_at
               && relinquished::asserts(&e.records, &e.emitted, r, peer, family, section)
           })
-          || relinquished_identities
+          || self
+            .relinquished_identities
             .iter()
             .any(|e| relinquished::identity_asserts(e, r, peer, now, family, section))
       };

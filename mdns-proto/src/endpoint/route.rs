@@ -2,9 +2,16 @@
 
 use super::*;
 
-type QueryIter<'e, I, P> = <<P as EndpointPools<I>>::Queries as Pool<
-  Query<I, <P as EndpointPools<I>>::Answers, <P as EndpointPools<I>>::QueryUpdates>,
->>::Iter<'e>;
+/// Clear `scratch` and release excess capacity after a transient burst of
+/// matching queries while preserving steady-state buffers.
+#[inline]
+fn reset_route_query_scratch(scratch: &mut std::vec::Vec<QueryHandle>, query_count: usize) {
+  scratch.clear();
+  let keep = query_count.max(ROUTE_QUERY_SCRATCH_CAP);
+  if scratch.capacity() > keep.saturating_mul(2) {
+    scratch.shrink_to(keep);
+  }
+}
 
 /// Iterator over routing decisions for a single incoming datagram.
 ///
@@ -22,30 +29,17 @@ type QueryIter<'e, I, P> = <<P as EndpointPools<I>>::Queries as Pool<
 /// All wire sections are walked forward via stored [`crate::wire::Records`] /
 /// [`crate::wire::Questions`] iterators (zero replay `.nth()` walks), service
 /// fan-outs run in one linear [`Pool::for_each_mut`] pass per record, and
-/// `ToQuery` fan-outs retain the pool's [`Pool::Iter`] across `next()` calls
-/// via split field borrows without allocating or re-walking earlier entries.
+/// `ToQuery` fan-outs collect matching [`QueryHandle`]s once per record into a
+/// reusable endpoint scratch buffer so yielding runs in `O(1)` per event
+/// without retaining any `'e`-borrowed pool iterator.
 pub struct RouteEvents<'a, 'e, I, R, P>
 where
   I: Instant,
   R: Rng,
   P: EndpointPools<I>,
 {
+  endpoint: &'e mut Endpoint<I, R, P>,
   src: SocketAddr,
-  queries: &'e P::Queries,
-  services: &'e mut P::Services,
-  flood: &'e mut ConflictFlood<I>,
-  withdrawals: &'e [(WithdrawalToken, WithdrawalItem<I>)],
-  relinquished: &'e [Relinquished<I>],
-  relinquished_identities: &'e [RelinquishedIdentity<I>],
-  /// Preserves `&'e mut Endpoint<I, R, P>` variance and inferred outlives
-  /// bounds without widening `RouteEvents`' public `where` clause.
-  _endpoint: core::marker::PhantomData<&'e mut Endpoint<I, R, P>>,
-  #[cfg(test)]
-  history_screens: &'e mut usize,
-  #[cfg(all(test, feature = "std", feature = "slab"))]
-  dispatched: &'e mut std::vec::Vec<Dispatched>,
-  #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-  stats: &'e std::sync::Arc<hick_trace::stats::Stats>,
   reader: Option<MessageReader<'a>>,
   /// The instant [`Endpoint::handle`] processed this datagram at, carried in so
   /// the query fan-out weighs the caller's `QuerySpec::with_timeout` window
@@ -94,22 +88,17 @@ where
   /// §8.2 proposal along with everything else. Gating each arm lets one
   /// permission be denied while another stands.
   admits: Admits,
-  state: RouteState<'a, 'e, I, P>,
+  state: RouteState<'a>,
 }
 
-enum RouteState<'a, 'e, I, P>
-where
-  I: Instant + 'e,
-  P: EndpointPools<I> + 'e,
-{
+enum RouteState<'a> {
   Questions,
   Answers {
     iter: crate::wire::Records<'a>,
-    /// Current answer record being fanned out to active queries. Service-side
-    /// dispatches for this record have already completed before `current` is
-    /// populated, so re-entry on the next `Iterator::next` call resumes only
-    /// query fan-out from the retained [`Pool::Iter`].
-    current: Option<(crate::wire::Ref<'a>, QueryIter<'e, I, P>)>,
+    /// Current answer record and next cursor index into
+    /// `endpoint.route_query_scratch`. Service-side dispatches for this record
+    /// have already completed before `current` is populated.
+    current: Option<(crate::wire::Ref<'a>, usize)>,
   },
   /// QR=0 only: one whole §8.2 proposal per matching service, before the
   /// per-record authority fan-out below.
@@ -117,9 +106,10 @@ where
   Authority,
   Additional {
     iter: crate::wire::Records<'a>,
-    /// Current additional record being fanned out to active queries, after its
-    /// service-side conflict pass has completed.
-    current: Option<(crate::wire::Ref<'a>, QueryIter<'e, I, P>)>,
+    /// Current additional record and next cursor index into
+    /// `endpoint.route_query_scratch`, after its service-side conflict pass
+    /// has completed.
+    current: Option<(crate::wire::Ref<'a>, usize)>,
   },
   Done,
 }
@@ -140,36 +130,10 @@ where
     datagram: crate::event::DatagramId,
     admits: Admits,
   ) -> Self {
-    let Endpoint {
-      queries,
-      services,
-      flood,
-      withdrawals,
-      relinquished,
-      relinquished_identities,
-      #[cfg(test)]
-      history_screens,
-      #[cfg(all(test, feature = "std", feature = "slab"))]
-      dispatched,
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      stats,
-      ..
-    } = endpoint;
+    reset_route_query_scratch(&mut endpoint.route_query_scratch, endpoint.queries.len());
     Self {
+      endpoint,
       src,
-      queries,
-      services,
-      flood,
-      withdrawals,
-      relinquished,
-      relinquished_identities,
-      _endpoint: core::marker::PhantomData,
-      #[cfg(test)]
-      history_screens,
-      #[cfg(all(test, feature = "std", feature = "slab"))]
-      dispatched,
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      stats,
       reader: Some(reader),
       now,
       is_response,
@@ -189,36 +153,9 @@ where
     datagram: crate::event::DatagramId,
     admits: Admits,
   ) -> Self {
-    let Endpoint {
-      queries,
-      services,
-      flood,
-      withdrawals,
-      relinquished,
-      relinquished_identities,
-      #[cfg(test)]
-      history_screens,
-      #[cfg(all(test, feature = "std", feature = "slab"))]
-      dispatched,
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      stats,
-      ..
-    } = endpoint;
     Self {
+      endpoint,
       src,
-      queries,
-      services,
-      flood,
-      withdrawals,
-      relinquished,
-      relinquished_identities,
-      _endpoint: core::marker::PhantomData,
-      #[cfg(test)]
-      history_screens,
-      #[cfg(all(test, feature = "std", feature = "slab"))]
-      dispatched,
-      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-      stats,
       reader: None,
       now,
       is_response,
@@ -226,6 +163,30 @@ where
       admits,
       state: RouteState::Done,
     }
+  }
+
+  /// Collect every active query eligible for `r` into
+  /// `self.endpoint.route_query_scratch` in one linear `Pool::iter` pass.
+  fn collect_matching_queries(&mut self, r: &crate::wire::Ref<'a>) -> bool {
+    self.endpoint.route_query_scratch.clear();
+    if self.endpoint.queries.is_empty() {
+      return false;
+    }
+    let now = self.now;
+    let Endpoint {
+      queries,
+      route_query_scratch,
+      ..
+    } = self.endpoint;
+    for (_, q) in queries.iter() {
+      if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
+        continue;
+      }
+      if names_match_record(q.qname(), r) && qry_query_accepts(q, r) {
+        route_query_scratch.push(q.handle());
+      }
+    }
+    !route_query_scratch.is_empty()
   }
 
   /// Does this datagram's Authority Section carry at least one record proposing
@@ -389,10 +350,7 @@ where
     r: &crate::wire::Ref<'_>,
     section: crate::service::RecordSection,
   ) -> ConflictHistory {
-    let answer = if Endpoint::<I, R, P>::relinquished_asserts(
-      self.withdrawals,
-      self.relinquished,
-      self.relinquished_identities,
+    let answer = if self.endpoint.relinquished_asserts(
       r,
       self.now,
       crate::transmit::Family::of(self.src),
@@ -404,7 +362,7 @@ where
     };
     #[cfg(test)]
     {
-      *self.history_screens = self.history_screens.saturating_add(1);
+      self.endpoint.history_screens = self.endpoint.history_screens.saturating_add(1);
     }
     answer
   }
@@ -412,7 +370,7 @@ where
   /// Fan out QR=0 known-answer suppression hints (`ServiceEvent::KnownAnswer`)
   /// across every matching live service in a single linear pass.
   fn dispatch_known_answers(&mut self, r: &crate::wire::Ref<'a>) {
-    if self.services.is_empty() {
+    if self.endpoint.services.is_empty() {
       return;
     }
     // A QR=0 PTR owned by the DNS-SD service-type enumeration meta name is a
@@ -423,13 +381,13 @@ where
     let is_meta_ptr = is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr;
     let src = self.src;
     let now = self.now;
-    let Self {
+    let Endpoint {
       services,
       flood,
       #[cfg(all(test, feature = "std", feature = "slab"))]
       dispatched,
       ..
-    } = self;
+    } = self.endpoint;
     services.for_each_mut(|_, route| {
       // A withdrawing route's service is being torn down — never route a
       // known-answer to it either, matching the question-dispatch and conflict
@@ -459,7 +417,7 @@ where
     origin: ConflictOrigin,
     section: crate::service::RecordSection,
   ) {
-    if r.mdns_class().class() != ResourceClass::In || self.services.is_empty() {
+    if r.mdns_class().class() != ResourceClass::In || self.endpoint.services.is_empty() {
       return;
     }
     // THE RELINQUISHED-RRSET SCREEN, and this helper builds only `HostConflict`
@@ -475,13 +433,13 @@ where
     }
     let now = self.now;
     let datagram = self.datagram;
-    let Self {
+    let Endpoint {
       services,
       flood,
       #[cfg(all(test, feature = "std", feature = "slab"))]
       dispatched,
       ..
-    } = self;
+    } = self.endpoint;
     services.for_each_mut(|_, route| {
       if route.withdrawing {
         return;
@@ -524,7 +482,7 @@ where
     origin: ConflictOrigin,
     section: crate::service::RecordSection,
   ) {
-    if r.mdns_class().class() != ResourceClass::In || self.services.is_empty() {
+    if r.mdns_class().class() != ResourceClass::In || self.endpoint.services.is_empty() {
       return;
     }
     // THE RELINQUISHED-RRSET SCREEN.
@@ -607,7 +565,7 @@ where
     let src = self.src;
     let now = self.now;
     let datagram = self.datagram;
-    let Self {
+    let Endpoint {
       services,
       flood,
       #[cfg(all(test, feature = "std", feature = "slab"))]
@@ -615,7 +573,7 @@ where
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats,
       ..
-    } = self;
+    } = self.endpoint;
     services.for_each_mut(|_, route| {
       // A withdrawing route's service is being torn down (only its goodbye is still
       // draining) — never route a conflict to it. The route is retained for the
@@ -767,7 +725,7 @@ where
         RouteState::Questions => {
           // RFC 6762 §6: questions in received responses MUST be silently
           // ignored regardless of answering mode.
-          if !self.is_response && !self.services.is_empty() {
+          if !self.is_response && !self.endpoint.services.is_empty() {
             // Gate question→service routing on `EndpointConfig::answer_questions`
             // and datagram provenance (already folded into `self.admits`).
             //
@@ -801,13 +759,13 @@ where
                 // `(route, [instance, host])` for the whole datagram so
                 // repeated questions scan the Authority section at most once.
                 let mut is_a_probe: Option<bool> = None;
-                let Self {
+                let Endpoint {
                   services,
                   flood,
                   #[cfg(all(test, feature = "std", feature = "slab"))]
                   dispatched,
                   ..
-                } = self;
+                } = self.endpoint;
                 services.for_each_mut(|_, route| {
                   // A withdrawing route's service is gone (only its goodbye is
                   // still draining) — never route an incoming question to it,
@@ -889,35 +847,21 @@ where
           continue;
         }
         RouteState::Answers { .. } => {
-          // Query-side fan-out (QR=1 only), resumed via the retained
-          // `Pool::Iter` in O(1) amortized per query. The eager pass in
+          // Query-side fan-out (QR=1 only), yielded in O(1) per match from the
+          // per-record handle scratch collected below. The eager pass in
           // `Endpoint::handle` already applied accepted answers; events yielded
           // here are informational.
-          let query_ev = if let RouteState::Answers {
-            current: Some((r, ref mut query_iter)),
+          if let RouteState::Answers {
+            current: Some((r, ref mut idx)),
             ..
           } = self.state
+            && let Some(&handle) = self.endpoint.route_query_scratch.get(*idx)
           {
-            let now = self.now;
-            let mut found = None;
-            for (_, q) in query_iter.by_ref() {
-              if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
-                continue;
-              }
-              if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-                found = Some(RouteEvent::ToQuery(ToQuery::new(
-                  q.handle(),
-                  QueryEvent::Answer(r),
-                )));
-                break;
-              }
-            }
-            found
-          } else {
-            None
-          };
-          if let Some(ev) = query_ev {
-            return Some(Ok(ev));
+            *idx = idx.saturating_add(1);
+            return Some(Ok(RouteEvent::ToQuery(ToQuery::new(
+              handle,
+              QueryEvent::Answer(r),
+            ))));
           }
 
           // Advance the stored `Records<'a>` wire iterator to the next answer
@@ -933,6 +877,7 @@ where
             None
           };
           let Some(r) = next_record else {
+            self.endpoint.route_query_scratch.clear();
             self.state = RouteState::AuthorityProposals;
             continue;
           };
@@ -961,13 +906,14 @@ where
             self.dispatch_known_answers(&r);
           }
 
-          // Enter query fan-out for this answer record if observation is
-          // admitted and at least one query is active.
-          if self.is_response && self.admits.observation() && !self.queries.is_empty() {
-            let query_iter = self.queries.iter();
-            if let RouteState::Answers { current, .. } = &mut self.state {
-              *current = Some((r, query_iter));
-            }
+          // Collect matching queries once for this answer record if observation
+          // is admitted and at least one query is active.
+          if self.is_response
+            && self.admits.observation()
+            && self.collect_matching_queries(&r)
+            && let RouteState::Answers { current, .. } = &mut self.state
+          {
+            *current = Some((r, 0));
           }
           continue;
         }
@@ -981,18 +927,18 @@ where
             && self.src.port() == crate::constants::MDNS_PORT
             && self.admits.adjudication()
             && reader.header().authority_count() > 0
-            && !self.services.is_empty()
+            && !self.endpoint.services.is_empty()
           {
             let src = self.src;
             let now = self.now;
             let datagram = self.datagram;
-            let Self {
+            let Endpoint {
               services,
               flood,
               #[cfg(all(test, feature = "std", feature = "slab"))]
               dispatched,
               ..
-            } = self;
+            } = self.endpoint;
             services.for_each_mut(|_, route| {
               if route.withdrawing {
                 return;
@@ -1015,7 +961,7 @@ where
           // drop, so `packets_dropped` is not bumped).
           if self.src.port() == crate::constants::MDNS_PORT
             && self.admits.adjudication()
-            && !self.services.is_empty()
+            && !self.endpoint.services.is_empty()
           {
             for r in reader.authority() {
               if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
@@ -1046,38 +992,29 @@ where
               current: None,
             }
           } else {
+            reset_route_query_scratch(
+              &mut self.endpoint.route_query_scratch,
+              self.endpoint.queries.len(),
+            );
             RouteState::Done
           };
           continue;
         }
         RouteState::Additional { .. } => {
           // Query fan-out (QR=1 only; non-responses transitioned directly to
-          // `Done` after `Authority`), resumed via the retained `Pool::Iter`.
-          let query_ev = if let RouteState::Additional {
-            current: Some((r, ref mut query_iter)),
+          // `Done` after `Authority`), yielded in O(1) from the per-record
+          // handle scratch.
+          if let RouteState::Additional {
+            current: Some((r, ref mut idx)),
             ..
           } = self.state
+            && let Some(&handle) = self.endpoint.route_query_scratch.get(*idx)
           {
-            let now = self.now;
-            let mut found = None;
-            for (_, q) in query_iter.by_ref() {
-              if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
-                continue;
-              }
-              if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-                found = Some(RouteEvent::ToQuery(ToQuery::new(
-                  q.handle(),
-                  QueryEvent::Answer(r),
-                )));
-                break;
-              }
-            }
-            found
-          } else {
-            None
-          };
-          if let Some(ev) = query_ev {
-            return Some(Ok(ev));
+            *idx = idx.saturating_add(1);
+            return Some(Ok(RouteEvent::ToQuery(ToQuery::new(
+              handle,
+              QueryEvent::Answer(r),
+            ))));
           }
 
           let next_record = if let RouteState::Additional {
@@ -1091,6 +1028,10 @@ where
             None
           };
           let Some(r) = next_record else {
+            reset_route_query_scratch(
+              &mut self.endpoint.route_query_scratch,
+              self.endpoint.queries.len(),
+            );
             self.state = RouteState::Done;
             return None;
           };
@@ -1110,11 +1051,11 @@ where
               crate::service::RecordSection::Additional,
             );
           }
-          if self.admits.observation() && !self.queries.is_empty() {
-            let query_iter = self.queries.iter();
-            if let RouteState::Additional { current, .. } = &mut self.state {
-              *current = Some((r, query_iter));
-            }
+          if self.admits.observation()
+            && self.collect_matching_queries(&r)
+            && let RouteState::Additional { current, .. } = &mut self.state
+          {
+            *current = Some((r, 0));
           }
           continue;
         }
