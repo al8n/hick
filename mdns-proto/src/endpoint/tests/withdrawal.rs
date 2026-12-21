@@ -5910,6 +5910,10 @@ fn refused_goodbye_offer_records_no_pending_invalidation() {
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "cap-overflow sweep over >256 withdrawals spends >50s under Miri Tree Borrows; covered natively"
+)]
 fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_after_retention() {
   use rand::SeedableRng;
 
@@ -6298,6 +6302,10 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "cap-overflow sweep over >128 in-flight offers spends >65s under Miri Tree Borrows; covered natively"
+)]
 fn evicted_in_flight_goodbye_offer_survives_empty_tracker_clear_and_resolves_on_result() {
   use rand::SeedableRng;
 
