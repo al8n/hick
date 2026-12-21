@@ -586,7 +586,7 @@ where
         route.name().clone()
       };
       if fully_announced {
-        self.reclaim_detached_goodbyes(handle, &name);
+        let _ = self.reclaim_detached_goodbyes(handle, &name);
       }
     }
 
@@ -634,14 +634,16 @@ where
     /// all, so this direction cannot be the worse one.
     ///
     /// A no-op unless something is actually draining for `name`: the common
-    /// announce confirm never reads the replacement's record set.
-    pub(crate) fn reclaim_detached_goodbyes(&mut self, handle: ServiceHandle, name: &Name) {
+    /// announce confirm never reads the replacement's record set. Returns
+    /// `true` when at least one reclaimable detached goodbye was narrowed or
+    /// cancelled.
+    pub(crate) fn reclaim_detached_goodbyes(&mut self, handle: ServiceHandle, name: &Name) -> bool {
       if !self
         .withdrawals
         .iter()
         .any(|(_, item)| reclaimable_for(item, name))
       {
-        return;
+        return false;
       }
       // WHAT THE REPLACEMENT ITSELF ASSERTS at a shared owner name — its service
       // type and its subtype browse names, as registered. The route was resolved
@@ -649,9 +651,10 @@ where
       // cancelling nothing is the safe answer, because "superseded" is a claim
       // about the replacement's records and there would be none to read.
       let Some((_, route)) = self.services.iter().find(|(_, r)| r.handle() == handle) else {
-        return;
+        return false;
       };
       let (service_type, subtypes) = (route.service_type().clone(), route.subtypes.clone());
+      let mut reclaimed_any = false;
       self.withdrawals.retain_mut(|(_, item)| {
         if !reclaimable_for(item, name) {
           return true;
@@ -661,9 +664,13 @@ where
         // instance name, and that the two names are the same is what put this
         // item in scope.
         let type_ptr = !item.records.service_type().same_owner(&service_type);
+        let old_sub_len = item.records.subtype_names().len();
         item
           .records
           .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
+        if item.records.subtype_names().len() != old_sub_len {
+          reclaimed_any = true;
+        }
         let subtypes_left = !item.records.subtype_names().is_empty();
         for ((half, debt), offered) in item
           .owned
@@ -671,7 +678,9 @@ where
           .zip(item.owed.iter_mut())
           .zip(item.offered.iter_mut())
         {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          if half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes) {
+            reclaimed_any = true;
+          }
           // A family left with nothing to retract owes no further round, and
           // must not be sent one: it would carry the OTHER family's surviving
           // PTR as a TTL=0 record this family never advertised, which is the
@@ -686,12 +695,17 @@ where
         // construction and this keeps it one; what either stops answering for,
         // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
         for half in item.multicast.iter_mut() {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          let _ = half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.
-        item.owed != [0, 0]
+        let keep = item.owed != [0, 0];
+        if !keep {
+          reclaimed_any = true;
+        }
+        keep
       });
+      reclaimed_any
     }
 
     /// Host addresses that a LIVE same-host SIBLING route (any non-withdrawing

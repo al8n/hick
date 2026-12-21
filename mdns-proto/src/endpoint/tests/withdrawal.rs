@@ -4864,3 +4864,176 @@ fn mixed_all_and_subset_duplicate_subtypes_fit_in_512b_goodbye() {
   assert!(owners[0].same_owner(&sub_a));
 }
 
+#[test]
+fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records_per_family() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut e = build_endpoint();
+  let t0 = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("shared-delta.local.").unwrap();
+  let x = Ipv4Addr::new(10, 0, 0, 1);
+  let y = Ipv4Addr::new(10, 0, 0, 2);
+  let z = Ipv4Addr::new(10, 0, 0, 3);
+
+  // Encode three TTL=0 goodbyes and one positive-TTL announcement for host H:
+  // - g_xy: TTL=0 {H/X, H/Y}
+  // - g_y:  TTL=0 {H/Y} only
+  // - pos_x: TTL=120 {H/X}
+  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_addrs = |addrs: &[(Ipv4Addr, u32)]| {
+    let mut buf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    for &(ip, ttl) in addrs {
+      b.push_a_answer(&host, ttl, ip, true).unwrap();
+    }
+    let len = b.finish().unwrap();
+    buf.truncate(len);
+    buf
+  };
+  let g_xy = encode_addrs(&[(x, 0), (y, 0)]);
+  let g_y = encode_addrs(&[(y, 0)]);
+  let pos_x = encode_addrs(&[(x, 120)]);
+
+  // Register sibling S2 on host H with {X, Z} and drive it to announce on IPv4 ONLY.
+  let mut recs2 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs2.add_a(x);
+  recs2.add_a(z);
+  let s2 = e
+    .try_register_service(ServiceSpec::new(recs2), t0)
+    .unwrap();
+
+  let mut t = t0;
+  let mut buf = [0u8; 1500];
+  let mut first_confirm_delta = None;
+  let mut second_confirm_delta = None;
+  for _ in 0..32 {
+    e.handle_service_timeout(s2, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(s2, t, &mut buf) {
+      let (_, delta) = e.note_service_transmit_outcome_with_delta(
+        s2,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+      if !delta.is_empty() && first_confirm_delta.is_none() {
+        first_confirm_delta = Some(delta);
+      } else if first_confirm_delta.is_some()
+        && e.service(s2).unwrap().state() == crate::ServiceState::Established
+      {
+        second_confirm_delta = Some(delta);
+      }
+    }
+    if second_confirm_delta.is_some() {
+      break;
+    }
+    t = e.poll_service_timeout(s2).expect("s2 scheduled").max(t);
+  }
+
+  let delta = first_confirm_delta.expect("first v4 announcement must emit a non-empty delta");
+  assert!(
+    delta.invalidates_goodbye_v4(&g_xy),
+    "v4 goodbye carrying newly confirmed X must be invalidated"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v6(&g_xy),
+    "v6 was never confirmed, so v6 goodbye credits stay untouched"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&g_y),
+    "v4 goodbye carrying only unconfirmed Y must stay untouched"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&pos_x),
+    "positive-TTL announcements are not goodbyes and must stay untouched"
+  );
+  assert!(
+    second_confirm_delta.expect("second announce observed").is_empty(),
+    "subsequent announces with no new records must emit an empty delta"
+  );
+
+  // Detached old-name reclaim with partial subtype overlap:
+  // Old S1 advertised subtypes {_s1, _s2}; replacement S3 advertises ONLY {_s1}.
+  let inst_reclaim = Name::try_from_str("Reclaimed._ipp._tcp.local.").unwrap();
+  let host3 = Name::try_from_str("reclaim-host.local.").unwrap();
+  let mut old_recs = ServiceRecords::new(
+    stype.clone(),
+    inst_reclaim.clone(),
+    host3.clone(),
+    633,
+    120,
+  );
+  old_recs.add_subtype("_s1").unwrap();
+  old_recs.add_subtype("_s2").unwrap();
+  let sub1 = old_recs.subtype_names()[0].clone();
+  let sub2 = old_recs.subtype_names()[1].clone();
+  let full_inst = EmittedRecords::new(true, true, true, std::vec::Vec::new(), std::vec::Vec::new(), true, false);
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: old_recs,
+      owned: [full_inst.clone(), full_inst.clone()],
+      multicast: [full_inst.clone(), full_inst],
+    },
+    t,
+    false,
+  );
+
+  // Encode two subtype-only TTL=0 goodbyes: one for kept `_s1`, one for removed `_s2`.
+  let encode_ptr = |owner: &Name, target: &Name| {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_ptr_answer(owner, 0, target).unwrap();
+    let len = b.finish().unwrap();
+    bbuf.truncate(len);
+    bbuf
+  };
+  let g_sub1 = encode_ptr(&sub1, &inst_reclaim);
+  let g_sub2 = encode_ptr(&sub2, &inst_reclaim);
+
+  let mut new_recs = ServiceRecords::new(stype, inst_reclaim, host3, 633, 120);
+  new_recs.add_subtype("_s1").unwrap();
+  let s3 = e
+    .try_register_service(ServiceSpec::new(new_recs), t)
+    .unwrap();
+  let mut reclaim_delta = None;
+  for _ in 0..32 {
+    e.handle_service_timeout(s3, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(s3, t, &mut buf) {
+      let (_, d) = e.note_service_transmit_outcome_with_delta(
+        s3,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::Accepted { at: t },
+      );
+      if !d.is_empty() {
+        reclaim_delta = Some(d);
+      }
+    }
+    if reclaim_delta.is_some() {
+      break;
+    }
+    t = e.poll_service_timeout(s3).expect("s3 scheduled").max(t);
+  }
+  let rd = reclaim_delta.expect("reclaiming replacement must emit instance delta");
+  assert!(
+    rd.invalidates_goodbye_v4(&g_sub1) && rd.invalidates_goodbye_v6(&g_sub1),
+    "kept subtype PTR goodbye must be invalidated on both families"
+  );
+  assert!(
+    !rd.invalidates_goodbye_v4(&g_sub2) && !rd.invalidates_goodbye_v6(&g_sub2),
+    "removed subtype PTR goodbye is NOT superseded and must stay current"
+  );
+}
+

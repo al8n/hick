@@ -1261,9 +1261,19 @@ impl<N: Net> DriverState<N> {
         // renamed-away name's goodbye that a COMPLETE announcement of the new
         // name has superseded. Both are the endpoint's, gated on facts only it
         // holds, so the driver hands over the I/O outcome and nothing else.
-        let retire = endpoint
-          .note_service_transmit_outcome(h, StdInstant::now(), fanout.v4, fanout.v6)
-          .retire_producer();
+        let (confirm, delta) = endpoint.note_service_transmit_outcome_with_delta(
+          h,
+          StdInstant::now(),
+          fanout.v4,
+          fanout.v6,
+        );
+        if !delta.is_empty() {
+          selfsend.supersede_where(|family, body| match family {
+            Family::V4 => delta.invalidates_goodbye_v4(body),
+            Family::V6 => delta.invalidates_goodbye_v6(body),
+          });
+        }
+        let retire = confirm.retire_producer();
         budget.charge(fanout.sent_count());
         served_here = true;
         // The core weighed the refusals against this datagram's obligation: no

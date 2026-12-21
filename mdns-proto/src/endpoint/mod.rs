@@ -26,6 +26,7 @@ pub use received::{Provenance, Received};
 mod relinquished;
 use relinquished::{Relinquished, RelinquishedIdentity};
 mod service;
+pub use service::PublicationDelta;
 mod withdrawal;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -184,6 +184,11 @@ struct SelfSend<I> {
   /// What this datagram asserts, and therefore whether a publication change can
   /// retire it. Derived from the bytes at record time; see [`SendClass`].
   class: SendClass,
+  /// Per-family targeted invalidation mask (`[0]` = v4, `[1]` = v6), set by
+  /// [`Multicaster::supersede_where`] when a sibling confirms publication of
+  /// records that an earlier TTL=0 goodbye on that family attempted to
+  /// withdraw, without advancing [`Multicaster::generation`] globally.
+  superseded_on: [bool; 2],
   /// Which families (`[0]` = v4, `[1]` = v6) this datagram was actually TRANSMITTED
   /// on — every family whose socket ACCEPTED it — and IMMUTABLE for the entry's
   /// life.
@@ -846,6 +851,7 @@ fn record_into<I: Instant>(
     // Classified from the bytes being stored, so the class and the body a claim
     // compares can never be two different datagrams. See `SendClass`.
     class: SendClass::of(data),
+    superseded_on: [false; 2],
     data: data.to_vec(),
     at: now,
     generation,
@@ -1212,7 +1218,8 @@ impl<I: Instant> Multicaster<I> {
       // made its echo stale, and the tombstone it would otherwise become would
       // suppress every byte-identical peer retransmission for the entry's whole
       // life. See `SendClass`.
-      if s.generation == self.generation || s.class == SendClass::Question {
+      let superseded_here = s.superseded_on.get(idx).copied().unwrap_or(false);
+      if s.class == SendClass::Question || (s.generation == self.generation && !superseded_here) {
         // The CURRENT tier is take-once, so only an entry that still owes this
         // family a loopback copy can answer for one.
         if owed_here {
@@ -1335,6 +1342,27 @@ impl<I: Instant> Multicaster<I> {
   /// direction. See `SelfSendTracker::supersede`, which states the same residual.
   fn supersede(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+  }
+
+  /// Demote ONLY those outstanding asserting entries (per transport family) for
+  /// which `predicate(family, data)` returns `true` into standing tombstones
+  /// ([`SelfLog::Superseded`]), leaving unrelated entries, the other family's
+  /// unaffected copy, and all questions untouched.
+  fn supersede_where(&mut self, mut predicate: impl FnMut(Family, &[u8]) -> bool) {
+    for s in &mut self.recent {
+      if s.class == SendClass::Question {
+        continue;
+      }
+      let [sent4, sent6] = s.sent_on;
+      let [owed4, owed6] = s.owed;
+      let [sup4, sup6] = &mut s.superseded_on;
+      if sent4 && owed4 && !*sup4 && predicate(Family::V4, &s.data) {
+        *sup4 = true;
+      }
+      if sent6 && owed6 && !*sup6 && predicate(Family::V6, &s.data) {
+        *sup6 = true;
+      }
+    }
   }
 }
 
@@ -2336,9 +2364,17 @@ where
   ) -> TransmitConfirm {
     match origin {
       Origin::Service(handle) => {
-        self
-          .endpoint
-          .note_service_transmit_outcome(handle, fallback_at, v4, v6)
+        let (confirm, delta) =
+          self
+            .endpoint
+            .note_service_transmit_outcome_with_delta(handle, fallback_at, v4, v6);
+        if !delta.is_empty() {
+          self.tx.supersede_where(|family, body| match family {
+            Family::V4 => delta.invalidates_goodbye_v4(body),
+            Family::V6 => delta.invalidates_goodbye_v6(body),
+          });
+        }
+        confirm
       }
       Origin::Query(handle) => {
         self

@@ -5060,3 +5060,151 @@ fn a_datagram_from_another_source_port_is_offered_no_credit() {
      the gate has to refuse before the claim, not decide inside it"
   );
 }
+
+#[test]
+fn multicaster_supersede_where_is_per_family_and_preserves_unrelated_and_questions() {
+  let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+  let goodbye_xy: &[u8] = &[0, 0, 0x84, 0x00, 0, 0, 0, 2, 0, 0, 0, 0, 0xaa, 0xbb];
+  let goodbye_y: &[u8] = &[0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0xcc, 0xdd];
+
+  tx.record(goodbye_xy, at(0), [true, true]);
+  tx.record(goodbye_y, at(0), [true, false]);
+  tx.record(QUERY_HTTP_PTR, at(0), [true, false]);
+
+  tx.supersede_where(|fam, data| {
+    fam == Family::V4 && (data == goodbye_xy || data == QUERY_HTTP_PTR)
+  });
+
+  // IPv4 goodbye_xy is a standing tombstone across multiple delayed copies.
+  assert_eq!(
+    tx.claim(Family::V4, goodbye_xy, at(1_000)),
+    SelfLog::Superseded
+  );
+  assert_eq!(
+    tx.claim(Family::V4, goodbye_xy, at(2_000)),
+    SelfLog::Superseded
+  );
+
+  // IPv6 copy of the same entry stays take-once current (and does not drop the
+  // still-standing IPv4 tombstone).
+  assert_eq!(
+    tx.claim(Family::V6, goodbye_xy, at(3_000)),
+    SelfLog::Current
+  );
+  assert_eq!(tx.claim(Family::V6, goodbye_xy, at(4_000)), SelfLog::None);
+  assert_eq!(
+    tx.claim(Family::V4, goodbye_xy, at(5_000)),
+    SelfLog::Superseded
+  );
+
+  // Unrelated goodbye_y stays take-once current.
+  assert_eq!(tx.claim(Family::V4, goodbye_y, at(6_000)), SelfLog::Current);
+  assert_eq!(tx.claim(Family::V4, goodbye_y, at(7_000)), SelfLog::None);
+
+  // Questions are never superseded.
+  assert_eq!(
+    tx.claim(Family::V4, QUERY_HTTP_PTR, at(8_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    tx.claim(Family::V4, QUERY_HTTP_PTR, at(9_000)),
+    SelfLog::None
+  );
+}
+
+#[test]
+fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
+  use mdns_proto::{
+    Name, ServiceRecords, ServiceSpec,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(117));
+  let host = Name::try_from_str("smol-117.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let x = Ipv4Addr::new(10, 0, 0, 1);
+  let y = Ipv4Addr::new(10, 0, 0, 2);
+  let z = Ipv4Addr::new(10, 0, 0, 3);
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |records: &[(Ipv4Addr, u32)]| {
+    let mut buf = alloc::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    for &(ip, ttl) in records {
+      b.push_a_answer(&host, ttl, ip, false).unwrap();
+    }
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+
+  let g_xy = encode_a(&[(x, 0), (y, 0)]);
+  let g_y = encode_a(&[(y, 0)]);
+
+  // Record both goodbye credits on IPv4 before the sibling confirms X.
+  engine.tx.record(&g_xy, at(0), [true, true]);
+  engine.tx.record(&g_y, at(0), [true, false]);
+
+  let mut recs = ServiceRecords::new(
+    stype,
+    Name::try_from_str("Sib._ipp._tcp.local.").unwrap(),
+    host,
+    631,
+    120,
+  );
+  recs.add_a(x);
+  recs.add_a(z);
+  let sib = engine
+    .register_service(ServiceSpec::new(recs), at(0))
+    .unwrap();
+
+  let mut io = MockUdp {
+    v6_fail: Some(SendError::Unsupported),
+    ..MockUdp::default()
+  };
+  let mut scratch = [0u8; 1500];
+  let mut announced_at = 0i64;
+  for micros in pump_schedule() {
+    engine.pump(|| at(micros), &mut io, &mut scratch);
+    announced_at = micros;
+    if engine
+      .endpoint
+      .service(sib)
+      .is_some_and(|svc| svc.advertises_host())
+    {
+      break;
+    }
+  }
+  assert!(
+    engine
+      .endpoint
+      .service(sib)
+      .is_some_and(|svc| svc.advertises_host()),
+    "sibling must confirm IPv4 host publication inside pump_schedule"
+  );
+
+  // Two delayed copies of g_xy on IPv4 must both read Superseded, while IPv6
+  // (never announced) and g_y (unaffected address Y) stay take-once Current.
+  assert_eq!(
+    engine.tx.claim(Family::V4, &g_xy, at(announced_at + 1_000)),
+    SelfLog::Superseded
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V4, &g_xy, at(announced_at + 2_000)),
+    SelfLog::Superseded
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V6, &g_xy, at(announced_at + 3_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V4, &g_y, at(announced_at + 4_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V4, &g_y, at(announced_at + 5_000)),
+    SelfLog::None
+  );
+}

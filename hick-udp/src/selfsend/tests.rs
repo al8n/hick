@@ -1577,3 +1577,108 @@ fn a_datagram_larger_than_the_budget_is_refused_and_takes_nothing_with_it() {
     "and a refusal leaves the tracker exactly as it found it"
   );
 }
+
+#[test]
+fn supersede_where_demotes_only_targeted_asserting_credits_per_family() {
+  let mut t = SelfSendTracker::new();
+  let sent = send_stamps();
+  let goodbye_xy: &[u8] = &[
+    0, 0, 0x84, 0x00, 0, 0, 0, 2, 0, 0, 0, 0, // QR=1, ANCOUNT=2
+    0xaa, 0xbb,
+  ];
+  let goodbye_y: &[u8] = &[
+    0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0, // QR=1, ANCOUNT=1
+    0xcc, 0xdd,
+  ];
+
+  // Record goodbye_xy on both families, goodbye_y on v4, and a query on v4.
+  t.record(Family::V4, goodbye_xy, sent);
+  t.record(Family::V6, goodbye_xy, sent);
+  t.record(Family::V4, goodbye_y, sent);
+  t.record(Family::V4, QUERY_HTTP_PTR, sent);
+  t.seal_at(sent.mono);
+
+  // Target ONLY IPv4 goodbye_xy (and attempt to match the question too, which
+  // `SendClass::Question` must still ignore).
+  t.supersede_where(|fam, body| {
+    fam == Family::V4 && (body == goodbye_xy || body == QUERY_HTTP_PTR)
+  });
+
+  // Two (and three) delayed copies of IPv4 goodbye_xy must all read Superseded
+  // as a standing tombstone instead of consuming on copy #1 and leaking copy #2.
+  for round in 1..=3u64 {
+    let gap = Duration::from_millis(round);
+    assert_eq!(
+      t.claim_at(
+        &RxDatagram::from_stamp_for_test(Family::V4, goodbye_xy, sent.wall + gap),
+        claim(sent, gap)
+      ),
+      SelfSendMatch::Superseded,
+      "IPv4 goodbye_xy copy {round} must stay Superseded"
+    );
+  }
+
+  // IPv6 goodbye_xy was NOT targeted — stays take-once current.
+  let g1 = Duration::from_millis(4);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V6, goodbye_xy, sent.wall + g1),
+      claim(sent, g1)
+    ),
+    SelfSendMatch::Ordered
+  );
+  let g2 = Duration::from_millis(5);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V6, goodbye_xy, sent.wall + g2),
+      claim(sent, g2)
+    ),
+    SelfSendMatch::NoCredit
+  );
+
+  // IPv4 goodbye_y was NOT targeted — stays take-once current so a peer's copy
+  // remains observable.
+  let g3 = Duration::from_millis(6);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_y, sent.wall + g3),
+      claim(sent, g3)
+    ),
+    SelfSendMatch::Ordered
+  );
+  let g4 = Duration::from_millis(7);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_y, sent.wall + g4),
+      claim(sent, g4)
+    ),
+    SelfSendMatch::NoCredit
+  );
+
+  // Questions are never superseded even if the predicate returns true.
+  let g5 = Duration::from_millis(8);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, QUERY_HTTP_PTR, sent.wall + g5),
+      claim(sent, g5)
+    ),
+    SelfSendMatch::Ordered
+  );
+
+  // A newer current send of goodbye_xy still beats the older tombstone.
+  let later = ClockPair::new(
+    sent.wall + Duration::from_millis(10),
+    sent.mono + Duration::from_millis(10),
+  );
+  t.record(Family::V4, goodbye_xy, later);
+  t.seal_at(later.mono);
+  let g6 = Duration::from_millis(11);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_xy, sent.wall + g6),
+      claim(sent, g6)
+    ),
+    SelfSendMatch::Ordered,
+    "newer current credit must take precedence over older targeted tombstone"
+  );
+}

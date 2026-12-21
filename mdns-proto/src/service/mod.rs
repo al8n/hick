@@ -169,6 +169,16 @@ pub use state::ServiceState;
 cfg_heap! {
   use core::time::Duration;
 
+  /// Per-family snapshot of confirmed instance exposure flags (`ptr`, `srv`,
+  /// `txt`, `subtypes_all`) used by `Endpoint::note_service_transmit_outcome_with_delta`.
+  #[derive(Clone, Copy)]
+  pub(crate) struct InstanceExposureFlags {
+    pub(crate) ptr: [bool; 2],
+    pub(crate) srv: [bool; 2],
+    pub(crate) txt: [bool; 2],
+    pub(crate) subtypes_all: [bool; 2],
+  }
+
   use rand::SeedableRng;
 
   use crate::error::{HandleTimeoutError, TransmitError};
@@ -1179,6 +1189,42 @@ where
       .iter()
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
+  }
+
+  /// Snapshot of per-family instance exposure flags (`ptr`, `srv`, `txt`,
+  /// `subtypes_all`) before/after a transmit confirm so the endpoint can derive
+  /// an exact [`PublicationDelta`](crate::PublicationDelta).
+  #[inline]
+  pub(crate) const fn instance_exposure_flags(&self) -> InstanceExposureFlags {
+    InstanceExposureFlags {
+      ptr: self.goodbye.all.ptr,
+      srv: self.goodbye.all.srv,
+      txt: self.goodbye.all.txt,
+      subtypes_all: self.goodbye.all.subtypes_all,
+    }
+  }
+
+  /// Whether subtype browse name `name` has been confirmed-advertised on
+  /// transport family `family_idx` (`0` = IPv4, `1` = IPv6).
+  #[inline]
+  pub(crate) fn subtype_advertised_on(&self, name: &Name, family_idx: usize) -> bool {
+    if self
+      .goodbye
+      .all
+      .subtypes_all
+      .get(family_idx)
+      .copied()
+      .unwrap_or(false)
+    {
+      return true;
+    }
+    self
+      .goodbye
+      .all
+      .subtypes_each
+      .iter()
+      .zip(self.goodbye.all.subtypes_each_on.iter())
+      .any(|(n, on)| n.same_owner(name) && on.get(family_idx).copied().unwrap_or(false))
   }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///

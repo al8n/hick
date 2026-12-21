@@ -996,9 +996,13 @@ struct Credit {
   /// [`Credit::class`] for the datagrams this field does not speak for.
   generation: u64,
   /// What this datagram asserts, and therefore whether [`Credit::generation`]
-  /// bears on it at all. Derived from the body at record time; see
-  /// [`SendClass`].
+  /// or [`Credit::superseded`] bears on it at all. Derived from the body at
+  /// record time; see [`SendClass`].
   class: SendClass,
+  /// Whether a targeted invalidation ([`SelfSendTracker::supersede_where`])
+  /// demoted THIS specific credit to a standing tombstone without advancing
+  /// [`SelfSendTracker::generation`] for unrelated entries.
+  superseded: bool,
   /// Both clocks, read **before** the `sendto`. Used for **ordering only**: an
   /// echo the kernel stamped at-or-after [`ClockPair::wall`] cannot be a peer
   /// datagram that predated our send.
@@ -1234,6 +1238,28 @@ impl SelfSendTracker {
     self.generation = self.generation.wrapping_add(1);
   }
 
+  /// Demote ONLY those currently-recorded asserting credits for which
+  /// `predicate(family, body)` returns `true` into standing tombstones
+  /// ([`SelfSendMatch::Superseded`]), leaving every other credit — including
+  /// unrelated goodbyes, positive-TTL announcements, and all questions —
+  /// untouched.
+  ///
+  /// Used when a sibling service confirms publication of records that an
+  /// earlier TTL=0 goodbye credit attempted to withdraw (RFC 6762 §10.1):
+  /// advancing [`Self::supersede`] globally would tombstone every unrelated
+  /// service's credits, whereas targeted invalidation demotes only credits
+  /// whose bytes assert a superseded identity on that transport family.
+  pub fn supersede_where(&mut self, mut predicate: impl FnMut(Family, &[u8]) -> bool) {
+    for c in &mut self.entries {
+      if c.class == SendClass::Question || c.superseded {
+        continue;
+      }
+      if predicate(c.family, &c.body) {
+        c.superseded = true;
+      }
+    }
+  }
+
   /// Record that we just sent `body` on `family`, submitted at `sent` — the
   /// send's own pre-syscall reading of both clocks.
   ///
@@ -1347,6 +1373,7 @@ impl SelfSendTracker {
         // Classified from the bytes being stored, so the class and the body a
         // claim compares can never be two different datagrams. See `SendClass`.
         class: SendClass::of(body),
+        superseded: false,
         body: body.to_vec(),
         generation: self.generation,
         sent,
@@ -1798,7 +1825,7 @@ impl SelfSendTracker {
       // made its echo stale, and the tombstone it would otherwise become would
       // suppress every byte-identical peer retransmission for the credit's whole
       // life. See `SendClass`.
-      if c.generation == self.generation || c.class == SendClass::Question {
+      if c.class == SendClass::Question || (c.generation == self.generation && !c.superseded) {
         current = Some((pos, mode));
         break;
       }

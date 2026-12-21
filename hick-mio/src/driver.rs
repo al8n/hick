@@ -1205,7 +1205,14 @@ impl Mdns {
             if let Some(ctx) = services.get_mut(&handle) {
               ctx.wire_gate = gate;
             }
-            let confirm = endpoint.note_service_transmit_outcome(handle, StdInstant::now(), v4, v6);
+            let (confirm, delta) =
+              endpoint.note_service_transmit_outcome_with_delta(handle, StdInstant::now(), v4, v6);
+            if !delta.is_empty() {
+              selfsend.supersede_where(|family, body| match family {
+                hick_udp::Family::V4 => delta.invalidates_goodbye_v4(body),
+                hick_udp::Family::V6 => delta.invalidates_goodbye_v6(body),
+              });
+            }
             spent = spent.saturating_add(datagram_cost(summary.sent));
             // The core weighed the refusals against this datagram's obligation
             // and says the producer cannot make progress: a probe or an §8.3

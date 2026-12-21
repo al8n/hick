@@ -991,9 +991,17 @@ impl State {
     v4: FamilyAttempt<StdInstant>,
     v6: FamilyAttempt<StdInstant>,
   ) -> TransmitConfirm {
-    self
-      .endpoint
-      .note_service_transmit_outcome(h, fallback_at, v4, v6)
+    let (confirm, delta) =
+      self
+        .endpoint
+        .note_service_transmit_outcome_with_delta(h, fallback_at, v4, v6);
+    if !delta.is_empty() {
+      self.selfsend.supersede_where(|family, body| match family {
+        Family::V4 => delta.invalidates_goodbye_v4(body),
+        Family::V6 => delta.invalidates_goodbye_v6(body),
+      });
+    }
+    confirm
   }
 
   /// Confirm a previously polled query transmit so the proto layer advances its

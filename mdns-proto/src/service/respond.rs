@@ -1231,19 +1231,25 @@ impl EmittedSubtypes {
     }
   }
 
-  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) {
+  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) -> bool {
     match self {
-      Self::None => {}
+      Self::None => false,
       Self::All => {
         if !all_survives {
           *self = Self::None;
+          true
+        } else {
+          false
         }
       }
       Self::Subset(names) => {
+        let before = names.len();
         names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
+        let changed = names.len() != before;
         if names.is_empty() {
           *self = Self::None;
         }
+        changed
       }
     }
   }
@@ -1414,14 +1420,23 @@ impl EmittedRecords {
     type_ptr: bool,
     subtypes_left: bool,
     superseded_subtypes: &[crate::Name],
-  ) {
+  ) -> bool {
     let mut kept_subtypes = core::mem::take(&mut self.subtypes);
-    kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
+    let subtypes_changed = kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
+    let new_ptr = self.ptr && type_ptr;
+    let changed = new_ptr != self.ptr
+      || self.srv
+      || self.txt
+      || self.nsec
+      || !self.a.is_empty()
+      || !self.aaaa.is_empty()
+      || subtypes_changed;
     *self = Self {
-      ptr: self.ptr && type_ptr,
+      ptr: new_ptr,
       subtypes: kept_subtypes,
       ..Self::default()
     };
+    changed
   }
 
   /// Whether the instance PTR was emitted.
