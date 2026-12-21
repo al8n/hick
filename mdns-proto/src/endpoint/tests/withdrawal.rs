@@ -7282,25 +7282,30 @@ fn shared_host_coalescing_preserves_same_family_obligation_in_both_orders() {
       (a, b)
     };
 
-    // Drive `h_v6` to Established on IPv6 ONLY (so `h_v4` has NOT yet
-    // advertised on IPv4 when `hw` polls its IPv4 goodbye).
+    // Drive BOTH `h_v6` and `h_v4` to Established on IPv6 ONLY (so neither has
+    // advertised on IPv4 yet when `hw` polls its IPv4 goodbye, and both have
+    // `lifecycle_deadline` ~96 s away).
     let mut buf = std::vec![0u8; 4096];
-    for _ in 0..10 {
-      if matches!(svc_state(&e, h_v6), crate::ServiceState::Established) {
-        break;
+    for h in [h_v6, h_v4] {
+      let mut t_h = now;
+      for _ in 0..10 {
+        if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+          break;
+        }
+        t_h = e.poll_service_timeout(h).unwrap_or(t_h).max(t_h);
+        e.handle_service_timeout(h, t_h).unwrap();
+        while let Ok(Some(_)) = e.poll_service_transmit(h, t_h, &mut buf) {
+          let _ = e.note_service_transmit_outcome(
+            h,
+            t_h,
+            FamilyAttempt::NoSocket,
+            FamilyAttempt::Accepted { at: t_h },
+          );
+        }
       }
-      now = e.poll_service_timeout(h_v6).unwrap_or(now).max(now);
-      e.handle_service_timeout(h_v6, now).unwrap();
-      while let Ok(Some(_)) = e.poll_service_transmit(h_v6, now, &mut buf) {
-        let _ = e.note_service_transmit_outcome(
-          h_v6,
-          now,
-          FamilyAttempt::NoSocket,
-          FamilyAttempt::Accepted { at: now },
-        );
-      }
+      assert!(matches!(svc_state(&e, h), crate::ServiceState::Established));
+      now = now.max(t_h);
     }
-    assert!(matches!(svc_state(&e, h_v6), crate::ServiceState::Established));
     now = now
       .checked_add_duration(core::time::Duration::from_secs(2))
       .unwrap();
@@ -7326,18 +7331,39 @@ fn shared_host_coalescing_preserves_same_family_obligation_in_both_orders() {
     let gb_token = tx_gb.token();
     let gb_len = tx_gb.len();
 
-    // Now `h_v4` confirms its announcement on IPv4 ONLY (`v4_peer` caches `ip4`
+    // Now `h_v4` answers a multicast query on IPv4 ONLY (`v4_peer` caches `ip4`
     // and `ip6` from `h_v4`) before `hw`'s goodbye hits the wire.
-    let v4_sent_at = now;
+    {
+      use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
+      let mut qbuf = [0u8; 256];
+      let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+        MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+      let qname = Name::try_from_str("CoalesceV4._ipp._tcp.local.").unwrap();
+      qb.push_question(&qname, ResourceType::Any, ResourceClass::In, false)
+        .unwrap();
+      let qlen = qb.finish().unwrap();
+      for _ in e
+        .handle(
+          now,
+          Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+        )
+        .unwrap()
+      {}
+    }
+    let v4_sent_at = e.poll_service_timeout(h_v4).unwrap().max(now);
     e.handle_service_timeout(h_v4, v4_sent_at).unwrap();
-    let tx_v4_ann = e
+    let tx_v4_resp = e
       .poll_service_transmit(h_v4, v4_sent_at, &mut buf)
       .unwrap()
-      .expect("h_v4 announces immediately when probing is disabled");
+      .expect("h_v4 must answer multicast query on IPv4");
     let _ = v4_peer
       .handle(
         v4_sent_at,
-        Received::new(peer_src_v4, &buf[..tx_v4_ann.size()], Provenance::NotFromUs),
+        Received::new(
+          peer_src_v4,
+          &buf[..tx_v4_resp.size()],
+          Provenance::NotFromUs,
+        ),
       )
       .unwrap();
     let _ = e.note_service_transmit_outcome(
@@ -7580,6 +7606,21 @@ fn queued_query_response_coalesces_with_rescue_and_defers_within_one_second() {
   now = both_due
     .checked_add_duration(core::time::Duration::from_secs(2))
     .unwrap();
+  let recs_b = e.service(repl).unwrap().records().clone();
+  let v4_only_gb = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(recs_b, [v4_only_gb, EmittedRecords::default()]),
+    now,
+    false,
+  );
   let tx_gb2 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   e.note_withdrawal_result(
     tx_gb2.token(),
