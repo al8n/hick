@@ -50,7 +50,9 @@ use crate::{
   service::{NamesInUse, Service},
   trace::*,
   transmit::{FamilyAttempt, Transmit, TransmitConfirm},
-  wire::{Header, MessageReader, NameRef, Opcode, QuestionRef, ResourceClass, ResourceType, ResponseCode},
+  wire::{
+    Header, MessageReader, NameRef, Opcode, QuestionRef, ResourceClass, ResourceType, ResponseCode,
+  },
 };
 
 cfg_heap! {

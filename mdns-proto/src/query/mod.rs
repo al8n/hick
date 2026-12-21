@@ -394,7 +394,9 @@ where
   /// expecting it to answer for a query that has already ended.
   #[inline]
   pub(crate) fn caller_window_shut(&self, now: I) -> bool {
-    self.timeout_deadline.is_some_and(|deadline| now >= deadline)
+    self
+      .timeout_deadline
+      .is_some_and(|deadline| now >= deadline)
   }
 
   /// Process an event routed to this query by the Endpoint.
@@ -492,8 +494,7 @@ where
         // A zero logical cap or zero-capacity backing pool cannot store any
         // answer; short-circuit before canonicalizing so no stack or heap RDATA
         // buffer is materialized.
-        if self.max_answers == 0
-          || (self.answers.is_empty() && self.answers.vacant_key().is_err())
+        if self.max_answers == 0 || (self.answers.is_empty() && self.answers.vacant_key().is_err())
         {
           return;
         }

@@ -701,7 +701,11 @@ fn anything_undecodable_yields_no_verdict() {
   );
 
   let cases: [(&str, &std::vec::Vec<u8>, Verdict); 4] = [
-    ("control: a readable tying proposal IS adjudicated", &control, Verdict::WeHold),
+    (
+      "control: a readable tying proposal IS adjudicated",
+      &control,
+      Verdict::WeHold,
+    ),
     (
       "a record whose owner name will not decode",
       &bad_owner,
@@ -808,7 +812,8 @@ fn two_differing_proposals_produce_exactly_one_winner() {
         "{what}: side {side} must reach a real comparison verdict on a well-formed probe, got {v:?}"
       );
     }
-    let winners = usize::from(a_says == Verdict::PeerWins) + usize::from(b_says == Verdict::PeerWins);
+    let winners =
+      usize::from(a_says == Verdict::PeerWins) + usize::from(b_says == Verdict::PeerWins);
     if differ {
       assert_eq!(
         winners, 1,

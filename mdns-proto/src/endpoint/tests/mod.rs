@@ -9,7 +9,8 @@ mod relinquished;
 mod routing;
 mod withdrawal;
 
-pub(super) type TestSvcRoute = ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
+pub(super) type TestSvcRoute =
+  ServiceRoute<StdInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>>;
 
 pub(super) type TestQuery = Query<StdInstant, slab::Slab<CollectedAnswer>, slab::Slab<QueryUpdate>>;
 
@@ -17,20 +18,17 @@ pub(super) type CustomEndp<I> = Endpoint<I, rand::rngs::StdRng, SlabPools>;
 
 pub(super) type TestEndp = CustomEndp<StdInstant>;
 
-
 pub(super) fn build_endpoint() -> TestEndp {
   use rand::SeedableRng;
   let rng = rand::rngs::StdRng::from_seed([99u8; 32]);
   TestEndp::try_new(EndpointConfig::new(), rng)
 }
 
-
 /// The lifecycle state of a registered service, through the endpoint's
 /// read-only view.
 pub(super) fn svc_state(e: &TestEndp, h: ServiceHandle) -> crate::ServiceState {
   e.service(h).expect("service must be registered").state()
 }
-
 
 /// Test-only mirror of everything one datagram DECIDED: the events the iterator
 /// yielded, plus the service dispatches it performed inside the endpoint.
@@ -46,7 +44,6 @@ pub(super) enum TestRoute<'a> {
   ToQuery(crate::event::ToQuery<'a>),
   CacheUpdated,
 }
-
 
 /// Route one datagram and return every decision it made.
 ///
@@ -82,7 +79,6 @@ pub(super) fn route_events<'a>(
   out
 }
 
-
 // ── host question routing ─────────────────────────────────────
 
 /// Helper: encode a minimal mDNS query message with a single A question.
@@ -98,7 +94,6 @@ pub(super) fn build_query_for_host(buf: &mut [u8; 512], host_str: &str) -> usize
   b.finish().unwrap()
 }
 
-
 /// Helper: encode a minimal mDNS probe message with an A record in the
 /// authority section (RFC 6762 §8.1 simultaneous-probe tie-breaking). Use for
 /// HOST-name conflicts (a host claims A/AAAA).
@@ -112,7 +107,6 @@ pub(super) fn build_probe_authority_for_host(buf: &mut [u8; 512], host_str: &str
     .unwrap();
   b.finish().unwrap()
 }
-
 
 /// Helper: encode a PROBE for `host_str` — the §8.1 ANY question plus the A
 /// record the prober proposes to put at that name. Unlike
@@ -130,7 +124,6 @@ pub(super) fn build_probe_for_host(buf: &mut [u8; 512], host_str: &str, addr: Ip
   b.push_a_authority(&name, 120, addr).unwrap();
   b.finish().unwrap()
 }
-
 
 /// Helper: encode a PROBE for `instance_str` — the §8.1 ANY question plus an SRV
 /// record in the authority section. Use for INSTANCE-name conflicts.
@@ -158,7 +151,6 @@ pub(super) fn build_probe_srv_authority(buf: &mut [u8; 512], instance_str: &str)
   b.finish().unwrap()
 }
 
-
 /// Helper: build a test endpoint with one registered service whose host is
 /// "printer-host.local." and instance is "Printer._ipp._tcp.local.".
 ///
@@ -176,15 +168,9 @@ pub(super) fn build_endpoint_with_printer() -> (TestEndp, ServiceHandle) {
   let mut recs = ServiceRecords::new(st, inst, host, 631, 120);
   recs.add_a(Ipv4Addr::new(192, 168, 7, 7));
   let now = StdInstant::now();
-  let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
   (e, handle)
 }
-
 
 /// Helper: register a same-host service advertising the given A addresses and
 /// (optionally) mirror an advertised set into its route, returning its handle.
@@ -209,17 +195,13 @@ pub(super) fn register_host_service(
     recs.add_a(*a);
   }
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs),
-      StdInstant::now(),
-    )
+    .try_register_service(ServiceSpec::new(recs), StdInstant::now())
     .unwrap();
   if let Some(adv) = advertised {
     ep.note_service_announced_for_test(h, true, adv, &[]);
   }
   h
 }
-
 
 /// Collect the A addresses a withdrawal datagram WITHDRAWS (TTL 0) for the
 /// next due round of `handle`.
@@ -242,7 +224,6 @@ pub(super) fn poll_withdrawn_v4(
   }
   (withdrawn, token)
 }
-
 
 /// Build a withdrawal snapshot owning PTR/SRV/TXT plus the given host A set.
 pub(super) fn host_a_snapshot(
@@ -277,7 +258,6 @@ pub(super) fn host_a_snapshot(
     ),
   )
 }
-
 
 /// Build a withdrawal snapshot owning NO instance records, withdrawing only
 /// the given host A set (models a host-record-only withdrawal).
@@ -314,7 +294,6 @@ pub(super) fn host_only_snapshot(
   )
 }
 
-
 // ── TransmitDelivery at the endpoint boundary ─────────────────────────
 
 /// Drive one query at the ENDPOINT boundary, confirming every send with
@@ -325,10 +304,7 @@ pub(super) fn questions_before_the_query_retires(delivery: TransmitDelivery) -> 
   let mut now = StdInstant::now();
   let qname = Name::try_from_str("printer.local.").unwrap();
   let h = ep
-    .try_start_query(
-      crate::config::QuerySpec::new(qname, ResourceType::Any),
-      now,
-    )
+    .try_start_query(crate::config::QuerySpec::new(qname, ResourceType::Any), now)
     .unwrap();
   let mut buf = std::vec![0u8; 512];
   let mut sent = 0usize;
@@ -354,7 +330,6 @@ pub(super) fn questions_before_the_query_retires(delivery: TransmitDelivery) -> 
   sent
 }
 
-
 // ── the minimum advertisable TTL ──────────────────────────────────────
 
 pub(super) fn spec_with_ttl(instance: &str, ttl_secs: u32) -> ServiceSpec {
@@ -366,7 +341,6 @@ pub(super) fn spec_with_ttl(instance: &str, ttl_secs: u32) -> ServiceSpec {
   ServiceSpec::new(recs)
 }
 
-
 // ── service_type must be the parent label sequence of instance ───────────
 
 pub(super) fn spec_with_names(service_type: &str, instance: &str) -> ServiceSpec {
@@ -376,11 +350,13 @@ pub(super) fn spec_with_names(service_type: &str, instance: &str) -> ServiceSpec
   ServiceSpec::new(ServiceRecords::new(stype, inst, host, 631, 120))
 }
 
-
 /// A withdrawal item whose goodbye owns PTR/SRV/TXT, so its per-family resend
 /// budget is non-zero and the spend / keep / write-off table is actually
 /// exercised. Returns the handle and the item's token.
-pub(super) fn withdrawing_route(ep: &mut TestEndp, now: StdInstant) -> (ServiceHandle, super::WithdrawalToken) {
+pub(super) fn withdrawing_route(
+  ep: &mut TestEndp,
+  now: StdInstant,
+) -> (ServiceHandle, super::WithdrawalToken) {
   let recs = ServiceRecords::new(
     Name::try_from_str("_ipp._tcp.local.").unwrap(),
     Name::try_from_str("A._ipp._tcp.local.").unwrap(),
@@ -389,10 +365,7 @@ pub(super) fn withdrawing_route(ep: &mut TestEndp, now: StdInstant) -> (ServiceH
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -415,7 +388,6 @@ pub(super) fn withdrawing_route(ep: &mut TestEndp, now: StdInstant) -> (ServiceH
   (h, token)
 }
 
-
 // ── the trust tier: what each `Provenance` admits ───────────────────────────
 
 /// Build an endpoint with one registered service, plus the datagram bytes for a
@@ -427,7 +399,6 @@ pub(super) fn probe_against_our_instance(buf: &mut [u8; 512]) -> (TestEndp, Serv
   let n = build_probe_srv_authority(buf, "Printer._ipp._tcp.local.");
   (e, handle, n)
 }
-
 
 // ── the host address-set registration invariant ─────────────────────────────
 
@@ -449,7 +420,6 @@ pub(super) fn register_with_addrs(
   }
   e.try_register_service(ServiceSpec::new(recs), StdInstant::now())
 }
-
 
 // ── the host invariant and the host fan-out are PER RRTYPE ───────────────────
 
@@ -476,7 +446,6 @@ pub(super) fn register_with_addr_sets(
   e.try_register_service(ServiceSpec::new(recs), StdInstant::now())
 }
 
-
 // ── the relinquished-RRset screen (`endpoint::relinquished`) ─────────────────
 //
 // A stale positive-TTL echo — OUR OWN bytes, carrying records we no longer
@@ -494,7 +463,6 @@ pub(super) fn register_with_addr_sets(
 pub(super) fn build_host_a_response(buf: &mut [u8], owner: &Name, addr: Ipv4Addr) -> usize {
   build_host_a_response_with_flush(buf, owner, addr, true)
 }
-
 
 /// [`build_host_a_response`], with the cache-flush bit under the caller's
 /// control — so a test can send the one shape no positive multicast send of
@@ -514,7 +482,6 @@ pub(super) fn build_host_a_response_with_flush(
   b.finish().unwrap()
 }
 
-
 /// Byte offsets of the section counts in a DNS header: ANCOUNT, NSCOUNT and
 /// ARCOUNT, in wire order after the id, flags and QDCOUNT.
 pub(super) const ANCOUNT_AT: usize = 6;
@@ -522,7 +489,6 @@ pub(super) const ANCOUNT_AT: usize = 6;
 pub(super) const NSCOUNT_AT: usize = 8;
 
 pub(super) const ARCOUNT_AT: usize = 10;
-
 
 /// Move ONE record off the answer count and onto `onto`, leaving every byte
 /// after the header untouched.
@@ -545,7 +511,6 @@ pub(super) fn relabel_last_answer(pkt: &mut [u8], onto: usize) {
   pkt[ANCOUNT_AT..ANCOUNT_AT + 2].copy_from_slice(&(ancount - 1).to_be_bytes());
   pkt[onto..onto + 2].copy_from_slice(&moved.to_be_bytes());
 }
-
 
 /// Build the CONFORMING DNS-SD response shape: a peer's own SRV in the ANSWER
 /// section, and the address that SRV points at in the ADDITIONAL section.
@@ -575,7 +540,6 @@ pub(super) fn build_srv_answer_plus_additional_a(
   n
 }
 
-
 /// The `{SRV, TXT}` bitmap `push_service_nsec` writes, for the tests that build
 /// the §6.1 instance NSEC an echo of ours would carry.
 pub(super) fn emitted_nsec_types() -> [crate::wire::ResourceType; 2] {
@@ -584,7 +548,6 @@ pub(super) fn emitted_nsec_types() -> [crate::wire::ResourceType; 2] {
     crate::wire::ResourceType::Txt,
   ]
 }
-
 
 /// Move the sole ADDITIONAL record onto the answer count — the inverse of
 /// [`relabel_last_answer`], for the one identity this crate transmits in the
@@ -597,9 +560,13 @@ pub(super) fn relabel_sole_additional_as_answer(pkt: &mut [u8]) {
   pkt[ARCOUNT_AT..ARCOUNT_AT + 2].copy_from_slice(&0u16.to_be_bytes());
 }
 
-
 /// Build a QR=1 authoritative response carrying one SRV record at `owner`.
-pub(super) fn build_instance_srv_response(buf: &mut [u8], owner: &Name, port: u16, target: &Name) -> usize {
+pub(super) fn build_instance_srv_response(
+  buf: &mut [u8],
+  owner: &Name,
+  port: u16,
+  target: &Name,
+) -> usize {
   use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   let mut hdr = Header::new();
   hdr.flags_mut().set_response(true);
@@ -609,7 +576,6 @@ pub(super) fn build_instance_srv_response(buf: &mut [u8], owner: &Name, port: u1
     .unwrap();
   b.finish().unwrap()
 }
-
 
 /// The withdrawal snapshot of a service that CONFIRMED-EMITTED its instance
 /// records (SRV, TXT, the §6.1 NSEC) and `host_a` — i.e. one that actually
@@ -643,7 +609,6 @@ pub(super) fn announced_snapshot(
   )
 }
 
-
 /// Settle `handle`'s route-attached goodbye and free its route, returning what
 /// `drain_completed_withdrawals` reported.
 ///
@@ -669,7 +634,6 @@ pub(super) fn finish_withdrawal(
   freed
 }
 
-
 /// A per-family exposure whose two halves are IDENTICAL — the generation both
 /// families carried.
 ///
@@ -693,7 +657,6 @@ pub(super) fn on_both(
   [one.clone(), one]
 }
 
-
 /// A per-family exposure ONLY IPv4 carried — the partial fan-out the family
 /// dimension exists for. IPv6 refused the datagram, so its half is empty.
 pub(super) fn on_v4_only(
@@ -705,12 +668,14 @@ pub(super) fn on_v4_only(
   [v4, crate::service::EmittedRecords::default()]
 }
 
-
 /// Every `ServiceHandle` this datagram raises a `HostConflict` on.
-pub(super) fn host_conflicted(e: &mut TestEndp, pkt: &[u8], now: StdInstant) -> std::vec::Vec<ServiceHandle> {
+pub(super) fn host_conflicted(
+  e: &mut TestEndp,
+  pkt: &[u8],
+  now: StdInstant,
+) -> std::vec::Vec<ServiceHandle> {
   host_conflicted_from(e, pkt, now, "192.168.1.99:5353")
 }
-
 
 /// [`host_conflicted`], but from a named source — so a test can say which
 /// address FAMILY the datagram arrived on.
@@ -731,7 +696,6 @@ pub(super) fn host_conflicted_from(
     .collect()
 }
 
-
 /// Every `ProbeConflict` this datagram raises, with the
 /// [`ConflictHistory`] label the router attached to it.
 ///
@@ -748,7 +712,6 @@ pub(super) fn probe_conflict_history(
 ) -> std::vec::Vec<(ServiceHandle, ConflictHistory)> {
   probe_conflict_history_from(e, pkt, now, "192.168.1.99:5353")
 }
-
 
 /// [`probe_conflict_history`], but from a named source — so a test can say which
 /// address FAMILY the datagram arrived on.
@@ -773,18 +736,20 @@ pub(super) fn probe_conflict_history_from(
     .collect()
 }
 
-
 /// The handles a datagram raises a RELINQUISHED-labelled `ProbeConflict` on:
 /// [`probe_conflict_history`] filtered to the label, for the tests whose subject
 /// is which services the screen disowns the record for.
-pub(super) fn probe_disowned(e: &mut TestEndp, pkt: &[u8], now: StdInstant) -> std::vec::Vec<ServiceHandle> {
+pub(super) fn probe_disowned(
+  e: &mut TestEndp,
+  pkt: &[u8],
+  now: StdInstant,
+) -> std::vec::Vec<ServiceHandle> {
   probe_conflict_history(e, pkt, now)
     .into_iter()
     .filter(|(_, h)| h.is_relinquished())
     .map(|(handle, _)| handle)
     .collect()
 }
-
 
 /// [`probe_disowned`], from a named source.
 pub(super) fn probe_disowned_from(
@@ -800,13 +765,15 @@ pub(super) fn probe_disowned_from(
     .collect()
 }
 
-
 /// The handles a datagram raises an UNLABELLED `ProbeConflict` on — a genuine
 /// peer conflict, as far as the endpoint's history can tell.
-pub(super) fn probe_unscreened(e: &mut TestEndp, pkt: &[u8], now: StdInstant) -> std::vec::Vec<ServiceHandle> {
+pub(super) fn probe_unscreened(
+  e: &mut TestEndp,
+  pkt: &[u8],
+  now: StdInstant,
+) -> std::vec::Vec<ServiceHandle> {
   probe_unscreened_from(e, pkt, now, "192.168.1.99:5353")
 }
-
 
 /// [`probe_unscreened`], from a named source.
 pub(super) fn probe_unscreened_from(
@@ -821,7 +788,6 @@ pub(super) fn probe_unscreened_from(
     .map(|(handle, _)| handle)
     .collect()
 }
-
 
 /// Register `instance` at `host` with one A address, and hand back BOTH the
 /// handle and the `Service`, so a test can take a withdrawal snapshot from it.
@@ -839,19 +805,19 @@ pub(super) fn register_service_with_a(
     120,
   );
   recs.add_a(addr);
-  e.try_register_service(
-    ServiceSpec::new(recs),
-    StdInstant::now(),
-  )
-  .unwrap()
+  e.try_register_service(ServiceSpec::new(recs), StdInstant::now())
+    .unwrap()
 }
-
 
 /// Drive `svc` until one probe has actually reached a link and been confirmed,
 /// which is what opens RFC 6762 §8.1's window: a conflicting response arriving
 /// "before the first probe packet is sent MUST be silently ignored", so a
 /// fixture that wants a defence ACTED on has to get there first.
-pub(super) fn probe_once_confirmed(e: &mut TestEndp, h: ServiceHandle, start: StdInstant) -> StdInstant {
+pub(super) fn probe_once_confirmed(
+  e: &mut TestEndp,
+  h: ServiceHandle,
+  start: StdInstant,
+) -> StdInstant {
   let mut buf = std::vec![0u8; 4096];
   let mut now = start;
   for _ in 0..20 {
@@ -866,7 +832,6 @@ pub(super) fn probe_once_confirmed(e: &mut TestEndp, h: ServiceHandle, start: St
   }
   panic!("no probe reached the wire; state={:?}", svc_state(e, h));
 }
-
 
 /// Route `pkt` through the endpoint and report how many events it DISPATCHED to
 /// `handle` — the whole of what a driver's receive path does now.
@@ -887,7 +852,6 @@ pub(super) fn deliver_to_service(
     .count()
 }
 
-
 /// Every `ServiceUpdate` this service has queued, drained.
 pub(super) fn drain_updates(e: &mut TestEndp, h: ServiceHandle) -> std::vec::Vec<ServiceUpdate> {
   let mut out = std::vec::Vec::new();
@@ -896,7 +860,6 @@ pub(super) fn drain_updates(e: &mut TestEndp, h: ServiceHandle) -> std::vec::Vec
   }
   out
 }
-
 
 /// Register a successor at `instance` proposing SRV(`port`), and hand back its
 /// handle so the fixture can drive its lifecycle through the endpoint.
@@ -916,13 +879,8 @@ pub(super) fn register_probing_successor(
     120,
   );
   recs.add_a(addr);
-  e.try_register_service(
-    ServiceSpec::new(recs),
-    now,
-  )
-  .unwrap()
+  e.try_register_service(ServiceSpec::new(recs), now).unwrap()
 }
-
 
 /// Relinquish one generation, exposure-complete (SRV, TXT, the §6.1 NSEC and one
 /// host address), at `at`. Names are derived from `i` so every generation is
@@ -955,7 +913,6 @@ pub(super) fn retain_generation(e: &mut TestEndp, i: usize, addr: Ipv4Addr, at: 
   );
 }
 
-
 /// Build a QR=1 authoritative response carrying one instance NSEC at `owner`
 /// asserting exactly `types` — the RFC 6762 §6.1 negative a DNS-SD responder
 /// puts in the Additional section.
@@ -972,7 +929,6 @@ pub(super) fn build_instance_nsec_response(
   b.push_nsec_additional(owner, 120, types, true).unwrap();
   b.finish().unwrap()
 }
-
 
 /// Relinquish ONE generation that put `addr` under `host` on ONE family alone,
 /// at `at`.
@@ -1013,7 +969,6 @@ pub(super) fn retain_address_generation(
   e.retain_relinquished(recs, emitted, at);
 }
 
-
 // ── RFC 6762 §8.1's fifteen-conflicts-in-ten-seconds flood limit ──────────────
 //
 // > If fifteen conflicts occur within any ten-second period, then the host MUST
@@ -1052,10 +1007,13 @@ pub(super) fn flood_victim(
   (h, probed_at)
 }
 
-
 /// Drive `h` all the way to `Established`, confirming every send on both
 /// families, and report the instant it got there.
-pub(super) fn drive_to_established(e: &mut TestEndp, h: ServiceHandle, from: StdInstant) -> StdInstant {
+pub(super) fn drive_to_established(
+  e: &mut TestEndp,
+  h: ServiceHandle,
+  from: StdInstant,
+) -> StdInstant {
   let mut buf = std::vec![0u8; 4096];
   let mut at = from;
   for _ in 0..60 {
@@ -1068,9 +1026,11 @@ pub(super) fn drive_to_established(e: &mut TestEndp, h: ServiceHandle, from: Std
       return at;
     }
   }
-  panic!("the service never reached Established; state={:?}", svc_state(e, h));
+  panic!(
+    "the service never reached Established; state={:?}",
+    svc_state(e, h)
+  );
 }
-
 
 /// One conflicting authoritative SRV response at `owner`, delivered as its OWN
 /// datagram at `at`. Returns how many service dispatches it produced.
@@ -1081,7 +1041,6 @@ pub(super) fn one_conflict(e: &mut TestEndp, owner: &Name, at: StdInstant) -> us
   deliver_to_service_any(e, &buf[..n], at)
 }
 
-
 /// Route `pkt` and report how many service dispatches it made, to any service.
 pub(super) fn deliver_to_service_any(e: &mut TestEndp, pkt: &[u8], now: StdInstant) -> usize {
   let src: core::net::SocketAddr = "192.168.1.99:5353".parse().unwrap();
@@ -1090,7 +1049,6 @@ pub(super) fn deliver_to_service_any(e: &mut TestEndp, pkt: &[u8], now: StdInsta
     .filter(|ev| matches!(ev, Ok(TestRoute::ToService(_))))
     .count()
 }
-
 
 /// `count` conflicts, one datagram each, all at `at`.
 pub(super) fn conflicts_at(e: &mut TestEndp, owner: &Name, at: StdInstant, count: usize) {
@@ -1102,14 +1060,12 @@ pub(super) fn conflicts_at(e: &mut TestEndp, owner: &Name, at: StdInstant, count
   }
 }
 
-
 /// `now + millis`, on the test clock.
 pub(super) fn after(now: StdInstant, millis: u64) -> StdInstant {
   now
     .checked_add(core::time::Duration::from_millis(millis))
     .expect("the test clock represents this")
 }
-
 
 /// Is the floor in force? Read off the one thing it changes for a NEW record
 /// set: "each successive additional probe attempt" covers a fresh registration's
@@ -1132,7 +1088,6 @@ pub(super) fn registration_is_floored(e: &mut TestEndp, instance: &str, at: StdI
   due >= after(at, 5_000)
 }
 
-
 /// A service, a rival, fourteen conflicts standing, and `b`'s FIRST probe
 /// sitting in the transmit queue unpolled.
 ///
@@ -1141,7 +1096,8 @@ pub(super) fn registration_is_floored(e: &mut TestEndp, instance: &str, at: StdI
 /// 0-250 ms, exactly as it would be on a quiet endpoint. Returns the endpoint,
 /// `b`, the instant `b`'s sequence started, the instant its probe is due, and
 /// the rival's instance name.
-pub(super) fn queued_first_probe_fixture() -> (TestEndp, ServiceHandle, StdInstant, StdInstant, Name) {
+pub(super) fn queued_first_probe_fixture() -> (TestEndp, ServiceHandle, StdInstant, StdInstant, Name)
+{
   let mut e = build_endpoint();
   let now = StdInstant::now();
   let rival = Name::try_from_str("Rival._ipp._tcp.local.").unwrap();
@@ -1178,4 +1134,3 @@ pub(super) fn queued_first_probe_fixture() -> (TestEndp, ServiceHandle, StdInsta
   assert_eq!(svc_state(&e, b), crate::ServiceState::Probing(0));
   (e, b, at, due, rival)
 }
-

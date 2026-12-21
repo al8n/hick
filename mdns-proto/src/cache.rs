@@ -265,10 +265,8 @@ impl CacheIndex {
       let Ok(node_idx) = u32::try_from(idx) else {
         break;
       };
-      let Some((rrset_hash, exact_hash)) = self
-        .nodes
-        .get(idx)
-        .map(|n| (n.rrset_hash, n.exact_hash))
+      let Some((rrset_hash, exact_hash)) =
+        self.nodes.get(idx).map(|n| (n.rrset_hash, n.exact_hash))
       else {
         break;
       };

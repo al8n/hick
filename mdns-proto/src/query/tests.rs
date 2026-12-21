@@ -481,10 +481,7 @@ fn query_emits_unicast_response_bit_when_spec_set() {
 
   // Parse the datagram and inspect the question's QU bit.
   let reader = MessageReader::try_parse(&buf[..n]).expect("datagram must parse");
-  let question: QuestionRef<'_> = reader
-    .questions()
-    .next()
-    .expect("expected one question");
+  let question: QuestionRef<'_> = reader.questions().next().expect("expected one question");
   assert!(
     question.mdns_class().high_bit(),
     "QU bit must be set when unicast_response=true"
@@ -514,10 +511,7 @@ fn query_omits_unicast_response_bit_by_default() {
   let n = result.expect("expected a transmit to be produced").size();
 
   let reader = MessageReader::try_parse(&buf[..n]).expect("datagram must parse");
-  let question: QuestionRef<'_> = reader
-    .questions()
-    .next()
-    .expect("expected one question");
+  let question: QuestionRef<'_> = reader.questions().next().expect("expected one question");
   assert!(
     !question.mdns_class().high_bit(),
     "QU bit must NOT be set when unicast_response=false"
@@ -911,7 +905,11 @@ fn an_answer_applied_inside_the_absolute_deadline_is_still_collected() {
   );
 
   let msg = make_a_response(b"printer", [192, 168, 1, 10]);
-  inject_a_record_at(&mut q, &msg, t0.checked_add(Duration::from_secs(4)).unwrap());
+  inject_a_record_at(
+    &mut q,
+    &msg,
+    t0.checked_add(Duration::from_secs(4)).unwrap(),
+  );
   assert_eq!(
     q.answers.len(),
     1,
@@ -967,8 +965,14 @@ fn a_transmit_poll_past_the_deadline_does_not_retire_an_unconfirmed_send() {
 
   // The confirm resolves against a live query, as the driver was promised.
   q.note_delivery(past, TransmitDelivery::ALL);
-  assert!(!q.awaiting_send_confirm, "the commit token must be resolved");
-  assert!(!q.done, "confirming a delivered send does not retire the query");
+  assert!(
+    !q.awaiting_send_confirm,
+    "the commit token must be resolved"
+  );
+  assert!(
+    !q.done,
+    "confirming a delivered send does not retire the query"
+  );
 
   // The deadline was deferred, not dropped: its own entry point still fires it.
   q.handle_timeout(past).unwrap();
@@ -1687,7 +1691,11 @@ fn repeated_partial_questions_climb_the_rfc_5_2_doubling_ladder() {
   emit_question(&mut q, now);
   let before = q.retry_count;
   q.note_delivery(now, TransmitDelivery::ALL);
-  assert_eq!(q.retry_count, before + 1, "recovery spends exactly one slot");
+  assert_eq!(
+    q.retry_count,
+    before + 1,
+    "recovery spends exactly one slot"
+  );
   assert_eq!(
     q.partial_send_streak, 0,
     "a genuine delivery resets the partial ladder — an excused one does not"
@@ -1774,7 +1782,8 @@ fn duplicate_suppression_clears_the_partial_bound_like_a_delivered_send() {
     "a suppressed retransmit must actually consume the slot"
   );
   assert_eq!(
-    q.partial_rounds, [FamilyPatience::default(); 2],
+    q.partial_rounds,
+    [FamilyPatience::default(); 2],
     "the peer's query was asked on every link, so nothing is left outstanding"
   );
   assert_eq!(

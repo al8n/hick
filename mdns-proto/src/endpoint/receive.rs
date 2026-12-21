@@ -448,7 +448,8 @@ where
     // and `packets_dropped` mutually exclusive per datagram.
     let extended_rcode = match reader.edns() {
       Ok(Some(opt)) => {
-        let rcode = ResponseCode::from_parts(header_rcode.header_low4(), opt.extended_rcode_upper());
+        let rcode =
+          ResponseCode::from_parts(header_rcode.header_low4(), opt.extended_rcode_upper());
         if opt.version() != 0 {
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           self.stats.packets_dropped(1);

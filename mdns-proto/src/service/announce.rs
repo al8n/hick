@@ -736,7 +736,9 @@ where
         // An unsolicited announcement is §6 multicast by construction.
         Some((e, SendClass::Multicast)),
       ),
-      Some(AwaitingConfirm::Response(e, kas, class)) => (StaleWireFact::Response(kas), Some((e, class))),
+      Some(AwaitingConfirm::Response(e, kas, class)) => {
+        (StaleWireFact::Response(kas), Some((e, class)))
+      }
       // The §9 meta-PTR names the SERVICE TYPE, which no instance rename or
       // same-name revert touches, and it latches no ownership at all. Nothing
       // about it can go stale, so it is put back exactly as it was.
@@ -809,7 +811,11 @@ where
   ///   immediately and not never.
   /// * **Unobligated** — no socket, so nothing is owed and nothing may be stale.
   ///   Clearing it is also what makes the transition above detectable.
-  pub(super) fn classify_announcement(&mut self, now: I, delivery: TransmitDelivery) -> PhaseAdvance {
+  pub(super) fn classify_announcement(
+    &mut self,
+    now: I,
+    delivery: TransmitDelivery,
+  ) -> PhaseAdvance {
     let advance = classify_advance(&mut self.partial_rounds, delivery);
     for (anchor, family) in self
       .last_delivered

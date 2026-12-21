@@ -9,10 +9,7 @@ fn service_route_exposes_advertised_addresses() {
   let mut recs = ServiceRecords::new(st, inst, host, 631, 120);
   recs.add_a(Ipv4Addr::new(10, 0, 0, 5));
   let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      StdInstant::now(),
-    )
+    .try_register_service(ServiceSpec::new(recs), StdInstant::now())
     .unwrap();
   let (_, route) = e
     .services
@@ -24,7 +21,6 @@ fn service_route_exposes_advertised_addresses() {
   assert!(route.aaaa_scopes().is_empty());
 }
 
-
 #[test]
 fn endpoint_event_entry_borrows_inner_event() {
   let entry = EndpointEventEntry(crate::event::EndpointEvent::CacheExpired);
@@ -34,7 +30,6 @@ fn endpoint_event_entry_borrows_inner_event() {
   ));
 }
 
-
 #[test]
 fn handle_rejects_a_malformed_packet_with_a_parse_error() {
   let mut e = build_endpoint();
@@ -43,10 +38,12 @@ fn handle_rejects_a_malformed_packet_with_a_parse_error() {
   let local = "192.0.2.20".parse().unwrap();
   // A single byte cannot hold a DNS header — parsing must fail and the
   // endpoint must surface it as `HandleError::Parse`.
-  let res = e.handle(now, Received::new(src, &[0u8], Provenance::Unknown).with_local_ip(local));
+  let res = e.handle(
+    now,
+    Received::new(src, &[0u8], Provenance::Unknown).with_local_ip(local),
+  );
   assert!(matches!(res, Err(HandleError::Parse(_))));
 }
-
 
 #[test]
 fn mirroring_a_confirmed_announce_is_a_noop_for_an_unknown_handle() {
@@ -54,7 +51,6 @@ fn mirroring_a_confirmed_announce_is_a_noop_for_an_unknown_handle() {
   // No registered service → the route lookup misses and the call returns early.
   e.note_service_announced_for_test(ServiceHandle::from_raw(0xDEAD), false, &[], &[]);
 }
-
 
 #[test]
 fn sibling_retained_addrs_is_empty_for_an_unknown_handle() {
@@ -65,7 +61,6 @@ fn sibling_retained_addrs_is_empty_for_an_unknown_handle() {
   );
 }
 
-
 #[test]
 fn advance_after_encode_failure_is_a_noop_for_an_unknown_index() {
   let mut e = build_endpoint();
@@ -73,7 +68,6 @@ fn advance_after_encode_failure_is_a_noop_for_an_unknown_index() {
   // No withdrawal item at this index → the lookup misses and it returns early.
   e.advance_after_encode_failure(9999, now, [true, true], [false, false]);
 }
-
 
 #[test]
 fn endpoint_config_accessor_and_empty_poll_transmit() {
@@ -87,7 +81,6 @@ fn endpoint_config_accessor_and_empty_poll_transmit() {
   ));
 }
 
-
 #[test]
 fn src_matches_advertised_checks_route_addresses() {
   let mut e = build_endpoint();
@@ -96,18 +89,14 @@ fn src_matches_advertised_checks_route_addresses() {
   let host = Name::try_from_str("h.local.").unwrap();
   let mut recs = ServiceRecords::new(st, inst, host, 631, 120);
   recs.add_a(Ipv4Addr::new(10, 0, 0, 5));
-  e.try_register_service(
-    ServiceSpec::new(recs),
-    StdInstant::now(),
-  )
-  .unwrap();
+  e.try_register_service(ServiceSpec::new(recs), StdInstant::now())
+    .unwrap();
   // A source IP matching an advertised A record is on-link; a non-advertised
   // one is not; a v6 source (no advertised AAAA) exercises the v6 branch.
   assert!(e.src_matches_advertised(core::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 0));
   assert!(!e.src_matches_advertised(core::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 0));
   assert!(!e.src_matches_advertised(core::net::IpAddr::V6(core::net::Ipv6Addr::LOCALHOST), 0));
 }
-
 
 #[test]
 fn handle_rejects_invalid_opcode_and_response_code() {
@@ -118,17 +107,22 @@ fn handle_rejects_invalid_opcode_and_response_code() {
   // Header flags 0x1000 → opcode = Status (2), not Query → InvalidOpcode.
   let bad_opcode = [0u8, 0, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
   assert!(matches!(
-    e.handle(now, Received::new(src, &bad_opcode, Provenance::Unknown).with_local_ip(local_ip)),
+    e.handle(
+      now,
+      Received::new(src, &bad_opcode, Provenance::Unknown).with_local_ip(local_ip)
+    ),
     Err(HandleError::InvalidOpcode(_))
   ));
   // Header flags 0x0001 → opcode = Query but RCODE = FormatError (1) → rejected.
   let bad_rcode = [0u8, 0, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0];
   assert!(matches!(
-    e.handle(now, Received::new(src, &bad_rcode, Provenance::Unknown).with_local_ip(local_ip)),
+    e.handle(
+      now,
+      Received::new(src, &bad_rcode, Provenance::Unknown).with_local_ip(local_ip)
+    ),
     Err(HandleError::InvalidResponseCode(_))
   ));
 }
-
 
 #[test]
 fn service_route_has_host_field() {
@@ -138,12 +132,7 @@ fn service_route_has_host_field() {
   let host = Name::try_from_str("printer-host.local.").unwrap();
   let recs = ServiceRecords::new(st, inst, host.clone(), 631, 120);
   let now = StdInstant::now();
-  let _ = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _ = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
   let (_, route) = e
     .services
     .iter()
@@ -156,12 +145,10 @@ fn service_route_has_host_field() {
   );
 }
 
-
 /// A direct A query for the SRV target host name must be routed to
 /// the matching service as ServiceEvent::Question.
 #[test]
 fn host_question_routes_to_service() {
-
   use core::net::SocketAddr;
 
   let (mut e, expected_handle) = build_endpoint_with_printer();
@@ -172,9 +159,12 @@ fn host_question_routes_to_service() {
   let n = build_query_for_host(&mut buf, "printer-host.local.");
   let data = &buf[..n];
 
-  let mut events = route_events(&mut e, StdInstant::now(),
-      Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let mut events = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
   let ev = events
     .next()
     .expect("expected at least one routing event")
@@ -196,7 +186,6 @@ fn host_question_routes_to_service() {
     other => panic!("expected TestRoute::ToService(Question), got {:?}", other),
   }
 }
-
 
 /// a duplicate that arrives when our retransmit deadline is already
 /// DUE — but `handle_query_timeout` has not yet armed it (a driver that pumps
@@ -223,7 +212,11 @@ fn duplicate_suppresses_due_retry_independent_of_driver_order() {
   // Send the first query and confirm delivery → a retransmit is scheduled
   // (next_deadline ≈ now+1s) with transmit_pending cleared.
   let mut buf = [0u8; 512];
-  assert!(e.poll_query_transmit(h, || now, &mut buf).unwrap().is_some());
+  assert!(
+    e.poll_query_transmit(h, || now, &mut buf)
+      .unwrap()
+      .is_some()
+  );
   e.note_query_delivery(h, now, TransmitDelivery::ALL);
   let t1 = e
     .poll_query_timeout(h)
@@ -237,10 +230,12 @@ fn duplicate_suppresses_due_retry_independent_of_driver_order() {
   b.push_question(&qname, ResourceType::Ptr, ResourceClass::In, false)
     .unwrap();
   let n = b.finish().unwrap();
-  let _ = e.handle(
-    t1,
-    Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
-  ).unwrap();
+  let _ = e
+    .handle(
+      t1,
+      Received::new(src, &qbuf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
+    .unwrap();
 
   // The due slot was consumed: the next retry is deferred to a later instant.
   let t2 = e
@@ -258,7 +253,6 @@ fn duplicate_suppresses_due_retry_independent_of_driver_order() {
     "§7.3: no redundant transmit after the due slot was suppressed"
   );
 }
-
 
 // ── IPv6 self-packet via advertised-AAAA membership ──────────
 
@@ -282,9 +276,7 @@ fn duplicate_suppresses_due_retry_independent_of_driver_order() {
 /// permanently, so both survive the guess. See `Admits`.
 #[test]
 fn ipv6_self_packet_detected_via_advertised_aaaa() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::{Ipv6Addr, SocketAddr};
 
   // signal (b) is opt-in. This test validates the legacy
@@ -302,12 +294,7 @@ fn ipv6_self_packet_detected_via_advertised_aaaa() {
   let our_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
   recs.add_aaaa(our_v6);
   let now = StdInstant::now();
-  let _handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // Build a probe-shaped packet (SRV authority record for the instance
   // name — the instance's unique RRset) — without the guard this triggers
@@ -345,11 +332,14 @@ fn ipv6_self_packet_detected_via_advertised_aaaa() {
 
   // (1) Self-packet via membership: src matches our advertised AAAA.
   let self_src: SocketAddr = SocketAddr::from((our_v6, 5353));
-  let self_events: std::vec::Vec<_> = route_events(&mut e, now,
-      Received::new(self_src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(|ev| ev.expect("routing event must be Ok"))
-    .collect();
+  let self_events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(self_src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(|ev| ev.expect("routing event must be Ok"))
+  .collect();
   assert_eq!(
     self_events
       .iter()
@@ -378,12 +368,16 @@ fn ipv6_self_packet_detected_via_advertised_aaaa() {
   let peer_v6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x0099);
   let peer_src: SocketAddr = SocketAddr::from((peer_v6, 5353));
   // The probe's §8.1 question routes ahead of its §8.2 proposal, so scan.
-  let saw_proposal = route_events(&mut e, now, Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| match ev.expect("control: routing event must be Ok") {
-      TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
-      _ => false,
-    });
+  let saw_proposal = route_events(
+    &mut e,
+    now,
+    Received::new(peer_src, data, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| match ev.expect("control: routing event must be Ok") {
+    TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
+    _ => false,
+  });
   assert!(
     saw_proposal,
     "control: foreign IPv6 probe must still emit ProbeProposal"
@@ -396,13 +390,18 @@ fn ipv6_self_packet_detected_via_advertised_aaaa() {
   let mut qbuf = [0u8; 512];
   let qn = build_query_for_host(&mut qbuf, "Printer._ipp._tcp.local.");
   let mut routes_question = |src: SocketAddr| {
-    route_events(&mut e, now,
-      Received::new(src, &qbuf[..qn], Provenance::Unknown).with_local_ip(local_ip))
+    route_events(
+      &mut e,
+      now,
+      Received::new(src, &qbuf[..qn], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
-    .any(|ev| matches!(
-      ev.expect("routing event must be Ok"),
-      TestRoute::ToService(ts) if ts.event().is_question()
-    ))
+    .any(|ev| {
+      matches!(
+        ev.expect("routing event must be Ok"),
+        TestRoute::ToService(ts) if ts.event().is_question()
+      )
+    })
   };
   assert!(
     !routes_question(self_src),
@@ -415,7 +414,6 @@ fn ipv6_self_packet_detected_via_advertised_aaaa() {
     "control: the same question from a foreign IPv6 source is answered"
   );
 }
-
 
 /// The stretch between resolving a query handle and drawing its question is not
 /// free: `poll_query_transmit` finds the handle by scanning a pool with no
@@ -458,11 +456,8 @@ fn a_window_that_shuts_during_handle_resolution_withholds_the_question() {
   // anything.
   for i in 0..8u16 {
     let decoy = Name::try_from_str(&std::format!("decoy{i}.local.")).unwrap();
-    e.try_start_query(
-      QuerySpec::new(decoy, ResourceType::A),
-      StdInstant::now(),
-    )
-    .unwrap();
+    e.try_start_query(QuerySpec::new(decoy, ResourceType::A), StdInstant::now())
+      .unwrap();
   }
 
   // Control: resolution finishes well inside the window, and the question goes
@@ -470,8 +465,11 @@ fn a_window_that_shuts_during_handle_resolution_withholds_the_question() {
   // never transmits for a query carrying a timeout at all.
   let inside = e
     .try_start_query(
-      QuerySpec::new(Name::try_from_str("inside.local.").unwrap(), ResourceType::A)
-        .with_timeout(WINDOW),
+      QuerySpec::new(
+        Name::try_from_str("inside.local.").unwrap(),
+        ResourceType::A,
+      )
+      .with_timeout(WINDOW),
       StdInstant::now(),
     )
     .unwrap();
@@ -507,7 +505,9 @@ fn a_window_that_shuts_during_handle_resolution_withholds_the_question() {
     "premise: the window must still be open when the poll begins, so the only \
      thing that can shut it is the resolution the endpoint is about to spend"
   );
-  let drawn = e.poll_query_transmit(past, StdInstant::now, &mut buf).unwrap();
+  let drawn = e
+    .poll_query_transmit(past, StdInstant::now, &mut buf)
+    .unwrap();
   assert!(
     StdInstant::now() >= past_deadline,
     "premise: resolution must have outlived the window, or nothing was asked \
@@ -533,7 +533,6 @@ fn a_window_that_shuts_during_handle_resolution_withholds_the_question() {
      scheduled, or no driver would ever wake to end the query"
   );
 }
-
 
 // ── pre-poll terminal freeze closes the race ────────────────
 
@@ -577,14 +576,18 @@ fn pre_poll_terminal_freeze_closes_race() {
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
 
-  let to_query_events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .filter_map(|ev| match ev {
-      TestRoute::ToQuery(tq) if matches!(tq.event(), QueryEvent::Answer(_)) => Some(tq.handle()),
-      _ => None,
-    })
-    .collect();
+  let to_query_events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .filter_map(|ev| match ev {
+    TestRoute::ToQuery(tq) if matches!(tq.event(), QueryEvent::Answer(_)) => Some(tq.handle()),
+    _ => None,
+  })
+  .collect();
   assert!(
     !to_query_events.contains(&h),
     "ToQuery events must NOT fire for is_done query (pre-poll); \
@@ -604,7 +607,6 @@ fn pre_poll_terminal_freeze_closes_race() {
   );
   e.cancel_query(h).unwrap();
 }
-
 
 // ── TTL=0 records bypass route-level fan-out ─────────────────
 
@@ -629,12 +631,7 @@ fn qr0_ttl_zero_does_not_emit_service_events() {
   let mut recs = ServiceRecords::new(st, inst.clone(), host.clone(), 631, 120);
   recs.add_a(Ipv4Addr::new(10, 0, 0, 1));
   let now = StdInstant::now();
-  let _h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // QR=0 packet with a TTL=0 A answer for our HOST name (would
   // normally trigger HostConflict + KnownAnswer).
@@ -650,7 +647,10 @@ fn qr0_ttl_zero_does_not_emit_service_events() {
   let src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let events: std::vec::Vec<_> = e
-    .handle(now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
+    .handle(
+      now,
+      Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .unwrap()
     .map(Result::unwrap)
     .collect();
@@ -670,7 +670,10 @@ fn qr0_ttl_zero_does_not_emit_service_events() {
       .unwrap();
     let n = b.finish().unwrap();
     let events: std::vec::Vec<_> = e
-      .handle(now, Received::new(src, &buf2[..n], Provenance::Unknown).with_local_ip(local_ip))
+      .handle(
+        now,
+        Received::new(src, &buf2[..n], Provenance::Unknown).with_local_ip(local_ip),
+      )
       .unwrap()
       .map(Result::unwrap)
       .collect();
@@ -681,7 +684,6 @@ fn qr0_ttl_zero_does_not_emit_service_events() {
     );
   }
 }
-
 
 // ── iterator terminates after parse errors ───────────────────
 
@@ -718,7 +720,6 @@ fn malformed_record_does_not_loop_forever() {
   );
 }
 
-
 // ── answer_questions=false suppresses Question events ────────
 
 /// When `EndpointConfig::answer_questions` is false, no
@@ -742,12 +743,7 @@ fn answer_questions_false_suppresses_question_events() {
   let host = Name::try_from_str("web.local.").unwrap();
   let recs = ServiceRecords::new(st.clone(), inst.clone(), host, 80, 120);
   let now = StdInstant::now();
-  let _h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // QR=0 packet with a question for the registered instance name.
   let mut buf = [0u8; 512];
@@ -766,10 +762,14 @@ fn answer_questions_false_suppresses_question_events() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, now, Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .map(Result::unwrap)
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
 
   let question_events: std::vec::Vec<_> = events
     .iter()
@@ -781,7 +781,6 @@ fn answer_questions_false_suppresses_question_events() {
        got {question_events:?}"
   );
 }
-
 
 /// `answer_questions=false` suppresses DISCOVERY, not the RFC 6762 §8.1 defence
 /// of a name this endpoint has already claimed.
@@ -828,7 +827,8 @@ fn answer_questions_false_still_defends_a_probed_unique_name() {
     .unwrap();
     if with_authority {
       let target = Name::try_from_str("rival-host.local.").unwrap();
-      b.push_srv_authority(&name, 120, 0, 0, 9999, &target).unwrap();
+      b.push_srv_authority(&name, 120, 0, 0, 9999, &target)
+        .unwrap();
     }
     b.finish().unwrap()
   }
@@ -846,23 +846,22 @@ fn answer_questions_false_still_defends_a_probed_unique_name() {
     80,
     120,
   );
-  let _h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let mdns_peer: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let mut questions_for = |qname: &str, with_authority: bool, src: SocketAddr| -> usize {
     let mut buf = [0u8; 512];
     let n = probe_for(qname, with_authority, &mut buf);
-    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
+    route_events(
+      &mut e,
+      now,
+      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
-      .map(Result::unwrap)
-      .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question()))
-      .count()
+    .map(Result::unwrap)
+    .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question()))
+    .count()
   };
 
   assert_eq!(
@@ -897,7 +896,6 @@ fn answer_questions_false_still_defends_a_probed_unique_name() {
      admitting an off-path sender would make passive endpoints answer on demand"
   );
 }
-
 
 /// The §8.1 exemption is owed to a datagram that PROPOSES to take the questioned
 /// name — not to every QR=0 datagram whose header declares an Authority Section.
@@ -956,7 +954,8 @@ fn answer_questions_false_defends_only_against_a_real_proposal() {
     if let Some(owner) = authority_owner {
       let owner = Name::try_from_str(owner).unwrap();
       let target = Name::try_from_str("rival-host.local.").unwrap();
-      b.push_srv_authority(&owner, 120, 0, 0, 9999, &target).unwrap();
+      b.push_srv_authority(&owner, 120, 0, 0, 9999, &target)
+        .unwrap();
     }
     let n = b.finish().unwrap();
     buf[..n].to_vec()
@@ -1008,23 +1007,22 @@ fn answer_questions_false_defends_only_against_a_real_proposal() {
     80,
     120,
   );
-  let _h = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let peer: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let mut questions_for = |datagram: &[u8]| -> usize {
     // `filter_map` and not `unwrap`: the truncated-authority case below yields a
     // parse error of its own, which is not what this fixture is measuring.
-    route_events(&mut e, now, Received::new(peer, datagram, Provenance::Unknown).with_local_ip(local_ip))
+    route_events(
+      &mut e,
+      now,
+      Received::new(peer, datagram, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
-      .filter_map(Result::ok)
-      .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question()))
-      .count()
+    .filter_map(Result::ok)
+    .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_question()))
+    .count()
   };
 
   assert_eq!(
@@ -1082,7 +1080,6 @@ fn answer_questions_false_defends_only_against_a_real_proposal() {
   );
 }
 
-
 // ── duplicate_questions_suppressed increments only on real suppression ──
 
 /// `duplicate_questions_suppressed` must ONLY be incremented when
@@ -1136,7 +1133,10 @@ fn duplicate_questions_suppressed_only_on_real_suppression() {
   // Now feed the peer question: note_duplicate_question → returns false → no bump.
   {
     let mut events = e
-      .handle(now, Received::new(peer_src, &pkt, Provenance::Unknown).with_local_ip(multicast_ip))
+      .handle(
+        now,
+        Received::new(peer_src, &pkt, Provenance::Unknown).with_local_ip(multicast_ip),
+      )
       .unwrap();
     while events.next().is_some() {}
   }
@@ -1154,7 +1154,10 @@ fn duplicate_questions_suppressed_only_on_real_suppression() {
 
   {
     let mut events = e
-      .handle(now, Received::new(peer_src, &pkt, Provenance::Unknown).with_local_ip(multicast_ip))
+      .handle(
+        now,
+        Received::new(peer_src, &pkt, Provenance::Unknown).with_local_ip(multicast_ip),
+      )
       .unwrap();
     while events.next().is_some() {}
   }
@@ -1164,7 +1167,6 @@ fn duplicate_questions_suppressed_only_on_real_suppression() {
     "(b) one suppression expected after arming next retry; got {snap_suppressed:?}"
   );
 }
-
 
 // ── IPv6 link-local self-check is interface-scoped ──────────
 
@@ -1187,9 +1189,7 @@ fn duplicate_questions_suppressed_only_on_real_suppression() {
 /// address-based guess must not be able to delete either. See `Admits`.
 #[test]
 fn ipv6_link_local_self_check_is_interface_scoped() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::{Ipv6Addr, SocketAddr};
 
   // signal (b) is opt-in. This test validates the legacy
@@ -1209,12 +1209,7 @@ fn ipv6_link_local_self_check_is_interface_scoped() {
   // with src = fe80::1 must be treated as peer, not self.
   recs.add_aaaa_scoped(our_v6, 2);
   let now = StdInstant::now();
-  let _handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let _handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let hdr = Header::new();
@@ -1246,13 +1241,16 @@ fn ipv6_link_local_self_check_is_interface_scoped() {
   let self_src: SocketAddr = SocketAddr::from((our_v6, 5353));
 
   // (1) Self-loopback: same address, same interface (ifindex=2).
-  let self_events: std::vec::Vec<_> = route_events(&mut e, now,
-      Received::new(self_src, data, Provenance::Unknown)
-        .with_interface(Some(2))
-        .with_local_ip(local_ip))
-    .into_iter()
-    .map(|ev| ev.expect("event must be Ok"))
-    .collect();
+  let self_events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(self_src, data, Provenance::Unknown)
+      .with_interface(Some(2))
+      .with_local_ip(local_ip),
+  )
+  .into_iter()
+  .map(|ev| ev.expect("event must be Ok"))
+  .collect();
   assert!(
     self_events.iter().any(|ev| matches!(
       ev,
@@ -1274,15 +1272,18 @@ fn ipv6_link_local_self_check_is_interface_scoped() {
   //     same numeric link-local.  This is the regression case — must
   //     route as ProbeConflict, not be silently dropped.
   // The probe's §8.1 question routes ahead of its §8.2 proposal, so scan.
-  let saw_proposal = route_events(&mut e, now,
-      Received::new(self_src, data, Provenance::Unknown)
-        .with_interface(Some(3))
-        .with_local_ip(local_ip))
-    .into_iter()
-    .any(|ev| match ev.expect("event must be Ok") {
-      TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
-      _ => false,
-    });
+  let saw_proposal = route_events(
+    &mut e,
+    now,
+    Received::new(self_src, data, Provenance::Unknown)
+      .with_interface(Some(3))
+      .with_local_ip(local_ip),
+  )
+  .into_iter()
+  .any(|ev| match ev.expect("event must be Ok") {
+    TestRoute::ToService(ts) => ts.event().is_probe_proposal(),
+    _ => false,
+  });
   assert!(
     saw_proposal,
     "link-local from ifindex=3 must emit ProbeProposal (not be misclassified \
@@ -1295,15 +1296,20 @@ fn ipv6_link_local_self_check_is_interface_scoped() {
   let mut qbuf = [0u8; 512];
   let qn = build_query_for_host(&mut qbuf, "Printer._ipp._tcp.local.");
   let mut routes_question = |ifindex: u32| {
-    route_events(&mut e, now,
+    route_events(
+      &mut e,
+      now,
       Received::new(self_src, &qbuf[..qn], Provenance::Unknown)
         .with_interface(Some(ifindex))
-        .with_local_ip(local_ip))
+        .with_local_ip(local_ip),
+    )
     .into_iter()
-    .any(|ev| matches!(
-      ev.expect("event must be Ok"),
-      TestRoute::ToService(ts) if ts.event().is_question()
-    ))
+    .any(|ev| {
+      matches!(
+        ev.expect("event must be Ok"),
+        TestRoute::ToService(ts) if ts.event().is_question()
+      )
+    })
   };
   assert!(
     !routes_question(2),
@@ -1316,7 +1322,6 @@ fn ipv6_link_local_self_check_is_interface_scoped() {
        answered — the bare-address match must not decide this"
   );
 }
-
 
 /// Same as above but with two queries that BOTH should receive the
 /// answer: one registered with `ResourceType::Any` and one with the
@@ -1351,9 +1356,12 @@ fn response_answer_fans_out_to_any_and_specific_routes() {
 
   let src: SocketAddr = "192.168.1.77:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let events = route_events(&mut e, now,
-    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter();
+  let events = route_events(
+    &mut e,
+    now,
+    Received::new(src, pkt, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter();
 
   let mut answer_handles: std::vec::Vec<QueryHandle> = std::vec::Vec::new();
   for ev in events {
@@ -1381,7 +1389,6 @@ fn response_answer_fans_out_to_any_and_specific_routes() {
   );
 }
 
-
 /// corollary: `WriteOff` zeroes ONLY its own family's debt and leaves the
 /// other family's owed untouched — a down family must not drag the live one's
 /// budget down with it. (Complements `withdrawal_writeoff_family_completes`,
@@ -1398,10 +1405,7 @@ fn writeoff_only_zeroes_its_own_family() {
     120,
   );
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs.clone()), now)
     .unwrap();
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs,
@@ -1435,7 +1439,6 @@ fn writeoff_only_zeroes_its_own_family() {
   );
 }
 
-
 /// Regression: a rename-window teardown where the current
 /// goodbye and the old-name goodbye EACH fit the driver scratch individually
 /// but their COMBINED message would not. The old single-datagram encoder failed
@@ -1460,10 +1463,7 @@ fn dual_name_each_fits_but_combined_would_not() {
     recs_b.add_txt_segment(big_seg());
   }
   let h = ep
-    .try_register_service(
-      ServiceSpec::new(recs_b.clone()),
-      now,
-    )
+    .try_register_service(ServiceSpec::new(recs_b.clone()), now)
     .unwrap();
 
   let mut old_records = ServiceRecords::new(stype, old_name.clone(), host, 631, 120);
@@ -1497,11 +1497,7 @@ fn dual_name_each_fits_but_combined_would_not() {
   );
   let snap = crate::service::WithdrawalSnapshot::announced(
     recs_b,
-    on_both(
-      owned_full,
-      std::vec::Vec::new(),
-      std::vec::Vec::new(),
-    ),
+    on_both(owned_full, std::vec::Vec::new(), std::vec::Vec::new()),
   );
   ep.begin_withdrawal(h, snap, now);
 
@@ -1561,7 +1557,6 @@ fn dual_name_each_fits_but_combined_would_not() {
   );
 }
 
-
 // ── route iterator: ADDITIONAL-section parse error + TTL=0 withdrawal ──
 
 /// A malformed record in the ADDITIONAL section of a QR=1 response must
@@ -1606,7 +1601,6 @@ fn additional_section_malformed_record_surfaces_parse_error() {
   );
 }
 
-
 /// A TTL-0 positive record is the RFC 6762 §10.1 goodbye encoding — it tells
 /// every peer to DELETE the record — so publishing a service at it advertises
 /// and retracts in the same datagram. TTL 1 refreshes at 0.8 s, inside §8.3's
@@ -1620,13 +1614,11 @@ fn additional_section_malformed_record_surfaces_parse_error() {
 fn registration_rejects_a_ttl_below_the_advertisable_minimum() {
   for ttl in [0u32, 1] {
     let mut e = build_endpoint();
-    let err = match e.try_register_service(
-      spec_with_ttl("P._ipp._tcp.local.", ttl),
-      StdInstant::now(),
-    ) {
-      Ok(_) => panic!("a TTL of {ttl} s must be rejected, not clamped or accepted"),
-      Err(e) => e,
-    };
+    let err =
+      match e.try_register_service(spec_with_ttl("P._ipp._tcp.local.", ttl), StdInstant::now()) {
+        Ok(_) => panic!("a TTL of {ttl} s must be rejected, not clamped or accepted"),
+        Err(e) => e,
+      };
     assert!(
       matches!(err, RegisterServiceError::TtlTooSmall(t) if t == ttl),
       "expected TtlTooSmall({ttl}), got {err:?}"
@@ -1637,7 +1629,6 @@ fn registration_rejects_a_ttl_below_the_advertisable_minimum() {
     );
   }
 }
-
 
 /// The smallest TTL that IS advertisable, driven end-to-end: it registers, it
 /// reaches `Established`, and its periodic refresh re-arms a full RFC 6762 §8.3
@@ -1659,7 +1650,10 @@ fn the_minimum_ttl_registers_and_refreshes_no_faster_than_the_announce_floor() {
   let mut buf = std::vec![0u8; 4096];
   let mut now = base;
   for _ in 0..40 {
-    now = e.poll_service_timeout(h).filter(|d| *d > now).unwrap_or(now);
+    now = e
+      .poll_service_timeout(h)
+      .filter(|d| *d > now)
+      .unwrap_or(now);
     e.handle_service_timeout(h, now).unwrap();
     while let Ok(Some(_)) = e.poll_service_transmit(h, now, &mut buf) {
       e.note_service_delivery(h, now, TransmitDelivery::ALL);
@@ -1700,7 +1694,6 @@ fn the_minimum_ttl_registers_and_refreshes_no_faster_than_the_announce_floor() {
   }
 }
 
-
 /// A service type unrelated to the instance name would publish a PTR whose
 /// owner the instance's SRV does not belong to — internally inconsistent on
 /// the wire. `ServiceRecords::new` documents the parent-label-sequence
@@ -1731,7 +1724,6 @@ fn registration_rejects_a_service_type_that_is_not_the_instance_parent() {
   );
 }
 
-
 /// RFC 6763 §4.1.1 stores `<Instance>` as a SINGLE DNS label, so a Service
 /// Instance Name has EXACTLY one label more than its service type — never two
 /// or more. Two extra labels is not a valid instance of that service type
@@ -1752,7 +1744,6 @@ fn registration_rejects_an_instance_with_more_than_one_extra_label() {
   );
 }
 
-
 /// The guard must not reject a spelling that differs only in CASE — RFC 6762
 /// §16 makes DNS names case-insensitive, so a stricter-than-the-wire check
 /// here would be a regression for a caller who spells their service type in
@@ -1766,7 +1757,6 @@ fn registration_accepts_a_case_differing_service_type() {
   )
   .expect("a case-differing service type is the same owner on the wire");
 }
-
 
 /// Nor may it reject a spelling that differs only in the optional trailing
 /// root dot — `device.local` and `device.local.` are one DNS owner (see
@@ -1791,7 +1781,6 @@ fn registration_accepts_a_trailing_dot_differing_service_type() {
   .expect("a trailing-dot-differing service type is the same owner on the wire");
 }
 
-
 /// RFC 6763 §4.1.2 defines `<Service>` as exactly two labels, so the DNS
 /// root can never be a valid service type — even though `Name::is_parent_of`
 /// correctly treats the root as the immediate parent of any single-label
@@ -1801,10 +1790,7 @@ fn registration_accepts_a_trailing_dot_differing_service_type() {
 #[test]
 fn registration_rejects_a_root_service_type() {
   let mut e = build_endpoint();
-  let err = match e.try_register_service(
-    spec_with_names("", "printer"),
-    StdInstant::now(),
-  ) {
+  let err = match e.try_register_service(spec_with_names("", "printer"), StdInstant::now()) {
     Ok(_) => panic!("a root service type must be rejected"),
     Err(e) => e,
   };
@@ -1875,7 +1861,6 @@ fn registration_rejects_structurally_invalid_service_types() {
   .expect("15-character RFC 6763 §7.2 service name must be accepted");
 }
 
-
 // ── R10 finding 1: §8 conflict routing is not scoped to SRV/TXT ────────
 
 /// R10 finding 1: a peer PROBING our instance name with a type we do not
@@ -1890,9 +1875,7 @@ fn registration_rejects_structurally_invalid_service_types() {
 /// ownership — the outcome the whole mechanism exists to prevent.
 #[test]
 fn a_probe_proposing_only_an_aaaa_still_delivers_a_proposal() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, expected) = build_endpoint_with_printer();
@@ -1928,14 +1911,11 @@ fn a_probe_proposing_only_an_aaaa_still_delivers_a_proposal() {
   );
 }
 
-
 /// R10 finding 5: a query asking about ANOTHER name proposes nothing about
 /// ours, even when its Authority Section names ours.
 #[test]
 fn a_question_for_another_name_routes_no_proposal_for_ours() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, _expected) = build_endpoint_with_printer();
@@ -1953,23 +1933,26 @@ fn a_question_for_another_name_routes_no_proposal_for_ours() {
   )
   .unwrap();
   let target = Name::try_from_str("other-host.local.").unwrap();
-  b.push_srv_authority(&inst, 120, 0, 0, 8080, &target).unwrap();
+  b.push_srv_authority(&inst, 120, 0, 0, 8080, &target)
+    .unwrap();
   let n = b.finish().unwrap();
 
   let src: SocketAddr = "192.168.1.55:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-  let saw = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter_map(Result::ok)
-    .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
+  let saw = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
   assert!(
     !saw,
     "the query asks about Scanner, so its authority records are not a proposal \
      for Printer"
   );
 }
-
 
 /// A probe whose proposed records all carry TTL 0 is still a §8.2 proposal, so
 /// it is still delivered.
@@ -1991,9 +1974,7 @@ fn a_question_for_another_name_routes_no_proposal_for_ours() {
 /// peer's record into a rename, and a withdrawal must not.
 #[test]
 fn a_probe_proposing_a_ttl_zero_record_still_delivers_a_proposal() {
-  use crate::{
-    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder},
-  };
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder};
   use core::net::SocketAddr;
 
   let (mut e, expected) = build_endpoint_with_printer();
@@ -2028,7 +2009,6 @@ fn a_probe_proposing_a_ttl_zero_record_still_delivers_a_proposal() {
      the peer's proposal and the proposal must reach the fold"
   );
 }
-
 
 // ── the cross-layer invariant R10-1 broke ──────────────────────────────
 
@@ -2082,7 +2062,8 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
       .unwrap();
   }
   fn a_only(b: &mut MessageBuilder<'_, 32>, n: &Name) {
-    b.push_a_authority(n, 120, Ipv4Addr::new(10, 0, 0, 9)).unwrap();
+    b.push_a_authority(n, 120, Ipv4Addr::new(10, 0, 0, 9))
+      .unwrap();
   }
   fn srv_only(b: &mut MessageBuilder<'_, 32>, n: &Name) {
     let t = Name::try_from_str("other-host.local.").unwrap();
@@ -2235,11 +2216,7 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     d.extend_from_slice(&4u16.to_be_bytes());
     d.extend_from_slice(&[0x00, 0x0A, 0xC0, 0x0C]);
     d[9] = 3; // NSCOUNT 2 -> 3
-    extra.push((
-      "a KX whose rdata may hold a compression pointer",
-      true,
-      d,
-    ));
+    extra.push(("a KX whose rdata may hold a compression pointer", true, d));
   }
   {
     // An authority section that stops PARSING at its first record, with no
@@ -2277,25 +2254,28 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     let (mut e, _h) = build_endpoint_with_printer();
     let src: SocketAddr = "192.168.1.55:5353".parse().unwrap();
     let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
-    let routed = route_events(&mut e, StdInstant::now(),
-        Received::new(src, &datagram, Provenance::Unknown).with_local_ip(local_ip))
+    let routed = route_events(
+      &mut e,
+      StdInstant::now(),
+      Received::new(src, &datagram, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
-      .filter_map(Result::ok)
-      .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
+    .filter_map(Result::ok)
+    .any(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()));
 
     // LAYER 2 — the fold, called for real rather than re-derived. Its terminal
     // value is the whole question: `PeerWins` and `WeHold` are §8.2.1's two
     // verdicts, `Abandoned` (or an upfront framing rejection) is not a verdict.
-    let verdict = crate::wire::MessageReader::try_parse(&datagram).ok().map(|reader| {
-      let recs = records();
-      let pp = crate::event::ProbeProposal::new(src, reader, crate::event::DatagramId::new(1));
-      crate::service::proposal::adjudicate(&pp, &recs)
-    });
+    let verdict = crate::wire::MessageReader::try_parse(&datagram)
+      .ok()
+      .map(|reader| {
+        let recs = records();
+        let pp = crate::event::ProbeProposal::new(src, reader, crate::event::DatagramId::new(1));
+        crate::service::proposal::adjudicate(&pp, &recs)
+      });
     let reaches_a_verdict = matches!(
       verdict,
-      Some(
-        crate::service::proposal::Verdict::PeerWins | crate::service::proposal::Verdict::WeHold
-      )
+      Some(crate::service::proposal::Verdict::PeerWins | crate::service::proposal::Verdict::WeHold)
     );
 
     assert!(
@@ -2313,7 +2293,6 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
     }
   }
 }
-
 
 /// A QDCOUNT=0 datagram whose ONLY declared authority record is truncated
 /// proposes nothing to anybody, and costs the endpoint work proportional to the
@@ -2341,7 +2320,6 @@ fn routing_over_approximates_what_the_fold_adjudicates() {
 /// probe, so a fixture whose registrations silently failed cannot pass.
 #[test]
 fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
-
   use core::net::SocketAddr;
 
   /// An endpoint with `n` distinct services registered, and the instance name of
@@ -2358,11 +2336,8 @@ fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
       }
       #[allow(clippy::cast_possible_truncation)]
       let recs = ServiceRecords::new(st, inst, host, 631 + i as u16, 120);
-      e.try_register_service(
-        ServiceSpec::new(recs),
-        StdInstant::now(),
-      )
-      .unwrap();
+      e.try_register_service(ServiceSpec::new(recs), StdInstant::now())
+        .unwrap();
     }
     (e, first.unwrap())
   }
@@ -2388,8 +2363,11 @@ fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
     let (mut e, _first) = endpoint_with(n);
     let mut proposals = 0usize;
     let mut events = 0usize;
-    for ev in route_events(&mut e, StdInstant::now(),
-        Received::new(src, &datagram, Provenance::Unknown).with_local_ip(local_ip))
+    for ev in route_events(
+      &mut e,
+      StdInstant::now(),
+      Received::new(src, &datagram, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
     {
       events = events.saturating_add(1);
@@ -2418,8 +2396,8 @@ fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
   // one of those names still reaches exactly its own service.
   let (mut e, first) = endpoint_with(4);
   let mut buf = [0u8; 512];
-  let mut b = crate::wire::MessageBuilder::<'_, 32>::try_new(&mut buf, crate::wire::Header::new())
-    .unwrap();
+  let mut b =
+    crate::wire::MessageBuilder::<'_, 32>::try_new(&mut buf, crate::wire::Header::new()).unwrap();
   b.push_question(
     &first,
     crate::wire::ResourceType::Any,
@@ -2428,22 +2406,25 @@ fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
   )
   .unwrap();
   let target = Name::try_from_str("rival-host.local.").unwrap();
-  b.push_srv_authority(&first, 120, 0, 0, 9999, &target).unwrap();
+  b.push_srv_authority(&first, 120, 0, 0, 9999, &target)
+    .unwrap();
   let n = b.finish().unwrap();
   let probe = buf[..n].to_vec();
-  let delivered = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &probe, Provenance::Unknown).with_local_ip(local_ip))
-    .into_iter()
-    .filter_map(Result::ok)
-    .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()))
-    .count();
+  let delivered = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &probe, Provenance::Unknown).with_local_ip(local_ip),
+  )
+  .into_iter()
+  .filter_map(Result::ok)
+  .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()))
+  .count();
   assert_eq!(
     delivered, 1,
     "control: a genuine probe for a registered name is still delivered, to \
      exactly the one service that owns it"
   );
 }
-
 
 /// The OTHER fail-closed input on the §8.2 proposal route, and the one nothing
 /// covered: a question section that PARSES but cannot be decoded, behind an
@@ -2470,7 +2451,6 @@ fn a_questionless_truncated_authority_packet_is_routed_to_no_service() {
 /// an accident.
 #[test]
 fn an_undecodable_question_section_routes_no_proposal_though_its_record_is_good() {
-
   use core::net::SocketAddr;
 
   let mut e = build_endpoint();
@@ -2536,12 +2516,15 @@ fn an_undecodable_question_section_routes_no_proposal_though_its_record_is_good(
   let src: SocketAddr = "192.168.1.55:5353".parse().unwrap();
   let local_ip: core::net::IpAddr = "192.168.1.1".parse().unwrap();
   let proposals = |e: &mut TestEndp, bytes: &[u8]| -> usize {
-    route_events(e, StdInstant::now(),
-      Received::new(src, bytes, Provenance::Unknown).with_local_ip(local_ip))
+    route_events(
+      e,
+      StdInstant::now(),
+      Received::new(src, bytes, Provenance::Unknown).with_local_ip(local_ip),
+    )
     .into_iter()
-      .filter_map(Result::ok)
-      .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()))
-      .count()
+    .filter_map(Result::ok)
+    .filter(|ev| matches!(ev, TestRoute::ToService(ts) if ts.event().is_probe_proposal()))
+    .count()
   };
 
   // CONTROL FIRST: the identical record behind a DECODABLE question really is
@@ -2563,7 +2546,6 @@ fn an_undecodable_question_section_routes_no_proposal_though_its_record_is_good(
   );
 }
 
-
 /// One §8.2 admission scope reads the Question Section AT MOST ONCE, however
 /// many Authority records it is asked about — and does not read it at all when
 /// none of them is at the scope's name.
@@ -2584,7 +2566,9 @@ fn an_undecodable_question_section_routes_no_proposal_though_its_record_is_good(
 /// use, rather than reading eagerly, is what leaves those datagrams alone.
 #[test]
 fn one_admission_scope_reads_the_question_section_at_most_once() {
-  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass, ResourceType};
+  use crate::wire::{
+    DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass, ResourceType,
+  };
 
   let instance = Name::try_from_str("Printer._ipp._tcp.local.").unwrap();
   let other = Name::try_from_str("Scanner._ipp._tcp.local.").unwrap();
@@ -2676,7 +2660,6 @@ fn one_admission_scope_reads_the_question_section_at_most_once() {
   );
 }
 
-
 /// A content match with NO ordering evidence still ADJUDICATES. Suppressing an
 /// RFC 6762 §8.2 proposal costs a name permanently and silently; routing our own
 /// echo to the tiebreak costs, at worst, §8.2's one-second deferral — and a
@@ -2684,15 +2667,17 @@ fn one_admission_scope_reads_the_question_section_at_most_once() {
 /// our own echo, so this tier cannot be trusted with the name.
 #[test]
 fn own_echo_likely_still_adjudicates_the_proposal() {
-
   let mut buf = [0u8; 512];
   let (mut e, handle, n) = probe_against_our_instance(&mut buf);
   let src: core::net::SocketAddr = "192.0.2.1:5353".parse().unwrap();
-  let events: std::vec::Vec<_> = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::OwnEchoLikely))
-    .into_iter()
-    .map(|ev| ev.expect("event must be Ok"))
-    .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::OwnEchoLikely),
+  )
+  .into_iter()
+  .map(|ev| ev.expect("event must be Ok"))
+  .collect();
   assert!(
     events.iter().any(|ev| matches!(
       ev,
@@ -2702,7 +2687,6 @@ fn own_echo_likely_still_adjudicates_the_proposal() {
     "an unordered content match must still deliver the §8.2 proposal"
   );
 }
-
 
 /// …and an ORDERED one does not. Nothing else could have put these bytes on the
 /// wire between our `sendto` and the kernel's receive stamp, so the datagram is
@@ -2724,21 +2708,22 @@ fn own_echo_admits_nothing_at_all() {
   );
 }
 
-
 /// A content match with no ordering evidence answers a §8.1 DEFENCE but nothing
 /// else: `Answering::DefenceOnly`. Here the question names our host, and the
 /// datagram carries no proposal for it, so the defence exemption does not apply
 /// and the question is withheld — the discovery half of answering is shut.
 #[test]
 fn own_echo_likely_withholds_an_ordinary_question() {
-
   let (mut e, _handle) = build_endpoint_with_printer();
   let mut buf = [0u8; 512];
   let n = build_query_for_host(&mut buf, "printer-host.local.");
   let src: core::net::SocketAddr = "192.0.2.1:5353".parse().unwrap();
-  let mut events = route_events(&mut e, StdInstant::now(),
-      Received::new(src, &buf[..n], Provenance::OwnEchoLikely))
-    .into_iter();
+  let mut events = route_events(
+    &mut e,
+    StdInstant::now(),
+    Received::new(src, &buf[..n], Provenance::OwnEchoLikely),
+  )
+  .into_iter();
   assert!(
     !events.any(|ev| matches!(
       ev.expect("event must be Ok"),
@@ -2748,14 +2733,12 @@ fn own_echo_likely_withholds_an_ordinary_question() {
   );
 }
 
-
 /// `NotFromUs` declines the advertised-source guess. A caller that logs every
 /// datagram it sends and matched none of them has better evidence than a source
 /// address does — `src_matches_advertised` matches ANY co-resident host
 /// publishing an address we publish, including a peer that has taken it.
 #[test]
 fn not_from_us_declines_the_advertised_source_guess() {
-
   use rand::SeedableRng;
   let rng = rand::rngs::StdRng::from_seed([99u8; 32]);
   let mut e = TestEndp::try_new(
@@ -2772,12 +2755,7 @@ fn not_from_us_declines_the_advertised_source_guess() {
   );
   recs.add_a(our_v4);
   let now = StdInstant::now();
-  let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   let mut buf = [0u8; 512];
   let n = build_query_for_host(&mut buf, "printer-host.local.");
@@ -2786,11 +2764,13 @@ fn not_from_us_declines_the_advertised_source_guess() {
 
   let saw_question = |e: &mut TestEndp, prov| {
     route_events(e, now, Received::new(src, &buf[..n], prov))
-    .into_iter()
-      .any(|ev| matches!(
-        ev.expect("event must be Ok"),
-        TestRoute::ToService(ts) if ts.handle() == handle && ts.event().is_question()
-      ))
+      .into_iter()
+      .any(|ev| {
+        matches!(
+          ev.expect("event must be Ok"),
+          TestRoute::ToService(ts) if ts.handle() == handle && ts.event().is_question()
+        )
+      })
   };
   assert!(
     !saw_question(&mut e, Provenance::Unknown),
@@ -2801,7 +2781,6 @@ fn not_from_us_declines_the_advertised_source_guess() {
     "a caller that checked its send log overrides the guess"
   );
 }
-
 
 /// The advertised-source guess denies observation and quieting, but it may not
 /// deny the RFC 6762 §8.1 DEFENCE — the same rule the `OwnEchoLikely` row
@@ -2815,7 +2794,6 @@ fn not_from_us_declines_the_advertised_source_guess() {
 /// peer finished probing onto a name we already hold — duplicate ownership.
 #[test]
 fn a_matched_advertised_source_still_defends_an_established_name() {
-
   use rand::SeedableRng;
   let rng = rand::rngs::StdRng::from_seed([99u8; 32]);
   let mut e = TestEndp::try_new(
@@ -2832,12 +2810,7 @@ fn a_matched_advertised_source_still_defends_an_established_name() {
   );
   recs.add_a(our_v4);
   let now = StdInstant::now();
-  let handle = e
-    .try_register_service(
-      ServiceSpec::new(recs),
-      now,
-    )
-    .unwrap();
+  let handle = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
 
   // A co-resident responder probing for the host name we already hold. Its
   // source IS an address we advertise, so the guess fires and the caller —
@@ -2846,17 +2819,20 @@ fn a_matched_advertised_source_still_defends_an_established_name() {
   let n = build_probe_for_host(&mut buf, "printer-host.local.", Ipv4Addr::new(10, 0, 0, 9));
   let src = core::net::SocketAddr::from((our_v4, 5353));
   assert!(
-    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::Unknown))
+    route_events(
+      &mut e,
+      now,
+      Received::new(src, &buf[..n], Provenance::Unknown)
+    )
     .into_iter()
-      .any(|ev| matches!(
-        ev.expect("event must be Ok"),
-        TestRoute::ToService(ts) if ts.handle() == handle && ts.event().is_question()
-      )),
+    .any(|ev| matches!(
+      ev.expect("event must be Ok"),
+      TestRoute::ToService(ts) if ts.handle() == handle && ts.event().is_question()
+    )),
     "§8.1 requires the probe for a name we are using to be answered immediately; \
      an address guess must not be able to skip it"
   );
 }
-
 
 /// Two services may share a host name — that is how one machine advertises one
 /// address set from several services — but they may not DISAGREE about the
@@ -2875,7 +2851,6 @@ fn same_host_with_a_different_address_set_is_rejected() {
   assert!(matches!(err, RegisterServiceError::HostAddressesDiffer(h) if h.as_str() == "h.local."));
 }
 
-
 /// The same set in a different order is the same set: the conflict classifier
 /// asks `contains`, so mutual containment is what decides, not sequence.
 #[test]
@@ -2889,7 +2864,6 @@ fn same_host_with_the_same_address_set_is_accepted() {
   // A DIFFERENT host name is unconstrained by the other's addresses.
   register_with_addrs(&mut e, "C._ipp._tcp.local.", "other.local.", &[]).unwrap();
 }
-
 
 /// `Name` preserves the optional trailing root dot, but the wire encoder and
 /// the routing path both strip it — so `h.local` and `h.local.` are ONE DNS
@@ -2929,7 +2903,6 @@ fn the_host_address_guard_sees_through_a_trailing_root_dot() {
   .expect("the same address set under the same owner is not a disagreement");
 }
 
-
 /// Host names are matched case-insensitively, exactly as the routing path
 /// matches a record against one — otherwise a second case spelling would
 /// register past the guard and conflict on the wire anyway.
@@ -2954,7 +2927,6 @@ fn the_host_address_guard_is_case_insensitive() {
   ));
 }
 
-
 // ── the trailing root dot in the INSTANCE-name and host-sibling guards ───────
 //
 // Same hole as the host address-set guard's, in guards that predate it: `Name`
@@ -2977,7 +2949,6 @@ fn the_duplicate_instance_name_guard_sees_through_a_trailing_root_dot() {
     "a root dot is not part of the name, so this is the name already registered"
   );
 }
-
 
 /// RFC 6762 §9's conflict is over "the same name, **rrtype** and rrclass, but
 /// inconsistent rdata", so the A RRset at a host name and the AAAA RRset at it
@@ -3025,7 +2996,9 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
   let mut badvers = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
   badvers.extend_from_slice(b"\x07badvers\x05local\x00");
   badvers.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 9]);
-  badvers.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  badvers.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
 
   #[cfg(feature = "stats")]
   let before_badvers = e.stats();
@@ -3053,7 +3026,9 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
   // Mixed-bit extended RCODE: header low4 = 1 (FormErr) + EDNS upper8 = 1 =>
   // BADKEY (17), not truncated FormErr (1).
   let mut badkey = std::vec![0, 0, 0x84, 0x01, 0, 0, 0, 0, 0, 0, 0, 1];
-  badkey.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+  badkey.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ]);
   #[cfg(feature = "stats")]
   let before_badkey = e.stats();
   let res = e.handle(now, Received::new(src, &badkey, Provenance::NotFromUs));
@@ -3098,7 +3073,10 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
 
   #[cfg(feature = "stats")]
   let before_non_root = e.stats();
-  let res = e.handle(now, Received::new(src, &non_root_opt, Provenance::NotFromUs));
+  let res = e.handle(
+    now,
+    Received::new(src, &non_root_opt, Provenance::NotFromUs),
+  );
   assert!(
     matches!(
       res,
@@ -3116,7 +3094,9 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
   // Malformed OPT: duplicate OPT in Additional must fail with DuplicateOpt.
   let mut dup_opt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, 2];
   for _ in 0..2 {
-    dup_opt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    dup_opt.extend_from_slice(&[
+      0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
   }
   #[cfg(feature = "stats")]
   let before_dup = e.stats();
@@ -3145,7 +3125,10 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
   ]);
   #[cfg(feature = "stats")]
   let before_bad_opt = e.stats();
-  let res = e.handle(now, Received::new(src, &bad_edns_opt, Provenance::NotFromUs));
+  let res = e.handle(
+    now,
+    Received::new(src, &bad_edns_opt, Provenance::NotFromUs),
+  );
   assert!(
     matches!(
       res,
@@ -3174,7 +3157,10 @@ fn extended_rcode_badvers_and_malformed_opt_are_rejected() {
   ]);
   #[cfg(feature = "stats")]
   let before_bad_ver = e.stats();
-  let res = e.handle(now, Received::new(src, &bad_edns_ver, Provenance::NotFromUs));
+  let res = e.handle(
+    now,
+    Received::new(src, &bad_edns_ver, Provenance::NotFromUs),
+  );
   assert!(
     matches!(
       res,
@@ -3210,7 +3196,9 @@ fn valid_edns_opt_is_excluded_from_cache_answers_and_routing() {
   let mut pkt = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
   pkt.extend_from_slice(b"\x04host\x05local\x00");
   pkt.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 12]);
-  pkt.extend_from_slice(&[0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]);
+  pkt.extend_from_slice(&[
+    0x00, 0x00, 0x29, 0x04, 0xD0, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+  ]);
 
   #[cfg(feature = "stats")]
   let before = e.stats();
@@ -3241,7 +3229,10 @@ fn valid_edns_opt_is_excluded_from_cache_answers_and_routing() {
     ResourceType::A,
     ResourceClass::In
   ));
-  assert!(!e.cache.contains(&root, ResourceType::Opt, ResourceClass::from_u16(1232)));
+  assert!(
+    !e.cache
+      .contains(&root, ResourceType::Opt, ResourceClass::from_u16(1232))
+  );
   #[cfg(feature = "stats")]
   {
     let after = e.stats();
@@ -3295,11 +3286,14 @@ fn qr1_response_questions_are_ignored_in_all_answering_mode() {
   let n = b.finish().unwrap();
 
   let src: SocketAddr = "192.0.2.52:5353".parse().unwrap();
-  let events: std::vec::Vec<_> =
-    route_events(&mut e, now, Received::new(src, &buf[..n], Provenance::NotFromUs))
-      .into_iter()
-      .map(Result::unwrap)
-      .collect();
+  let events: std::vec::Vec<_> = route_events(
+    &mut e,
+    now,
+    Received::new(src, &buf[..n], Provenance::NotFromUs),
+  )
+  .into_iter()
+  .map(Result::unwrap)
+  .collect();
   assert!(
     !events
       .iter()
@@ -3344,15 +3338,21 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
     .unwrap();
 
   let mut pkt = [0u8; 256];
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
-    MessageBuilder::try_new(&mut pkt, Header::new().with_id(0x42).with_flags(Flags::new()))
-      .unwrap();
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+    &mut pkt,
+    Header::new().with_id(0x42).with_flags(Flags::new()),
+  )
+  .unwrap();
   b.push_question(&meta, ResourceType::A, ResourceClass::In, false)
     .unwrap();
   let len = b.finish().unwrap();
 
   let src: SocketAddr = "192.0.2.5:40000".parse().unwrap();
-  let events = route_events(&mut e, now, Received::new(src, &pkt[..len], Provenance::Unknown));
+  let events = route_events(
+    &mut e,
+    now,
+    Received::new(src, &pkt[..len], Provenance::Unknown),
+  );
   let dispatched: std::vec::Vec<_> = events
     .iter()
     .filter_map(|ev| match ev {
@@ -3375,7 +3375,10 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
   type ReusePools = crate::StaticPools<16, 2, 2, 4, 8, 4, 4, 4>;
   type ReuseEndp = Endpoint<StdInstant, rand::rngs::StdRng, ReusePools>;
 
-  let mut ep = ReuseEndp::try_new(EndpointConfig::new(), rand::rngs::StdRng::from_seed([51u8; 32]));
+  let mut ep = ReuseEndp::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::from_seed([51u8; 32]),
+  );
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.88:5353".parse().unwrap();
 
@@ -3418,7 +3421,10 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
 
   ep.dispatched.clear();
   for ev in ep
-    .handle(now, Received::new(peer, &q_pkt[..q_len], Provenance::Unknown))
+    .handle(
+      now,
+      Received::new(peer, &q_pkt[..q_len], Provenance::Unknown),
+    )
     .unwrap()
   {
     let _ = ev;
@@ -3464,11 +3470,8 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
     .collect();
   assert_eq!(auth_hc_targets, std::vec![h1, h2]);
 
-  let resp_hdr = Header::new().with_flags(
-    Flags::new()
-      .with_response(true)
-      .with_authoritative(true),
-  );
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
   let mut ans_hc_pkt = [0u8; 256];
   let mut hb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut ans_hc_pkt, resp_hdr).unwrap();
@@ -3594,7 +3597,10 @@ fn many_questions_and_many_services_route_in_single_linear_pass() {
     let inst = Name::try_from_str(&std::format!("Printer{i}._ipp._tcp.local.")).unwrap();
     let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
     recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
-    handles.push(ep.try_register_service(ServiceSpec::new(recs), now).unwrap());
+    handles.push(
+      ep.try_register_service(ServiceSpec::new(recs), now)
+        .unwrap(),
+    );
   }
 
   // (1) Multi-thousand-question datagram (compressed pointer repeats): one
@@ -3617,7 +3623,10 @@ fn many_questions_and_many_services_route_in_single_linear_pass() {
 
   ep.dispatched.clear();
   for ev in ep
-    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -3650,7 +3659,10 @@ fn many_questions_and_many_services_route_in_single_linear_pass() {
 
   ep.dispatched.clear();
   for ev in ep
-    .handle(now, Received::new(peer, &pbuf[..p_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &pbuf[..p_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -3718,7 +3730,10 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
 
   let mut seen_per_record = 0usize;
   for ev in ep
-    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     match ev.unwrap() {
@@ -3730,7 +3745,20 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
 
   // Also fan out multiple Additional-section A records across all queries.
   const ADDITIONALS: usize = 4;
-  let mut abuf = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, u8::try_from(ADDITIONALS).unwrap()];
+  let mut abuf = std::vec![
+    0,
+    0,
+    0x84,
+    0x00,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    u8::try_from(ADDITIONALS).unwrap()
+  ];
   for i in 0..ADDITIONALS {
     let octet = u8::try_from(200 + i).unwrap();
     abuf.extend_from_slice(b"\x06many-q\x05local\x00");
@@ -3880,8 +3908,10 @@ fn external_counting_pools_route_services_and_queries_in_linear_passes() {
     type EndpointEvents = slab::Slab<EndpointEventEntry>;
   }
 
-  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, ExternalPools> =
-    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(606));
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, ExternalPools> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::seed_from_u64(606),
+  );
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.92:5353".parse().unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
@@ -3942,7 +3972,10 @@ fn external_counting_pools_route_services_and_queries_in_linear_passes() {
   ep.services.iter_calls.set(0);
   ep.services.iter_mut_calls.set(0);
   for ev in ep
-    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -3966,7 +3999,10 @@ fn external_counting_pools_route_services_and_queries_in_linear_passes() {
   ep.queries.iter_next_calls.set(0);
   let mut matched_handles = std::vec::Vec::new();
   for ev in ep
-    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     if let RouteEvent::ToQuery(tq) = ev.unwrap() {
@@ -4026,7 +4062,9 @@ fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
   let host = Name::try_from_str("passive-host.local.").unwrap();
   let mut recs = ServiceRecords::new(stype, inst.clone(), host.clone(), 631, 120);
   recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
-  let h = ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+  let h = ep
+    .try_register_service(ServiceSpec::new(recs), now)
+    .unwrap();
 
   // (1) Many repeated questions for our host and instance names alongside many
   // unrelated authority records: none proposes for our names, so DefenceOnly
@@ -4155,8 +4193,10 @@ fn route_events_preserves_generic_covariance_and_reborrow_after_mut_ref_drain() 
     count
   }
 
-  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> =
-    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(909));
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::seed_from_u64(909),
+  );
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.94:5353".parse().unwrap();
   let qname = Name::try_from_str("covariant.local.").unwrap();
@@ -4293,8 +4333,10 @@ fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_ques
     type EndpointEvents = slab::Slab<EndpointEventEntry>;
   }
 
-  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, TrackingPools> =
-    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(910));
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, TrackingPools> = Endpoint::try_new(
+    EndpointConfig::new(),
+    rand::rngs::StdRng::seed_from_u64(910),
+  );
   let now = StdInstant::now();
   let peer: SocketAddr = "192.0.2.95:5353".parse().unwrap();
   let qname = Name::try_from_str("sparse-q.local.").unwrap();
@@ -4321,13 +4363,19 @@ fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_ques
 
   // With 0 active queries in a 64-slot ArrayPool, neither path touches iter_mut or for_each_mut.
   for ev in ep
-    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
   }
   for ev in ep
-    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -4341,13 +4389,19 @@ fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_ques
     .try_start_query(QuerySpec::new(qname, ResourceType::A), now)
     .unwrap();
   for ev in ep
-    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
   }
   for ev in ep
-    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .handle(
+      now,
+      Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs),
+    )
     .unwrap()
   {
     let _ = ev.unwrap();
@@ -4364,4 +4418,3 @@ fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_ques
   );
   assert_eq!(ep.collected_answers(qh).count(), 1);
 }
-

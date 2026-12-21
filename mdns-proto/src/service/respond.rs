@@ -55,11 +55,8 @@ pub(crate) fn write_canonical_txt<'a>(
 /// pins all three spellings — this list, `canonical_rdata_forms`'s arms, and
 /// [`instance_rtype_exposed`]'s — to each other, so a type added to one without
 /// the others fails a test rather than silently losing the screen.
-pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] = [
-  ResourceType::Srv,
-  ResourceType::Txt,
-  ResourceType::Nsec,
-];
+pub(crate) const INSTANCE_CANONICAL_RTYPES: [ResourceType; 3] =
+  [ResourceType::Srv, ResourceType::Txt, ResourceType::Nsec];
 
 /// Stack scratch size covering every SRV (<= 261 B) and NSEC (<= 319 B)
 /// canonical identity form without heap allocation.
@@ -384,8 +381,7 @@ fn push_service_nsec<const COMP_N: usize>(
 /// answer to "what is at that name" — ask [`instance_rrset_types`] for what this
 /// record set puts there, and [`emitted_nsec_types`] for how far that may be
 /// asserted.
-pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
-  [ResourceType::Srv, ResourceType::Txt];
+pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] = [ResourceType::Srv, ResourceType::Txt];
 
 /// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — this record set's
 /// view of that name, which is not the same thing as the name's contents; see
@@ -848,8 +844,8 @@ pub(crate) fn write_legacy_meta_response(
       .with_response(true)
       .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
-    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?
+    .with_compression_mode(crate::wire::CompressionMode::Unicast);
   b.push_question(meta_name, qtype, qclass, false)?;
   let ttl = records.ttl_secs().min(LEGACY_UNICAST_MAX_TTL_SECS);
   if matches!(qclass, ResourceClass::In | ResourceClass::Any)
@@ -900,8 +896,8 @@ pub(crate) fn write_legacy_response(
       .with_response(true)
       .with_authoritative(true),
   );
-  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
-    MessageBuilder::try_new(out, header)?.with_compression_mode(crate::wire::CompressionMode::Unicast);
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?
+    .with_compression_mode(crate::wire::CompressionMode::Unicast);
   // Echo the question (no QU bit in a response). If the buffer cannot even hold
   // the header plus echoed question, fail upfront rather than sending a torn packet.
   b.push_question(qname, qtype, qclass, false)?;
@@ -1654,7 +1650,11 @@ where
   // complete A RRset with cache-flush set so partial suppression never causes
   // peers to expire surviving addresses.
   let a_addrs = records.a_addrs_slice();
-  if !a_addrs.is_empty() && !a_addrs.iter().all(|a| hint_matches(ResourceType::A, &a.octets())) {
+  if !a_addrs.is_empty()
+    && !a_addrs
+      .iter()
+      .all(|a| hint_matches(ResourceType::A, &a.octets()))
+  {
     for a in a_addrs {
       b.push_a_answer(records.host(), records.ttl_secs(), *a, true)?;
       emitted.a.push(*a);

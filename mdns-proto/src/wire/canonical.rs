@@ -22,7 +22,11 @@ const EXPANSION_SLACK: usize = 512;
 /// Expands `record`'s RDATA in self-contained wire form, preserving name case
 /// and normalizing empty TXT to `[0x00]` (for query display, RFC 6762 §16).
 pub(crate) fn canonical_rdata(record: &Ref<'_>) -> Result<RdataBuf, ParseError> {
-  with_canonical_rdata(record, CanonicalRdataForm::MDNS_PRESERVING_CASE, rdata_from_slice)
+  with_canonical_rdata(
+    record,
+    CanonicalRdataForm::MDNS_PRESERVING_CASE,
+    rdata_from_slice,
+  )
 }
 
 /// Expands `record`'s RDATA in case-folded identity form, normalizing empty TXT

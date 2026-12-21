@@ -299,7 +299,10 @@ fn write_announce_emits_instance_nsec_negative_response() {
 
   let mut buf = [0u8; 1500];
   let (n, nsec) = super::write_announce(&recs, &mut buf).unwrap();
-  assert!(nsec, "an announcement that fits reports the NSEC it emitted");
+  assert!(
+    nsec,
+    "an announcement that fits reports the NSEC it emitted"
+  );
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
 
   assert_eq!(
@@ -864,9 +867,7 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
   })
   .unwrap();
   assert!(
-    offered
-      .iter()
-      .any(|(rtype, _)| *rtype == ResourceType::Ptr),
+    offered.iter().any(|(rtype, _)| *rtype == ResourceType::Ptr),
     "precondition: the PTR candidate really is KAS-filtered"
   );
 
@@ -886,7 +887,10 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
     );
     checked = checked.saturating_add(1);
   }
-  assert!(checked >= 4, "PTR, SRV, TXT and the addresses must all be checked");
+  assert!(
+    checked >= 4,
+    "PTR, SRV, TXT and the addresses must all be checked"
+  );
 }
 
 /// [`transmitted_envelope`] claims to describe the WIRE ENVELOPE this crate's
@@ -1282,7 +1286,10 @@ fn the_owner_name_rule_is_the_one_the_encoders_write_at() {
           continue;
         }
         let owner = super::emitted_owner_name(&recs, rr.rtype()).unwrap_or_else(|| {
-          panic!("an encoder wrote a {} the owner rule names no owner for", rr.rtype())
+          panic!(
+            "an encoder wrote a {} the owner rule names no owner for",
+            rr.rtype()
+          )
         });
         assert!(
           crate::endpoint::names_match_record(owner, &rr),
@@ -1336,7 +1343,11 @@ fn zero_alloc_canonical_matchers_agree_with_allocated_forms() {
         );
       }
       assert!(!super::matches_canonical_rdata_form(&recs, rtype, &[0xff]));
-      assert!(!super::matches_transmitted_rdata_form(&recs, rtype, &[0xff]));
+      assert!(!super::matches_transmitted_rdata_form(
+        &recs,
+        rtype,
+        &[0xff]
+      ));
     }
   }
 }
@@ -1424,15 +1435,9 @@ fn legacy_unicast_response_caps_at_512_rolls_back_rrsets_and_sets_tc() {
     ("h.local.", ResourceType::Aaaa),
   ] {
     let qname = crate::Name::try_from_str(qname_str).unwrap();
-    let (n, emitted) = super::write_legacy_response(
-      &recs,
-      0x7777,
-      &qname,
-      qtype,
-      ResourceClass::In,
-      &mut buf,
-    )
-    .unwrap();
+    let (n, emitted) =
+      super::write_legacy_response(&recs, 0x7777, &qname, qtype, ResourceClass::In, &mut buf)
+        .unwrap();
     assert!(
       n <= super::LEGACY_UNICAST_MAX_UDP_BYTES,
       "legacy reply for {qtype} exceeded 512 bytes: {n}"
@@ -1649,7 +1654,9 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     "complete instance ANY answer (SRV + TXT) must leave TC=0 when only supplementary records overflow"
   );
   assert!(
-    inst_reader.answers().any(|r| r.rtype() == ResourceType::Srv),
+    inst_reader
+      .answers()
+      .any(|r| r.rtype() == ResourceType::Srv),
     "instance ANY query must include SRV"
   );
   assert!(emitted_inst.srv());
@@ -1994,15 +2001,12 @@ fn large_txt_canonical_borrows_wire_and_matches_without_spill() {
   // record slice regardless of length (> 512B stack cap).
   let msg = record_bytes(ResourceType::Txt, &wire_txt);
   let (rec, _) = Ref::try_parse(&msg, 0).unwrap();
-  let borrowed_directly = crate::wire::with_canonical_rdata(
-    &rec,
-    CanonicalRdataForm::MDNS_FOLDED,
-    |canonical| {
+  let borrowed_directly =
+    crate::wire::with_canonical_rdata(&rec, CanonicalRdataForm::MDNS_FOLDED, |canonical| {
       assert_eq!(canonical, wire_txt.as_slice());
       core::ptr::eq(canonical.as_ptr(), rec.rdata().as_ptr())
-    },
-  )
-  .unwrap();
+    })
+    .unwrap();
   assert!(
     borrowed_directly,
     "valid non-empty TXT > 512B must borrow record.rdata() directly"

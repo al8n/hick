@@ -25,9 +25,9 @@ pub(crate) mod proposal;
 mod respond;
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 pub(crate) mod schedule;
+mod state;
 #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
 mod withdraw;
-mod state;
 
 cfg_heap! {
   /// A single observed known-answer hint. §7.1 suppression checks each
