@@ -8203,12 +8203,13 @@ fn recovered_transport_delivers_positive_rescue_after_split_nsec_and_disjoint_ka
       FamilyAttempt::Accepted { at: t_rescue },
     );
 
-    // Packet 3 at `t_rescue + 100 ms` (well before `gb_at + 950 ms`!): IPv6
-    // still owes positives. `target_families` MUST be `[false, true]` (strictly
-    // withholding IPv4) AND `min_family_gap` MUST be `Duration::ZERO` so IPv6's
-    // disjoint NSEC handoff at `strict_gate[1] == Some(t_rescue)` does NOT gate it!
+    // Packet 3 (immediately due at `t_rescue`, because IPv6 recovered and
+    // shrank its bucket on Packet 2 and IPv6's positives already cleared §6!):
+    // `target_families` MUST be `[false, true]` (strictly withholding IPv4) AND
+    // `min_family_gap` MUST be `Duration::ZERO` so IPv6's disjoint NSEC handoff
+    // at `strict_gate[1] == Some(t_rescue)` does NOT gate it!
     let t_v6 = e.poll_service_timeout(repl).unwrap();
-    assert!(t_v6 > t_rescue);
+    assert_eq!(t_v6, t_rescue);
     assert!(
       t_v6 < gb_at
         .checked_add_duration(core::time::Duration::from_secs(1))

@@ -2539,7 +2539,7 @@ async fn send_via_families<S: UdpSocket>(
   // `MAX_SELF_SEND_ENTRIES` a record is refused rather than evicting a live
   // credit — so a legacy-query flood would starve the genuine multicast credits
   // that suppression actually depends on.
-  let attempt = attempt_gated_send_to(sock, gate, idx, min_gap, body, dst).await;
+  let attempt = attempt_gated_send_to(sock, gate, idx, min_gap, true, body, dst).await;
   let outcome = attempt_of(Family::of(dst), body, &attempt);
   match dst {
     SocketAddr::V4(_) => fanout.v4 = outcome,
