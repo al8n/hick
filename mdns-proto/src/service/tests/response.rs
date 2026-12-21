@@ -2946,3 +2946,272 @@ fn non_ptr_meta_name_questions_stay_silent_unless_owned() {
     "partial AAAA known-answer coverage must still emit both AAAA records"
   );
 }
+
+/// Regression for #144: an RFC 6762 §6.1 query for an absent RRtype at our
+/// exclusively-owned instance name MUST still emit the instance NSEC even when
+/// §7.1 known-answer suppression removes every positive record — unless the
+/// querier ALSO holds our fresh NSEC. Queries for present types, `ANY`, `NSEC`,
+/// shared service-type PTRs, or host names remain silent when all positives are
+/// suppressed.
+#[test]
+fn absent_type_query_emits_negative_nsec_even_when_kas_suppresses_all_positives() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let mcast: core::net::SocketAddr = "192.0.2.9:5353".parse().unwrap();
+
+  // Build our exact full positive record set + instance NSEC from `write_announce`.
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, ann_nsec) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  assert!(ann_nsec, "precondition: full announcement emits NSEC");
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+  let our_nsec = ann
+    .additional()
+    .find(|rr| rr.rtype() == ResourceType::Nsec)
+    .expect("announcement must carry instance NSEC");
+
+  let make_q = |name: &str, qtype: ResourceType| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    qbuf
+  };
+
+  let mut buf = std::vec![0u8; 4096];
+  let inst = svc.records().instance().as_str().to_owned();
+  let stype = svc.records().service_type().as_str().to_owned();
+  let host = svc.records().host().as_str().to_owned();
+
+  // (1) Absent-type query (AAAA at instance) with ALL positive records in KAS:
+  // must emit a lone §6.1 NSEC in Additional rather than dropping the reply.
+  let q_aaaa = make_q(&inst, ResourceType::Aaaa);
+  let (qref, _) = QuestionRef::try_parse(&q_aaaa, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  let tx = svc
+    .poll_transmit(now, &mut buf)
+    .unwrap()
+    .expect("absent-type query must emit lone NSEC even when KAS suppresses every positive record");
+  let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+  assert_eq!(
+    msg.header().answer_count(),
+    0,
+    "all positive records were suppressed by KAS"
+  );
+  assert_eq!(
+    msg.header().additional_count(),
+    1,
+    "lone §6.1 NSEC must ride in Additional"
+  );
+  let nsec = msg.additional().next().unwrap();
+  assert_eq!(nsec.rtype(), ResourceType::Nsec);
+  assert_eq!(
+    &*crate::wire::canonical_rdata_folded(&nsec).unwrap(),
+    respond::emitted_nsec_identity(svc.records()).as_slice()
+  );
+  svc.note_delivery(now, TransmitDelivery::ALL);
+
+  // (2) Same absent-type query when the querier ALSO carries our fresh NSEC as
+  // a known answer: §7.1 suppresses the NSEC too → complete silence.
+  let (qref, _) = QuestionRef::try_parse(&q_aaaa, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+  }
+  svc.feed_for_test(
+    ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, our_nsec)),
+    now,
+  );
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "fresh NSEC known-answer must suppress the standalone NSEC too"
+  );
+
+  // (3) Present-type, ANY, NSEC, service-type PTR, and host queries with all
+  // positive records in KAS (NO NSEC in KAS) must remain completely silent.
+  for (qname, qtype) in [
+    (inst.as_str(), ResourceType::Srv),
+    (inst.as_str(), ResourceType::Txt),
+    (inst.as_str(), ResourceType::Any),
+    (inst.as_str(), ResourceType::Nsec),
+    (stype.as_str(), ResourceType::Ptr),
+    (host.as_str(), ResourceType::Aaaa),
+  ] {
+    let qb = make_q(qname, qtype);
+    let (qref, _) = QuestionRef::try_parse(&qb, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+      now,
+    );
+    for rr in ann.answers() {
+      svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+    }
+    now = now.advance(200);
+    svc.tick_for_test(now).unwrap();
+    assert!(
+      svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+      "non-absent query ({qname}, {qtype:?}) with full positive KAS must remain silent"
+    );
+  }
+}
+
+/// Same-name (instance equal to host, A-only) distinguishes present `A` from
+/// absent `AAAA` under full positive KAS, counts a confirmed lone NSEC as
+/// claiming the instance name, and preserves NSEC exposure in
+/// `RenameGoodbyeHandoff` if a lone-NSEC response is parked across a rename.
+#[test]
+fn same_name_instance_host_negative_nsec_kas_and_stale_rename_handoff() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let name = Name::try_from_str("solo._ipp._tcp.local.").unwrap();
+  let mut recs = ServiceRecords::new(
+    Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    name.clone(),
+    name.clone(),
+    631,
+    120,
+  );
+  recs.add_a(core::net::Ipv4Addr::new(192, 168, 1, 10));
+  let mut svc: Service<FakeInstant, slab::Slab<Transmit>, slab::Slab<ServiceUpdate>> =
+    Service::for_test(
+      ServiceHandle::from_raw(0),
+      recs,
+      FakeInstant::zero(),
+      [0u8; 32],
+      true,
+      false,
+    );
+
+  // Reach Announcing(0) with zero confirmed announcements yet.
+  let mut now = drive_to_announcing_zero(&mut svc);
+  assert!(!svc.generation_advertised);
+  assert!(!svc.goodbye.any_instance());
+
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+  let mcast: core::net::SocketAddr = "192.0.2.10:5353".parse().unwrap();
+
+  let make_q = |qtype: ResourceType| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in name.as_str().trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes());
+    qbuf
+  };
+
+  let mut buf = std::vec![0u8; 4096];
+
+  // Clear the queued Announcement(0) deadline by failing its first send once
+  // so `poll_transmit` only sees our question response below.
+  svc.tick_for_test(now).unwrap();
+  if svc.poll_transmit(now, &mut buf).unwrap().is_some() {
+    svc.note_delivery(now, TransmitDelivery::NONE);
+  }
+
+  // Query A (present at instance==host) with full positive KAS → silent.
+  let qa = make_q(ResourceType::A);
+  let (qref, _) = QuestionRef::try_parse(&qa, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "A is published at instance==host so full positive KAS suppresses it"
+  );
+
+  // Query AAAA (absent at instance==host) with full positive KAS → lone NSEC.
+  let qaaaa = make_q(ResourceType::Aaaa);
+  let (qref, _) = QuestionRef::try_parse(&qaaaa, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  let tx = svc
+    .poll_transmit(now, &mut buf)
+    .unwrap()
+    .expect("AAAA is absent at instance==host so lone NSEC must be emitted");
+  let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+  assert_eq!(msg.header().answer_count(), 0);
+  assert_eq!(msg.header().additional_count(), 1);
+  svc.note_delivery(now, TransmitDelivery::ALL);
+
+  assert!(
+    svc.generation_advertised,
+    "a confirmed cache-flushed instance NSEC claims the instance name"
+  );
+  assert_eq!(svc.goodbye.all.nsec, [true, true]);
+  assert_eq!(svc.goodbye.multicast.nsec, [true, true]);
+  assert!(
+    !svc.goodbye.any_instance(),
+    "a lone NSEC creates no withdrawable positive instance goodbye"
+  );
+
+  // Park a second lone-NSEC response across a rename and confirm it late:
+  // `StaleRecords::OldName` must still install a `RenameGoodbyeHandoff` with
+  // NSEC exposure set so relinquished-history screening retains the identity.
+  let (qref, _) = QuestionRef::try_parse(&qaaaa, 0).unwrap();
+  svc.feed_for_test(
+    ServiceEvent::Question(ServiceQuestion::new(qref, mcast, 0)),
+    now,
+  );
+  for rr in ann.answers() {
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(mcast, rr)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  let _tx2 = svc
+    .poll_transmit(now, &mut buf)
+    .unwrap()
+    .expect("second lone NSEC should be emitted");
+  svc.disable_contract_assertions();
+  let old_records = svc.records().clone();
+  svc.stale_live_commit_token(Some(old_records));
+  svc.note_delivery(now, TransmitDelivery::ALL);
+
+  let handoff = svc
+    .take_rename_goodbye_handoff()
+    .expect("parked lone-NSEC confirm across rename must install a handoff for screening");
+  assert!(v4_half(&handoff.owned).is_empty());
+  assert!(v4_half(&handoff.owned).nsec());
+  assert!(v4_half(&handoff.multicast).nsec());
+}

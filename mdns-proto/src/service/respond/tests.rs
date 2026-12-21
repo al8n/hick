@@ -64,41 +64,129 @@ fn write_announce_filtered_reports_emitted_groups() {
   let mut buf = [0u8; 1500];
 
   // Nothing suppressed → every instance record + the host address emitted.
-  let (_, e) = super::write_announce_filtered(&r, &mut buf, |_, _| false).unwrap();
+  let (_, e, sup) =
+    super::write_announce_filtered(&r, &mut buf, super::ResponseOptions::default(), |_, _| false)
+      .unwrap();
+  assert_eq!(sup, 0);
   assert!(
     e.ptr && e.srv && e.txt && e.a == [core::net::Ipv4Addr::new(192, 168, 1, 1)],
     "all records: every record reported emitted"
   );
 
   // Suppress only A/AAAA → instance records emitted, no host address.
-  let (_, e) = super::write_announce_filtered(&r, &mut buf, |rt, _| {
-    matches!(
-      rt,
-      crate::wire::ResourceType::A | crate::wire::ResourceType::Aaaa
-    )
-  })
+  let (_, e, sup) = super::write_announce_filtered(
+    &r,
+    &mut buf,
+    super::ResponseOptions::default(),
+    |rt, _| {
+      matches!(
+        rt,
+        crate::wire::ResourceType::A | crate::wire::ResourceType::Aaaa
+      )
+    },
+  )
   .unwrap();
+  assert_eq!(sup, 1);
   assert!(
     e.ptr && e.srv && e.txt && e.a.is_empty() && e.aaaa.is_empty(),
     "host suppressed: only instance records emitted"
   );
 
   // Suppress only SRV → PTR + TXT + A emitted, SRV NOT (per-record case).
-  let (_, e) = super::write_announce_filtered(&r, &mut buf, |rt, _| {
-    matches!(rt, crate::wire::ResourceType::Srv)
-  })
+  let (_, e, sup) = super::write_announce_filtered(
+    &r,
+    &mut buf,
+    super::ResponseOptions::default(),
+    |rt, _| matches!(rt, crate::wire::ResourceType::Srv),
+  )
   .unwrap();
+  assert_eq!(sup, 1);
   assert!(
     e.ptr && !e.srv && e.txt && e.a == [core::net::Ipv4Addr::new(192, 168, 1, 1)],
     "SRV suppressed: PTR/TXT/A emitted, SRV not"
   );
 
-  // Suppress everything → nothing emitted (a header-only response).
-  let (_, e) = super::write_announce_filtered(&r, &mut buf, |_, _| true).unwrap();
+  // Suppress everything (without absent-type requirement) → nothing emitted.
+  let (_, e, sup) =
+    super::write_announce_filtered(&r, &mut buf, super::ResponseOptions::default(), |_, _| true)
+      .unwrap();
+  assert_eq!(sup, 4);
   assert!(
-    e.is_empty(),
-    "all suppressed: nothing emitted (header-only)"
+    e.is_empty() && !e.has_wire_records(),
+    "all suppressed without absent-type query: nothing emitted (header-only)"
   );
+
+  // Suppress all positive records WITH require_instance_nsec=true → lone NSEC emitted.
+  let (n_nsec, e, sup) = super::write_announce_filtered(
+    &r,
+    &mut buf,
+    super::ResponseOptions {
+      require_instance_nsec: true,
+      positives_requested: false,
+    },
+    |rt, _| rt != crate::wire::ResourceType::Nsec,
+  )
+  .unwrap();
+  assert_eq!(sup, 4);
+  assert!(e.is_empty(), "no positive withdrawable record emitted");
+  assert!(e.nsec && e.has_wire_records(), "lone NSEC must be emitted");
+  let msg = crate::wire::MessageReader::try_parse(&buf[..n_nsec]).unwrap();
+  assert_eq!(msg.header().answer_count(), 0);
+  assert_eq!(msg.header().additional_count(), 1);
+  assert_eq!(
+    msg.additional().next().unwrap().rtype(),
+    crate::wire::ResourceType::Nsec
+  );
+
+  // Suppress all positive records AND the NSEC itself → nothing emitted.
+  let (_, e, sup) = super::write_announce_filtered(
+    &r,
+    &mut buf,
+    super::ResponseOptions {
+      require_instance_nsec: true,
+      positives_requested: false,
+    },
+    |_, _| true,
+  )
+  .unwrap();
+  assert_eq!(sup, 5);
+  assert!(!e.has_wire_records(), "NSEC KAS suppresses standalone NSEC");
+
+  // Tight buffer fallback: absent-type-only query with large TXT rolls back
+  // positives and emits the required lone NSEC when positives overflow `buf`.
+  let mut big_txt = r.clone();
+  big_txt.add_txt_segment(std::vec![b'x'; 200]);
+  let mut tight = [0u8; 96];
+  let (n_tight, e_tight, sup_tight) = super::write_announce_filtered(
+    &big_txt,
+    &mut tight,
+    super::ResponseOptions {
+      require_instance_nsec: true,
+      positives_requested: false,
+    },
+    |_, _| false,
+  )
+  .unwrap();
+  assert_eq!(sup_tight, 0);
+  assert!(e_tight.is_empty() && e_tight.nsec());
+  let tight_msg = crate::wire::MessageReader::try_parse(&tight[..n_tight]).unwrap();
+  assert_eq!(tight_msg.header().answer_count(), 0);
+  assert_eq!(tight_msg.header().additional_count(), 1);
+
+  // Too small even for lone NSEC → BufferTooSmall.
+  let mut tiny = [0u8; 20];
+  assert!(matches!(
+    super::write_announce_filtered(
+      &r,
+      &mut tiny,
+      super::ResponseOptions {
+        require_instance_nsec: true,
+        positives_requested: false,
+      },
+      |rt, _| rt != crate::wire::ResourceType::Nsec,
+    ),
+    Err(crate::error::EncodeError::BufferTooSmall(_))
+  ));
 }
 
 #[test]
@@ -362,7 +450,11 @@ fn write_announce_filtered_emits_instance_nsec_only() {
   recs.add_aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
 
   let mut buf = [0u8; 1500];
-  let (n, _emitted) = super::write_announce_filtered(&recs, &mut buf, |_, _| false).unwrap();
+  let (n, _emitted, _) =
+    super::write_announce_filtered(&recs, &mut buf, super::ResponseOptions::default(), |_, _| {
+      false
+    })
+    .unwrap();
   let msg = MessageReader::try_parse(&buf[..n]).unwrap();
   assert_eq!(msg.header().additional_count(), 1, "instance NSEC only");
 
@@ -824,9 +916,14 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
 fn write_announce_filtered_propagates_encode_error_at_every_boundary() {
   let recs = dual_stack_records();
   let mut big = [0u8; 1500];
-  let (n_full, _e) = super::write_announce_filtered(&recs, &mut big, |_, _| false).unwrap();
+  let (n_full, _e, _) =
+    super::write_announce_filtered(&recs, &mut big, super::ResponseOptions::default(), |_, _| {
+      false
+    })
+    .unwrap();
   assert_truncation_safe_at_every_boundary(n_full, |buf| {
-    super::write_announce_filtered(&recs, buf, |_, _| false).map(|(n, _)| n)
+    super::write_announce_filtered(&recs, buf, super::ResponseOptions::default(), |_, _| false)
+      .map(|(n, _, _)| n)
   });
 }
 
@@ -858,10 +955,15 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
   // Suppress nothing, but record what each candidate was offered as.
   let mut offered: std::vec::Vec<(ResourceType, std::vec::Vec<u8>)> = std::vec::Vec::new();
   let mut buf = [0u8; 1500];
-  let (n, _) = super::write_announce_filtered(&recs, &mut buf, |rtype, rdata| {
-    offered.push((rtype, rdata.to_vec()));
-    false
-  })
+  let (n, _, _) = super::write_announce_filtered(
+    &recs,
+    &mut buf,
+    super::ResponseOptions::default(),
+    |rtype, rdata| {
+      offered.push((rtype, rdata.to_vec()));
+      false
+    },
+  )
   .unwrap();
   assert!(
     offered
@@ -869,10 +971,16 @@ fn the_kas_filter_offers_the_bytes_the_identity_decoder_yields() {
       .any(|(rtype, _)| *rtype == ResourceType::Ptr),
     "precondition: the PTR candidate really is KAS-filtered"
   );
+  assert!(
+    offered
+      .iter()
+      .any(|(rtype, _)| *rtype == ResourceType::Nsec),
+    "precondition: the NSEC candidate really is KAS-filtered"
+  );
 
   let msg = MessageReader::try_parse(buf.get(..n).unwrap()).unwrap();
   let mut checked = 0usize;
-  for rr in msg.answers() {
+  for rr in msg.answers().chain(msg.additional()) {
     let identity = crate::wire::canonical_rdata_folded(&rr).unwrap();
     assert!(
       offered
@@ -938,10 +1046,26 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
   let (announce, _) = super::write_announce(&recs, &mut buf).unwrap();
   let announce = buf[..announce].to_vec();
   let mut buf = [0u8; 1500];
-  let (filtered, _) = super::write_announce_filtered(&recs, &mut buf, |_, _| false).unwrap();
+  let (filtered, _, _) =
+    super::write_announce_filtered(&recs, &mut buf, super::ResponseOptions::default(), |_, _| {
+      false
+    })
+    .unwrap();
   let filtered = buf[..filtered].to_vec();
+  let mut lone_buf = [0u8; 1500];
+  let (lone_nsec, _, _) = super::write_announce_filtered(
+    &recs,
+    &mut lone_buf,
+    super::ResponseOptions {
+      require_instance_nsec: true,
+      positives_requested: false,
+    },
+    |rt, _| rt != ResourceType::Nsec,
+  )
+  .unwrap();
+  let lone_nsec = lone_buf[..lone_nsec].to_vec();
 
-  for pkt in [&announce, &filtered] {
+  for pkt in [&announce, &filtered, &lone_nsec] {
     let msg = MessageReader::try_parse(pkt).unwrap();
     let mut seen = 0usize;
     let sections: [(RecordSection, std::vec::Vec<_>); 3] = [
@@ -1139,7 +1263,11 @@ fn announce_bytes(records: &crate::records::ServiceRecords) -> std::vec::Vec<u8>
 /// `push_service_nsec` through its own call site.
 fn filtered_bytes(records: &crate::records::ServiceRecords) -> std::vec::Vec<u8> {
   let mut buf = std::vec![0u8; 1500];
-  let (n, _) = super::write_announce_filtered(records, &mut buf, |_, _| false).unwrap();
+  let (n, _, _) =
+    super::write_announce_filtered(records, &mut buf, super::ResponseOptions::default(), |_, _| {
+      false
+    })
+    .unwrap();
   buf.truncate(n);
   buf
 }

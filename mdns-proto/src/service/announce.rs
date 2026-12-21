@@ -536,9 +536,10 @@ where
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),
             );
-            if instance.is_empty() {
-              // §7.1 trimmed every instance record: the old name put nothing in
-              // any peer cache, so it has nothing to withdraw.
+            if !instance.has_wire_records() {
+              // §7.1 trimmed every instance record and no instance NSEC went
+              // out: the old name put nothing on the wire, so it has nothing to
+              // withdraw or screen in relinquished history.
               return;
             }
             // The old name's exposure is per family for the same reason the

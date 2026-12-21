@@ -364,16 +364,30 @@ pub(crate) fn write_probe(records: &ServiceRecords, out: &mut [u8]) -> Result<us
 /// why that answer must be REPORTED rather than assumed: exposure tracking asks
 /// "did this record reach the wire", and a rolled-back record did not. See
 /// [`EmittedRecords::nsec`].
+fn push_service_nsec_required<const COMP_N: usize>(
+  b: &mut MessageBuilder<'_, COMP_N>,
+  records: &ServiceRecords,
+) -> Result<(), EncodeError> {
+  let (types, len) = instance_rrset_types_array(records);
+  let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+  b.push_nsec_additional(records.instance(), records.ttl_secs(), types, true)
+}
+
 fn push_service_nsec<const COMP_N: usize>(
   b: &mut MessageBuilder<'_, COMP_N>,
   records: &ServiceRecords,
 ) -> bool {
+  b.try_with_checkpoint(|scope| push_service_nsec_required(scope, records))
+    .is_ok()
+}
+
+/// Returns `true` when `records` publishes an RRset of `rtype` directly at
+/// `records.instance()`. Shares [`instance_rrset_types_array`] with
+/// [`push_service_nsec`] so the absent-type query check and the emitted NSEC
+/// bitmap can never disagree.
+pub(crate) fn instance_publishes_type(records: &ServiceRecords, rtype: ResourceType) -> bool {
   let (types, len) = instance_rrset_types_array(records);
-  let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
-  b.try_with_checkpoint(|scope| {
-    scope.push_nsec_additional(records.instance(), records.ttl_secs(), types, true)
-  })
-  .is_ok()
+  types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES).contains(&rtype)
 }
 
 /// The types a service instance name owns IN ITS OWN RIGHT: `{SRV, TXT}`
@@ -539,6 +553,18 @@ fn nsec_identity(records: &ServiceRecords, types: &[ResourceType]) -> std::vec::
     out.extend_from_slice(bm_buf.get(..n).unwrap_or(&[]));
   }
   out
+}
+
+/// Writes [`emitted_nsec_identity`] into `out` without allocating a fresh
+/// buffer.
+fn write_emitted_nsec_identity(records: &ServiceRecords, out: &mut std::vec::Vec<u8>) {
+  let (types, len) = instance_rrset_types_array(records);
+  let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+  super::proposal::write_canonical_wire_name(records.instance().as_str(), out);
+  let mut bm_buf = [0u8; 64];
+  if let Ok(n) = crate::wire::TypeBitmap::encode_into(types, &mut bm_buf) {
+    out.extend_from_slice(bm_buf.get(..n).unwrap_or(&[]));
+  }
 }
 
 /// The instance-NSEC rdata THIS ENCODER PUTS ON THE WIRE for `records` — the one
@@ -1286,14 +1312,14 @@ pub(crate) struct EmittedRecords {
 }
 
 impl EmittedRecords {
-  /// True when nothing positive-TTL reached the wire (every record was §7.1
-  /// suppressed → a header-only response): the caller must not send it and
-  /// latches no goodbye ownership.
+  /// True when nothing positive-TTL reached the wire (every withdrawable record
+  /// was §7.1 suppressed).
   ///
-  /// [`Self::nsec`] is NOT a term here, and cannot be: the NSEC is an
-  /// Additional-section hint that only ever rides a message some positive answer
-  /// already survived into, so it can never be the sole emitted record. Counting
-  /// it would make this predicate — which is the SEND decision — circular.
+  /// [`Self::nsec`] is deliberately excluded: an NSEC is not a withdrawable
+  /// positive record (a §10.1 goodbye emits no NSEC), so withdrawal scheduling
+  /// keys on this predicate. For deciding whether a response carries ANY wire
+  /// record (including a standalone §6.1 negative NSEC), use
+  /// [`Self::has_wire_records`].
   pub fn is_empty(&self) -> bool {
     !self.ptr
       && !self.srv
@@ -1303,8 +1329,15 @@ impl EmittedRecords {
       && self.aaaa.is_empty()
   }
 
+  /// True when at least one record reached the wire — either a positive record
+  /// or the RFC 6762 §6.1 instance NSEC.
+  pub(crate) fn has_wire_records(&self) -> bool {
+    !self.is_empty() || self.nsec
+  }
+
   /// True when this send put a record the INSTANCE NAME uniquely owns on the
-  /// wire — the SRV or the TXT (RFC 6763 §4).
+  /// wire — the SRV, the TXT, or the cache-flushed §6.1 instance NSEC
+  /// (RFC 6763 §4, RFC 6762 §6.1).
   ///
   /// This is what "this generation has claimed the name" means, and it is a
   /// narrower fact than "something was emitted". The PTRs are the difference:
@@ -1322,7 +1355,7 @@ impl EmittedRecords {
   /// withdrawn whether or not it claimed anything. See
   /// `Service::generation_advertised`.
   pub(crate) const fn claims_instance_name(&self) -> bool {
-    self.srv || self.txt
+    self.srv || self.txt || self.nsec
   }
 
   /// Construct from an explicit record set (used by callers in other modules
@@ -1473,141 +1506,246 @@ impl EmittedRecords {
   }
 }
 
-/// Write an announcement, suppressing records matching fresh KAS hints.
-///
-/// `hint_matches(rtype, rdata)` is called for each candidate record; return
-/// `true` to suppress that record from the outgoing message. Returns the encoded
-/// length and which owner groups were actually emitted — KAS may
-/// suppress any subset, including all of them (a header-only response).
-pub(crate) fn write_announce_filtered<F>(
+/// Controls negative-answer requirements for [`write_announce_filtered`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ResponseOptions {
+  /// At least one multicast question in this response cycle queried
+  /// `records.instance()` for an absent RRtype (not published at the instance
+  /// name, and neither `ANY` nor `NSEC`), so RFC 6762 §6.1 requires asserting
+  /// nonexistence via an instance NSEC even when §7.1 KAS suppresses every
+  /// positive record.
+  pub(crate) require_instance_nsec: bool,
+  /// Whether at least one multicast question in this cycle asked for something
+  /// other than an absent RRtype at `records.instance()` (e.g. PTR, SRV, TXT,
+  /// host A/AAAA, ANY, or NSEC). When `false` and `require_instance_nsec` is
+  /// `true`, a tight buffer that cannot fit both supplementary positives and
+  /// the required NSEC falls back to encoding the required NSEC alone.
+  pub(crate) positives_requested: bool,
+}
+
+fn write_lone_service_nsec(
   records: &ServiceRecords,
   out: &mut [u8],
-  mut hint_matches: F,
-) -> Result<(usize, EmittedRecords), EncodeError>
-where
-  F: FnMut(ResourceType, &[u8]) -> bool,
-{
+) -> Result<(usize, EmittedRecords), EncodeError> {
   let header = crate::wire::Header::new().with_flags(
     crate::wire::Flags::new()
       .with_response(true)
       .with_authoritative(true),
   );
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
-
-  let mut emitted = EmittedRecords::default();
-  let mut scratch: std::vec::Vec<u8> = std::vec::Vec::new();
-
-  // PTR — canonical: the target name in case-folded WIRE form (length-octet +
-  // label bytes …, root 0x00), which is what the one decoder yields for an
-  // inbound PTR under `RdataForm::FOLDED`. Dot-joined bytes with no length
-  // prefixes would not match the decoder, and are ambiguous besides: labels
-  // `["a.b"]` and `["a", "b"]` join to the same string.
-  {
-    scratch.clear();
-    super::proposal::write_canonical_wire_name(records.instance().as_str(), &mut scratch);
-    if !hint_matches(ResourceType::Ptr, &scratch) {
-      b.push_ptr_answer(
-        records.service_type(),
-        records.ttl_secs(),
-        records.instance(),
-      )?;
-      emitted.ptr = true;
-    }
-  }
-
-  // RFC 6763 §7.1 subtype PTRs: <sub>._sub.<type> → instance. Shared records,
-  // NOT KAS-filtered.
-  for sub in records.subtype_names() {
-    b.push_ptr_answer(sub, records.ttl_secs(), records.instance())?;
-    emitted.subtypes = EmittedSubtypes::All;
-  }
-
-  // SRV — canonical: priority (2 BE) + weight (2 BE) + port (2 BE) +
-  // wire-form target name (length-octet + label bytes, root 0x00 terminator).
-  // MUST use the same wire-form encoding the one decoder yields for an inbound
-  // SRV under `RdataForm::FOLDED`. Using dot-joined plain bytes here while the
-  // decoder uses wire-form means SRV KAS hints never match — the hashes diverge.
-  {
-    scratch.clear();
-    scratch.extend_from_slice(&records.priority().to_be_bytes());
-    scratch.extend_from_slice(&records.weight().to_be_bytes());
-    scratch.extend_from_slice(&records.port().to_be_bytes());
-    super::proposal::write_canonical_wire_name(records.host().as_str(), &mut scratch);
-    if !hint_matches(ResourceType::Srv, &scratch) {
-      // SRV — unique record: set cache-flush bit (RFC 6762 §10.2).
-      b.push_srv_answer(
-        records.instance(),
-        records.ttl_secs(),
-        records.priority(),
-        records.weight(),
-        records.port(),
-        records.host(),
-        true,
-      )?;
-      emitted.srv = true;
-    }
-  }
-
-  // TXT — canonical: length-prefixed segments verbatim (matches wire form,
-  // including the §6.1 single-empty-string form when there are no segments).
-  {
-    scratch.clear();
-    write_canonical_txt(records.txt_segments(), &mut scratch);
-    if !hint_matches(ResourceType::Txt, &scratch) {
-      // TXT — unique record: set cache-flush bit.
-      b.push_txt_answer(
-        records.instance(),
-        records.ttl_secs(),
-        records.txt_segments(),
-        true,
-      )?;
-      emitted.txt = true;
-    }
-  }
-
-  // A records (unique RRset — RFC 6762 §10.2): suppress ONLY when every A
-  // address in the RRset is covered by a known-answer hint; otherwise emit the
-  // complete A RRset with cache-flush set so partial suppression never causes
-  // peers to expire surviving addresses.
-  let a_addrs = records.a_addrs_slice();
-  if !a_addrs.is_empty() && !a_addrs.iter().all(|a| hint_matches(ResourceType::A, &a.octets())) {
-    for a in a_addrs {
-      b.push_a_answer(records.host(), records.ttl_secs(), *a, true)?;
-      emitted.a.push(*a);
-    }
-  }
-
-  // AAAA records (unique RRset — RFC 6762 §10.2): suppress ONLY when every
-  // AAAA address in the RRset is covered by a known-answer hint; otherwise emit
-  // the complete AAAA RRset with cache-flush set.
-  let aaaa_addrs = records.aaaa_addrs_slice();
-  if !aaaa_addrs.is_empty()
-    && !aaaa_addrs
-      .iter()
-      .all(|a| hint_matches(ResourceType::Aaaa, &a.octets()))
-  {
-    for a in aaaa_addrs {
-      b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
-      emitted.aaaa.push(*a);
-    }
-  }
-
-  // RFC 6762 §6.1 negative responses (Additional section). Only ride along when
-  // at least one positive answer survived §7.1 suppression: an all-suppressed
-  // response is header-only and the caller drops it (it keys the send decision on
-  // `emitted.is_empty()`), so a lone NSEC there would never reach the wire — and
-  // a querier that already holds every record we own does not need it.
-  //
-  // It is not a goodbye-able owned record, so it changes neither `is_empty` nor
-  // what a §10.1 goodbye withdraws — but it IS a record identity this endpoint
-  // put on its instance name, so it is reported, and reported only when the
-  // best-effort push actually kept it.
-  if !emitted.is_empty() {
-    emitted.nsec = push_service_nsec(&mut b, records);
-  }
-
+  push_service_nsec_required(&mut b, records)?;
   let n = b.finish()?;
-  Ok((n, emitted))
+  Ok((
+    n,
+    EmittedRecords {
+      nsec: true,
+      ..EmittedRecords::default()
+    },
+  ))
+}
+
+/// Write an announcement, suppressing records matching fresh KAS hints.
+///
+/// `hint_matches(rtype, rdata)` is called for each candidate record; return
+/// `true` to suppress that record from the outgoing message. Returns the encoded
+/// length, which records were actually emitted, and how many candidate records
+/// were suppressed by §7.1 known-answer hints.
+///
+/// When `options.require_instance_nsec` is `true`, an RFC 6762 §6.1 instance
+/// NSEC is still emitted (unless suppressed by a fresh NSEC known-answer hint)
+/// even if §7.1 KAS suppresses every positive record.
+pub(crate) fn write_announce_filtered<F>(
+  records: &ServiceRecords,
+  out: &mut [u8],
+  options: ResponseOptions,
+  mut hint_matches: F,
+) -> Result<(usize, EmittedRecords, u64), EncodeError>
+where
+  F: FnMut(ResourceType, &[u8]) -> bool,
+{
+  let mut scratch: std::vec::Vec<u8> = std::vec::Vec::new();
+  let mut kas_suppressed = 0u64;
+  let mut nsec_checked_not_suppressed = false;
+
+  let primary = (|| -> Result<(usize, EmittedRecords), EncodeError> {
+    let header = crate::wire::Header::new().with_flags(
+      crate::wire::Flags::new()
+        .with_response(true)
+        .with_authoritative(true),
+    );
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+    let mut emitted = EmittedRecords::default();
+
+    // PTR — canonical: the target name in case-folded WIRE form (length-octet +
+    // label bytes …, root 0x00), which is what the one decoder yields for an
+    // inbound PTR under `RdataForm::FOLDED`. Dot-joined bytes with no length
+    // prefixes would not match the decoder, and are ambiguous besides: labels
+    // `["a.b"]` and `["a", "b"]` join to the same string.
+    {
+      scratch.clear();
+      super::proposal::write_canonical_wire_name(records.instance().as_str(), &mut scratch);
+      if hint_matches(ResourceType::Ptr, &scratch) {
+        kas_suppressed = kas_suppressed.saturating_add(1);
+      } else {
+        b.push_ptr_answer(
+          records.service_type(),
+          records.ttl_secs(),
+          records.instance(),
+        )?;
+        emitted.ptr = true;
+      }
+    }
+
+    // RFC 6763 §7.1 subtype PTRs: <sub>._sub.<type> → instance. Shared records,
+    // NOT KAS-filtered.
+    for sub in records.subtype_names() {
+      b.push_ptr_answer(sub, records.ttl_secs(), records.instance())?;
+      emitted.subtypes = EmittedSubtypes::All;
+    }
+
+    // SRV — canonical: priority (2 BE) + weight (2 BE) + port (2 BE) +
+    // wire-form target name (length-octet + label bytes, root 0x00 terminator).
+    // MUST use the same wire-form encoding the one decoder yields for an inbound
+    // SRV under `RdataForm::FOLDED`. Using dot-joined plain bytes here while the
+    // decoder uses wire-form means SRV KAS hints never match — the hashes diverge.
+    {
+      scratch.clear();
+      scratch.extend_from_slice(&records.priority().to_be_bytes());
+      scratch.extend_from_slice(&records.weight().to_be_bytes());
+      scratch.extend_from_slice(&records.port().to_be_bytes());
+      super::proposal::write_canonical_wire_name(records.host().as_str(), &mut scratch);
+      if hint_matches(ResourceType::Srv, &scratch) {
+        kas_suppressed = kas_suppressed.saturating_add(1);
+      } else {
+        // SRV — unique record: set cache-flush bit (RFC 6762 §10.2).
+        b.push_srv_answer(
+          records.instance(),
+          records.ttl_secs(),
+          records.priority(),
+          records.weight(),
+          records.port(),
+          records.host(),
+          true,
+        )?;
+        emitted.srv = true;
+      }
+    }
+
+    // TXT — canonical: length-prefixed segments verbatim (matches wire form,
+    // including the §6.1 single-empty-string form when there are no segments).
+    {
+      scratch.clear();
+      write_canonical_txt(records.txt_segments(), &mut scratch);
+      if hint_matches(ResourceType::Txt, &scratch) {
+        kas_suppressed = kas_suppressed.saturating_add(1);
+      } else {
+        // TXT — unique record: set cache-flush bit.
+        b.push_txt_answer(
+          records.instance(),
+          records.ttl_secs(),
+          records.txt_segments(),
+          true,
+        )?;
+        emitted.txt = true;
+      }
+    }
+
+    // A records (unique RRset — RFC 6762 §10.2): suppress ONLY when every A
+    // address in the RRset is covered by a known-answer hint; otherwise emit the
+    // complete A RRset with cache-flush set so partial suppression never causes
+    // peers to expire surviving addresses.
+    let a_addrs = records.a_addrs_slice();
+    if !a_addrs.is_empty() {
+      if a_addrs
+        .iter()
+        .all(|a| hint_matches(ResourceType::A, &a.octets()))
+      {
+        kas_suppressed =
+          kas_suppressed.saturating_add(u64::try_from(a_addrs.len()).unwrap_or(u64::MAX));
+      } else {
+        for a in a_addrs {
+          b.push_a_answer(records.host(), records.ttl_secs(), *a, true)?;
+          emitted.a.push(*a);
+        }
+      }
+    }
+
+    // AAAA records (unique RRset — RFC 6762 §10.2): suppress ONLY when every
+    // AAAA address in the RRset is covered by a known-answer hint; otherwise emit
+    // the complete AAAA RRset with cache-flush set.
+    let aaaa_addrs = records.aaaa_addrs_slice();
+    if !aaaa_addrs.is_empty() {
+      if aaaa_addrs
+        .iter()
+        .all(|a| hint_matches(ResourceType::Aaaa, &a.octets()))
+      {
+        kas_suppressed =
+          kas_suppressed.saturating_add(u64::try_from(aaaa_addrs.len()).unwrap_or(u64::MAX));
+      } else {
+        for a in aaaa_addrs {
+          b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
+          emitted.aaaa.push(*a);
+        }
+      }
+    }
+
+    // RFC 6762 §6.1 negative responses (Additional section). Ride along when
+    // any positive answer survived §7.1 suppression, OR standalone when an
+    // absent-type query at `records.instance()` requires a negative answer
+    // (`options.require_instance_nsec`), unless a fresh §7.1 NSEC known-answer
+    // hint already suppresses it.
+    if !emitted.is_empty() || options.require_instance_nsec {
+      scratch.clear();
+      write_emitted_nsec_identity(records, &mut scratch);
+      if hint_matches(ResourceType::Nsec, &scratch) {
+        kas_suppressed = kas_suppressed.saturating_add(1);
+      } else if emitted.is_empty() {
+        nsec_checked_not_suppressed = true;
+        push_service_nsec_required(&mut b, records)?;
+        emitted.nsec = true;
+      } else if push_service_nsec(&mut b, records) {
+        emitted.nsec = true;
+      } else if options.require_instance_nsec && !options.positives_requested {
+        nsec_checked_not_suppressed = true;
+        // Every question in this cycle asked `records.instance()` for an absent
+        // type, and the supplementary positives filled `out` before the
+        // required NSEC could fit. Signal the fallback below to roll back those
+        // positives and emit the required NSEC alone.
+        return Err(EncodeError::BufferTooSmall(
+          crate::error::BufferTooSmallDetail::new(out.len().saturating_add(1), out.len()),
+        ));
+      }
+    }
+
+    let n = b.finish()?;
+    Ok((n, emitted))
+  })();
+
+  match primary {
+    Ok((n, emitted)) => Ok((n, emitted, kas_suppressed)),
+    Err(EncodeError::BufferTooSmall(_))
+      if options.require_instance_nsec && !options.positives_requested =>
+    {
+      if !nsec_checked_not_suppressed {
+        scratch.clear();
+        write_emitted_nsec_identity(records, &mut scratch);
+        if hint_matches(ResourceType::Nsec, &scratch) {
+          let header = crate::wire::Header::new().with_flags(
+            crate::wire::Flags::new()
+              .with_response(true)
+              .with_authoritative(true),
+          );
+          let b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+            MessageBuilder::try_new(out, header)?;
+          let n = b.finish()?;
+          return Ok((n, EmittedRecords::default(), kas_suppressed.saturating_add(1)));
+        }
+      }
+      let (n, emitted) = write_lone_service_nsec(records, out)?;
+      Ok((n, emitted, kas_suppressed))
+    }
+    Err(e) => Err(e),
+  }
 }
 
 /// Multicast destination for outgoing service traffic (IPv4 group + port 5353).

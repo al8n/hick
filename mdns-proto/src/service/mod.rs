@@ -824,6 +824,22 @@ cfg_heap! {
   /// could silence a service-type enumeration whose known answer had already
   /// lapsed — leaving the querier with no answer at all, from us or from anyone.
   meta_known_answered: Option<I>,
+  /// Whether any multicast question accumulated for the armed
+  /// `response_deadline` queried `records.instance()` for an absent RRtype
+  /// (requiring an RFC 6762 §6.1 instance NSEC even if §7.1 KAS suppresses
+  /// every positive record).
+  response_needs_nsec: bool,
+  /// Whether any multicast question accumulated for the armed
+  /// `response_deadline` asked for something other than an absent RRtype at
+  /// `records.instance()`.
+  response_positives_requested: bool,
+  /// Latched value of `response_needs_nsec` for the `PendingTransmitKind::Response`
+  /// already queued in `pending_transmits`, kept separate so a new response
+  /// window armed before `poll_transmit` runs is not clobbered.
+  pending_response_needs_nsec: bool,
+  /// Latched value of `response_positives_requested` for the queued
+  /// `PendingTransmitKind::Response`.
+  pending_response_positives_requested: bool,
   /// Test-only: silence [`Service::assert_no_live_commit_token`] so a test can
   /// drive the entry points the way a NON-COMPLIANT driver would and pin what
   /// the release-mode backstops actually do. Those backstops only exist for a
@@ -943,6 +959,10 @@ where
       meta_response_deadline: None,
       meta_questioner_srcs: std::vec::Vec::new(),
       meta_known_answered: None,
+      response_needs_nsec: false,
+      response_positives_requested: false,
+      pending_response_needs_nsec: false,
+      pending_response_positives_requested: false,
       #[cfg(test)]
       contract_assertions_off: false,
     }
@@ -1471,6 +1491,10 @@ where
     self.meta_response_deadline = None;
     self.meta_questioner_srcs.clear();
     self.meta_known_answered = None;
+    self.response_needs_nsec = false;
+    self.response_positives_requested = false;
+    self.pending_response_needs_nsec = false;
+    self.pending_response_positives_requested = false;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -2024,6 +2048,20 @@ where
           Some(existing) if existing <= new_rd => existing,
           _ => new_rd,
         });
+        // RFC 6762 §6.1: track whether this response cycle owes a negative NSEC
+        // for an absent RRtype at our exclusively-owned instance name (excluding
+        // `ANY` and `NSEC` per §6.1(a)).
+        let is_absent_instance_q = crate::endpoint::names_match(self.records.instance(), &qname)
+          && !matches!(
+            qtype,
+            crate::wire::ResourceType::Any | crate::wire::ResourceType::Nsec
+          )
+          && !respond::instance_publishes_type(&self.records, qtype);
+        if is_absent_instance_q {
+          self.response_needs_nsec = true;
+        } else {
+          self.response_positives_requested = true;
+        }
         // record the questioner's source so KAS hints from this same
         // source can be accepted in the current response cycle (bounded).
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
@@ -2765,6 +2803,9 @@ where
     // preserves both transmits — the old single-slot design would silently drop
     // the lifecycle transmit by overwriting it with Response (fix).
     if response_fired {
+      self.pending_response_needs_nsec |= core::mem::take(&mut self.response_needs_nsec);
+      self.pending_response_positives_requested |=
+        core::mem::take(&mut self.response_positives_requested);
       self.push_pending(PendingTransmitKind::Response);
     }
     let _ = lifecycle_fired; // used for clarity
@@ -3097,8 +3138,12 @@ where
         // path where peer B's hint suppresses peer A's answer.
         let single_questioner = self.questioner_srcs.len() <= 1;
         let hints = self.kas_hints;
-        let (encoded, emitted) =
-          respond::write_announce_filtered(&self.records, buf, |rtype, rdata| {
+        let options = respond::ResponseOptions {
+          require_instance_nsec: self.pending_response_needs_nsec,
+          positives_requested: self.pending_response_positives_requested,
+        };
+        let (encoded, emitted, suppressed) =
+          respond::write_announce_filtered(&self.records, buf, options, |rtype, rdata| {
             if !single_questioner {
               return false;
             }
@@ -3137,19 +3182,10 @@ where
           })?;
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         {
-          kas_suppressed = u64::from(!emitted.ptr())
-            .saturating_add(u64::from(!emitted.srv()))
-            .saturating_add(u64::from(!emitted.txt()));
-          if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
-            kas_suppressed = kas_suppressed
-              .saturating_add(u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX));
-          }
-          if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
-            kas_suppressed = kas_suppressed.saturating_add(
-              u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
-            );
-          }
+          kas_suppressed = suppressed;
         }
+        #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
+        let _ = suppressed;
         resp_emitted = emitted;
         debug!(
           target: "mdns_proto::service",
@@ -3186,13 +3222,16 @@ where
         )))
       }
       Some(PendingTransmitKind::Response) => {
-        // KAS state is per-response-cycle — clear the hint ring
-        // and questioner set now that this Response consumed it.
+        // KAS state is per-response-cycle — clear the hint ring, questioner
+        // set, and latched negative-response requirements now that this
+        // Response consumed them.
         self.kas_hints = [None; KAS_RING_SIZE];
         self.questioner_srcs.clear();
-        // §7.1: if KAS suppressed EVERY record the response is header-only —
-        // do not put an empty response on the wire, and latch nothing (a
-        // header-only datagram advertises nothing to withdraw).
+        self.pending_response_needs_nsec = false;
+        self.pending_response_positives_requested = false;
+        // §7.1: if KAS suppressed EVERY record (and no §6.1 negative NSEC was
+        // emitted) the response is header-only — do not put an empty response
+        // on the wire, and latch nothing.
         //
         // Full suppression: no datagram leaves the host, so there is no
         // delivery to wait for. Count answers_suppressed_kas immediately at
@@ -3201,7 +3240,7 @@ where
         // poll_transmit that is NOT deferred to note_transmit_outcome, because
         // Ok(None) means no datagram (and thus no AwaitingConfirm token) is
         // ever produced.
-        if resp_emitted.is_empty() {
+        if !resp_emitted.has_wire_records() {
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           if let Some(s) = self.stat() {
             let suppressed = kas_suppressed;
