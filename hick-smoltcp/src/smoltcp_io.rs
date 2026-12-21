@@ -34,7 +34,7 @@ fn recv_from(socket: &mut udp::Socket<'_>, buf: &mut [u8]) -> Option<RecvMeta> {
         src: meta.endpoint.into(),
         local: meta.local_address.map(Into::into),
         // smoltcp's `udp::Socket` UDP metadata (`UdpMetadata`) exposes no received
-        // hop-limit — verified against 0.14.0 (only `endpoint` / `local_address` /
+        // hop-limit — verified against 0.13.1 (only `endpoint` / `local_address` /
         // `meta`) — so this is diagnostic-only `None`; the engine's §11 RECEIVE
         // gate (`hick_onlink::admits_ingress`) does not take a hop-limit input at
         // all. It decides on destination and source alone: the mDNS group is

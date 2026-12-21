@@ -2,7 +2,7 @@ use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use smoltcp::{
   iface::{Config, Interface, SocketSet},
-  phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+  phy::{Device, DeviceCapabilities, Loopback, Medium, RxToken, TxToken},
   socket::udp,
   time::Instant as RawInstant,
   wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Packet},
@@ -49,68 +49,6 @@ impl Device for CapturingDevice {
     let mut caps = DeviceCapabilities::default();
     caps.medium = Medium::Ip;
     caps.max_transmission_unit = 1500;
-    caps
-  }
-}
-
-struct LoopbackRxToken(alloc::vec::Vec<u8>);
-impl RxToken for LoopbackRxToken {
-  fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-    f(&self.0)
-  }
-}
-
-struct LoopbackTxToken<'a> {
-  queue: &'a mut alloc::collections::VecDeque<alloc::vec::Vec<u8>>,
-}
-impl TxToken for LoopbackTxToken<'_> {
-  fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-    let mut buf = alloc::vec![0u8; len];
-    let r = f(&mut buf);
-    self.queue.push_back(buf);
-    r
-  }
-}
-
-/// Minimal in-memory L3 loopback `Device` so tests do not need `smoltcp/alloc`.
-struct TestLoopback {
-  medium: Medium,
-  queue: alloc::collections::VecDeque<alloc::vec::Vec<u8>>,
-}
-
-impl TestLoopback {
-  fn new(medium: Medium) -> Self {
-    Self {
-      medium,
-      queue: alloc::collections::VecDeque::new(),
-    }
-  }
-}
-
-impl Device for TestLoopback {
-  type RxToken<'a> = LoopbackRxToken;
-  type TxToken<'a> = LoopbackTxToken<'a>;
-
-  fn receive(&mut self, _t: RawInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-    let frame = self.queue.pop_front()?;
-    Some((
-      LoopbackRxToken(frame),
-      LoopbackTxToken {
-        queue: &mut self.queue,
-      },
-    ))
-  }
-
-  fn transmit(&mut self, _t: RawInstant) -> Option<Self::TxToken<'_>> {
-    Some(LoopbackTxToken {
-      queue: &mut self.queue,
-    })
-  }
-
-  fn capabilities(&self) -> DeviceCapabilities {
-    let mut caps = DeviceCapabilities::default();
-    caps.medium = self.medium;
-    caps.max_transmission_unit = 65535;
     caps
   }
 }
@@ -202,7 +140,7 @@ fn loopback_udpio_roundtrip() {
   let dst = SocketAddr::new(IpAddr::V4(own_v4), PORT);
 
   // Pure-L3 loopback (no Ethernet/ARP) so a self-addressed datagram loops.
-  let mut device = TestLoopback::new(Medium::Ip);
+  let mut device = Loopback::new(Medium::Ip);
   let config = Config::new(HardwareAddress::Ip);
   let mut iface = Interface::new(config, &mut device, RawInstant::ZERO);
   iface.update_ip_addrs(|addrs| {
@@ -321,7 +259,7 @@ fn oversized_received_datagram_yields_a_drop_marker_not_a_loop() {
   const PORT: u16 = 5353;
   let own = Ipv4Addr::new(127, 0, 0, 1);
   let dst = SocketAddr::new(IpAddr::V4(own), PORT);
-  let mut device = TestLoopback::new(Medium::Ip);
+  let mut device = Loopback::new(Medium::Ip);
   let config = Config::new(HardwareAddress::Ip);
   let mut iface = Interface::new(config, &mut device, RawInstant::ZERO);
   iface.update_ip_addrs(|addrs| {
@@ -380,7 +318,7 @@ fn try_recv_round_robins_handles_so_one_backlog_cannot_starve_the_other() {
   // family), avoiding a v6 loopback setup.
   let addr_a = Ipv4Addr::new(127, 0, 0, 1);
   let addr_b = Ipv4Addr::new(127, 0, 0, 2);
-  let mut device = TestLoopback::new(Medium::Ip);
+  let mut device = Loopback::new(Medium::Ip);
   let config = Config::new(HardwareAddress::Ip);
   let mut iface = Interface::new(config, &mut device, RawInstant::ZERO);
   iface.update_ip_addrs(|addrs| {

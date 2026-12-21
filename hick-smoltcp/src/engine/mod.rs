@@ -1668,25 +1668,12 @@ where
   /// `Engine` with a `UdpIo` that aggregates more than one physical interface
   /// admits cross-interface unicast here, silently.
   pub fn set_local_addrs(&mut self, addrs: &[IpCidr]) {
-    self.set_local_ip_addrs(
+    self.local_addrs.clear();
+    self.local_addrs.extend(
       addrs
         .iter()
         .map(|cidr| (IpAddr::from(cidr.address()), cidr.prefix_len())),
     );
-  }
-
-  /// Tell the RFC 6762 §11 ingress gate which `(address, prefix_len)` pairs
-  /// this device HOLDS, using standard [`IpAddr`] values rather than a
-  /// `smoltcp`-versioned [`IpCidr`].
-  ///
-  /// Semantics are identical to [`Self::set_local_addrs`]: each pair is an
-  /// assigned interface address and its prefix length (not a masked network).
-  /// Transports whose own `smoltcp` major version can differ from
-  /// `hick-smoltcp`'s (such as `hick-embassy` over `embassy-net`) use this
-  /// method to avoid coupling their public API to a single `smoltcp` release.
-  pub fn set_local_ip_addrs(&mut self, addrs: impl IntoIterator<Item = (IpAddr, u8)>) {
-    self.local_addrs.clear();
-    self.local_addrs.extend(addrs);
   }
 
   /// Register a service. The state machine is owned by the ENDPOINT and driven
