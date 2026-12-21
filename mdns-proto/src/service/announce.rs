@@ -762,6 +762,9 @@ where
       if !was_defense && defense.due > now {
         return;
       }
+      if was_defense && !(s4 || s6) {
+        defense.prefer_v6 = !defense.prefer_v6;
+      }
       (s4 || s6, *defense)
     };
     let [d4, d6] = delivered_on;
@@ -846,6 +849,9 @@ where
       if defense.is_empty() {
         self.pending_probe_defense = None;
         return;
+      }
+      if was_defense {
+        defense.prefer_v6 = !defense.prefer_v6;
       }
       defense.until
     };

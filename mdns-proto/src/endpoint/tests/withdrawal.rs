@@ -9985,3 +9985,597 @@ fn newly_registered_sibling_inherits_shared_host_rescue_spacing_even_after_retir
   );
 }
 
+/// Regression: IPv6 probe defenses, RFC 6762 §6 250 ms probe-defense deferral,
+/// transient-failure cross-family fairness (`prefer_v6`), `NoSocket` cleanup,
+/// and sibling host A/AAAA multicast clearing of pending host probe defenses.
+#[test]
+fn probe_defense_ipv6_spacing_failure_fairness_and_sibling_clear() {
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("DefOne._ipp._tcp.local.").unwrap();
+  let inst2 = Name::try_from_str("DefTwo._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("def-host.local.").unwrap();
+  let rival = Name::try_from_str("rival.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 5, 10);
+  let ip6 = Ipv6Addr::new(0xfd00, 0, 5, 0, 0, 0, 0, 10);
+
+  let mut recs1 = ServiceRecords::new(stype.clone(), inst1.clone(), host.clone(), 631, 120);
+  recs1.add_a(ip4);
+  recs1.add_aaaa(ip6);
+  let mut recs2 = ServiceRecords::new(stype, inst2, host.clone(), 632, 120);
+  recs2.add_a(ip4);
+  recs2.add_aaaa(ip6);
+
+  let h1 = e.try_register_service(ServiceSpec::new(recs1), now).unwrap();
+  let h2 = e.try_register_service(ServiceSpec::new(recs2), now).unwrap();
+
+  let mut buf = std::vec![0u8; 4096];
+  for h in [h1, h2] {
+    let mut th = now;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      th = e.poll_service_timeout(h).unwrap_or(th).max(th);
+      e.handle_service_timeout(h, th).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, th, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          th,
+          FamilyAttempt::Accepted { at: th },
+          FamilyAttempt::Accepted { at: th },
+        );
+      }
+    }
+    now = now.max(th);
+  }
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  let build_inst_probe = |owner: &Name| -> std::vec::Vec<u8> {
+    let mut pbuf = [0u8; 512];
+    let mut pb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pbuf, Header::new()).unwrap();
+    pb.push_question(owner, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    pb.push_srv_authority(owner, 120, 0, 0, 9999, &rival)
+      .unwrap();
+    let plen = pb.finish().unwrap();
+    pbuf[..plen].to_vec()
+  };
+  let build_host_probe = |owner: &Name| -> std::vec::Vec<u8> {
+    let mut pbuf = [0u8; 512];
+    let mut pb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pbuf, Header::new()).unwrap();
+    pb.push_question(owner, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    pb.push_a_authority(owner, 120, Ipv4Addr::new(10, 0, 5, 99))
+      .unwrap();
+    let plen = pb.finish().unwrap();
+    pbuf[..plen].to_vec()
+  };
+
+  // Part A: IPv6 probe defense + 250 ms probe-defense spacing floor on IPv6.
+  let inst_probe = build_inst_probe(&inst1);
+  for _ in e
+    .handle(
+      now,
+      Received::new(peer_src_v6, &inst_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  let tx_v6 = e
+    .poll_service_transmit(h1, now, &mut buf)
+    .unwrap()
+    .expect("IPv6 probe defense must emit immediately");
+  assert_eq!(tx_v6.target_families(), [false, true]);
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    now,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::Accepted { at: now },
+  );
+
+  let t100 = now
+    .checked_add_duration(core::time::Duration::from_millis(100))
+    .unwrap();
+  let t250 = now
+    .checked_add_duration(core::time::Duration::from_millis(250))
+    .unwrap();
+  for _ in e
+    .handle(
+      t100,
+      Received::new(peer_src_v6, &inst_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  assert_eq!(e.poll_service_timeout(h1), Some(t250));
+  assert!(
+    e.poll_service_transmit(h1, t100, &mut buf)
+      .unwrap()
+      .is_none()
+  );
+  // Confirm NoSocket on V6 clears pending IPv6 probe defense cleanly.
+  assert!(
+    e.poll_service_transmit(h1, t250, &mut buf)
+      .unwrap()
+      .is_some()
+  );
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t250,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    e.poll_service_transmit(h1, t250, &mut buf)
+      .unwrap()
+      .is_none()
+  );
+
+  // Part B: Asymmetric V4 (instance) vs V6 (host) probe defenses: a transient
+  // failure on V4 must rotate to V6 on retry instead of starving V6.
+  let t_b = t250
+    .checked_add_duration(core::time::Duration::from_secs(1))
+    .unwrap();
+  let host_probe = build_host_probe(&host);
+  for _ in e
+    .handle(
+      t_b,
+      Received::new(peer_src_v4, &inst_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  for _ in e
+    .handle(
+      t_b,
+      Received::new(peer_src_v6, &host_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  let tx_b1 = e
+    .poll_service_transmit(h1, t_b, &mut buf)
+    .unwrap()
+    .expect("V4 probe defense due");
+  assert_eq!(tx_b1.target_families(), [true, false]);
+  // V4 fails transiently -> retry at +50 ms rotates to V6!
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t_b,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::GateShut,
+  );
+  let t_b_retry = e.poll_service_timeout(h1).unwrap();
+  assert!(t_b_retry > t_b);
+  let tx_b2 = e
+    .poll_service_transmit(h1, t_b_retry, &mut buf)
+    .unwrap()
+    .expect("rotated V6 probe defense must get its turn after V4 failure");
+  assert_eq!(tx_b2.target_families(), [false, true]);
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t_b_retry,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::Accepted { at: t_b_retry },
+  );
+  // V4 instance defense still follows immediately at `t_b_retry`!
+  let tx_b3 = e
+    .poll_service_transmit(h1, t_b_retry, &mut buf)
+    .unwrap()
+    .expect("remaining V4 defense must drain immediately after V6 succeeded");
+  assert_eq!(tx_b3.target_families(), [true, false]);
+  let _ = e.note_service_transmit_outcome(
+    h1,
+    t_b_retry,
+    FamilyAttempt::Accepted { at: t_b_retry },
+    FamilyAttempt::GateShut,
+  );
+
+  // Part C: Sibling host multicast (A + AAAA) satisfies pending host probe
+  // defense on h1 across both families.
+  let t_c = t_b_retry
+    .checked_add_duration(core::time::Duration::from_secs(1))
+    .unwrap();
+  // Drain h2's pending host probe defense from Part B first (if any).
+  while let Ok(Some(tx)) = e.poll_service_transmit(h2, t_c, &mut buf) {
+    let _ = e.note_service_transmit_outcome(
+      h2,
+      t_c,
+      if tx.target_families()[0] {
+        FamilyAttempt::Accepted { at: t_c }
+      } else {
+        FamilyAttempt::GateShut
+      },
+      if tx.target_families()[1] {
+        FamilyAttempt::Accepted { at: t_c }
+      } else {
+        FamilyAttempt::GateShut
+      },
+    );
+  }
+  let t_c2 = t_c
+    .checked_add_duration(core::time::Duration::from_secs(1))
+    .unwrap();
+  for _ in e
+    .handle(
+      t_c2,
+      Received::new(peer_src_v4, &host_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  for _ in e
+    .handle(
+      t_c2,
+      Received::new(peer_src_v6, &host_probe, Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  // h2 answers the host probe on BOTH families -> sibling coordination clears
+  // h1's pending host probe defense completely so h1 does not duplicate it.
+  let tx_h2 = e
+    .poll_service_transmit(h2, t_c2, &mut buf)
+    .unwrap()
+    .expect("h2 defends shared host");
+  assert_eq!(tx_h2.target_families(), [true, true]);
+  let _ = e.note_service_transmit_outcome(
+    h2,
+    t_c2,
+    FamilyAttempt::Accepted { at: t_c2 },
+    FamilyAttempt::Accepted { at: t_c2 },
+  );
+  assert!(
+    e.poll_service_transmit(h1, t_c2, &mut buf)
+      .unwrap()
+      .is_none(),
+    "sibling host A+AAAA defense must clear h1's pending host probe defense"
+  );
+}
+
+/// Regression: exercises subtype goodbye rescue + subtype spacing, asymmetric
+/// two-family response subset re-encoding (`write_rescue`) with non-spinning
+/// `NoSocket` completion on the first family, and `HostRescueHandoff::merge`
+/// across two retiring siblings onto a survivor that already holds a rescue.
+#[test]
+fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
+  use crate::{
+    service::{EmittedRecords, EmittedSubtypes, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("sub-merge.local.").unwrap();
+  let host_m = Name::try_from_str("merge-only.local.").unwrap();
+  let ip4 = Ipv4Addr::new(10, 0, 6, 10);
+  let ip6 = Ipv6Addr::new(0xfd00, 0, 6, 0, 0, 0, 0, 10);
+
+  let make_dual = |name: &str, h: &Name, port: u16, with_sub: bool| {
+    let mut r = ServiceRecords::new(
+      stype.clone(),
+      Name::try_from_str(name).unwrap(),
+      h.clone(),
+      port,
+      120,
+    );
+    r.add_a(ip4);
+    r.add_aaaa(ip6);
+    if with_sub {
+      r.add_subtype("_printer").unwrap();
+    }
+    r
+  };
+
+  // Part A: Subtype goodbye rescue + asymmetric two-family response re-encoding
+  // with non-spinning NoSocket on the larger family.
+  let recs_live = make_dual("SubLive._ipp._tcp.local.", &host, 631, true);
+  let recs_sib = make_dual("SubSib._ipp._tcp.local.", &host, 632, false);
+  let recs_w = make_dual("SubW._ipp._tcp.local.", &host, 633, false);
+
+  let h_live = e
+    .try_register_service(ServiceSpec::new(recs_live.clone()), now)
+    .unwrap();
+  let h_sib = e
+    .try_register_service(ServiceSpec::new(recs_sib), now)
+    .unwrap();
+  let h_w = e
+    .try_register_service(ServiceSpec::new(recs_w), now)
+    .unwrap();
+
+  let mut buf = std::vec![0u8; 4096];
+  for h in [h_live, h_sib] {
+    let mut th = now;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      th = e.poll_service_timeout(h).unwrap_or(th).max(th);
+      e.handle_service_timeout(h, th).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, th, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          th,
+          FamilyAttempt::NoSocket,
+          FamilyAttempt::Accepted { at: th },
+        );
+      }
+    }
+    now = now.max(th);
+  }
+  now = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+
+  // Trigger a goodbye from an old instance matching `SubLive` (with subtype)
+  // so `SubLive` rescues its subtype PTR + A on IPv4 via `write_rescue`.
+  let sub_name = recs_live.subtype_names()[0].clone();
+  let w_v4 = EmittedRecords::with_emitted_subtypes(
+    true,
+    true,
+    true,
+    std::vec![ip4],
+    std::vec::Vec::new(),
+    EmittedSubtypes::Subset(std::vec![sub_name]),
+    false,
+  );
+  e.begin_withdrawal(
+    h_w,
+    WithdrawalSnapshot::announced(recs_live.clone(), [w_v4, EmittedRecords::default()]),
+    now,
+  );
+  let tx_gb = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+  let t_res = e.poll_service_timeout(h_live).unwrap().max(now);
+  let tx_res = e
+    .poll_service_transmit(h_live, t_res, &mut buf)
+    .unwrap()
+    .expect("h_live must rescue subtype PTR and host A");
+  let r_res = MessageReader::try_parse(&buf[..tx_res.size()]).unwrap();
+  assert!(r_res.answers().any(|rr| rr.rtype() == ResourceType::Ptr));
+  let _ = e.note_service_transmit_outcome(
+    h_live,
+    t_res,
+    FamilyAttempt::Accepted { at: t_res },
+    if tx_res.target_families()[1] {
+      FamilyAttempt::Accepted { at: t_res }
+    } else {
+      FamilyAttempt::GateShut
+    },
+  );
+  // Drain sibling's matching rescue too so `h_sib` is quiescent.
+  if let Some(t_s) = e.poll_service_timeout(h_sib)
+    && t_s
+      <= t_res
+        .checked_add_duration(core::time::Duration::from_secs(1))
+        .unwrap()
+    && let Ok(Some(_)) = e.poll_service_transmit(h_sib, t_s, &mut buf)
+  {
+    let _ = e.note_service_transmit_outcome(
+      h_sib,
+      t_s,
+      FamilyAttempt::Accepted { at: t_s },
+      FamilyAttempt::Accepted { at: t_s },
+    );
+  }
+  assert!(e.force_remove_service(h_w, t_res));
+
+  // Advance 1100 ms past rescue (`rescue_spacing_active` is STILL true within
+  // 2 s, while all prior 1-second floors have expired!).
+  let t_q = t_res
+    .checked_add_duration(core::time::Duration::from_millis(1100))
+    .unwrap();
+  let mut qbuf = [0u8; 256];
+  let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+  qb.push_question(
+    recs_live.instance(),
+    ResourceType::Any,
+    ResourceClass::In,
+    false,
+  )
+  .unwrap();
+  let qlen = qb.finish().unwrap();
+  for _ in e
+    .handle(
+      t_q,
+      Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  // Sibling `h_sib` sends a host response on IPv4 ONLY at `t_q + 5 ms`
+  // (>= `query_at`), so on V4 `h_live` coalesces A/AAAA (subset without A/AAAA)
+  // while on V6 `h_live` still needs the full set including A/AAAA!
+  let t_sib_q = t_q
+    .checked_add_duration(core::time::Duration::from_millis(5))
+    .unwrap();
+  let mut hqbuf = [0u8; 256];
+  let mut hqb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut hqbuf, Header::new()).unwrap();
+  hqb
+    .push_question(&host, ResourceType::A, ResourceClass::In, false)
+    .unwrap();
+  let hqlen = hqb.finish().unwrap();
+  for _ in e
+    .handle(
+      t_sib_q,
+      Received::new(peer_src_v4, &hqbuf[..hqlen], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {}
+  let t_sib_rd = e.poll_service_timeout(h_sib).unwrap();
+  e.handle_service_timeout(h_sib, t_sib_rd).unwrap();
+  if let Ok(Some(_)) = e.poll_service_transmit(h_sib, t_sib_rd, &mut buf) {
+    let _ = e.note_service_transmit_outcome(
+      h_sib,
+      t_sib_rd,
+      FamilyAttempt::Accepted { at: t_sib_rd },
+      FamilyAttempt::NoSocket,
+    );
+  }
+  // Now fire `h_live`'s response deadline (after `t_sib_rd` so V4 saw sibling A).
+  let t_live_rd = e.poll_service_timeout(h_live).unwrap().max(t_sib_rd);
+  e.handle_service_timeout(h_live, t_live_rd).unwrap();
+  let tx_first = e
+    .poll_service_transmit(h_live, t_live_rd, &mut buf)
+    .unwrap()
+    .expect("first half of asymmetric response (V6 full set) must emit");
+  assert_eq!(tx_first.target_families(), [false, true]);
+  // Confirm V6 with NoSocket to prove ZERO 1 ms spin: next tick must skip V6
+  // and emit the re-encoded V4 subset (omitting coalesced A/AAAA), then clear cycle!
+  let _ = e.note_service_transmit_outcome(
+    h_live,
+    t_live_rd,
+    FamilyAttempt::GateShut,
+    FamilyAttempt::NoSocket,
+  );
+  let t_second = e.poll_service_timeout(h_live).unwrap();
+  assert_eq!(
+    t_second,
+    t_live_rd
+      .checked_add_duration(core::time::Duration::from_millis(1))
+      .unwrap()
+  );
+  e.handle_service_timeout(h_live, t_second).unwrap();
+  let tx_second = e
+    .poll_service_transmit(h_live, t_second, &mut buf)
+    .unwrap()
+    .expect("second half (V4 subset without coalesced A) must emit via write_rescue");
+  assert_eq!(tx_second.target_families(), [true, false]);
+  let r_second = MessageReader::try_parse(&buf[..tx_second.size()]).unwrap();
+  assert!(r_second.answers().any(|rr| rr.rtype() == ResourceType::Srv));
+  assert!(
+    r_second.answers().all(|rr| rr.rtype() != ResourceType::A),
+    "coalesced host A must be omitted from the V4 subset response"
+  );
+  let _ = e.note_service_transmit_outcome(
+    h_live,
+    t_second,
+    FamilyAttempt::Accepted { at: t_second },
+    FamilyAttempt::GateShut,
+  );
+  // Response cycle cleared: next timeout must be the distant periodic refresh.
+  let next_after = e.poll_service_timeout(h_live).unwrap();
+  assert!(
+    next_after
+      > t_second
+        .checked_add_duration(core::time::Duration::from_secs(10))
+        .unwrap(),
+    "asymmetric response cycle must clear cleanly with zero 1 ms spin"
+  );
+
+  // Part B: Two siblings holding pending host rescues on a fresh shared host
+  // retire in sequence onto a survivor that already holds a pending rescue
+  // (exercises `apply_host_rescue_handoff` merge onto existing `pending_rescue`
+  // AND `HostRescueHandoff::merge`).
+  let mut t_m = t_second
+    .checked_add_duration(core::time::Duration::from_secs(3))
+    .unwrap();
+  let h_m1 = e
+    .try_register_service(
+      ServiceSpec::new(make_dual("Merge1._ipp._tcp.local.", &host_m, 634, false)),
+      t_m,
+    )
+    .unwrap();
+  let h_m2 = e
+    .try_register_service(
+      ServiceSpec::new(make_dual("Merge2._ipp._tcp.local.", &host_m, 635, false)),
+      t_m,
+    )
+    .unwrap();
+  let h_m3 = e
+    .try_register_service(
+      ServiceSpec::new(make_dual("Merge3._ipp._tcp.local.", &host_m, 637, false)),
+      t_m,
+    )
+    .unwrap();
+  let h_wm = e
+    .try_register_service(
+      ServiceSpec::new(make_dual("MergeW._ipp._tcp.local.", &host_m, 636, false)),
+      t_m,
+    )
+    .unwrap();
+  for h in [h_m1, h_m2, h_m3] {
+    let mut th = t_m;
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      th = e.poll_service_timeout(h).unwrap_or(th).max(th);
+      e.handle_service_timeout(h, th).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, th, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          th,
+          FamilyAttempt::NoSocket,
+          FamilyAttempt::Accepted { at: th },
+        );
+      }
+    }
+    t_m = t_m.max(th);
+  }
+  t_m = t_m
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  let wm_v4 = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip4],
+    std::vec![ip6],
+    false,
+    false,
+  );
+  e.begin_withdrawal(
+    h_wm,
+    WithdrawalSnapshot::announced(
+      make_dual("MergeW._ipp._tcp.local.", &host_m, 636, false),
+      [wm_v4, EmittedRecords::default()],
+    ),
+    t_m,
+  );
+  let tx_wm = e.poll_withdrawal_transmit(t_m, &mut buf).unwrap();
+  e.note_withdrawal_result(
+    tx_wm.token(),
+    t_m,
+    FamilyAttempt::Accepted { at: t_m },
+    FamilyAttempt::NoSocket,
+  );
+  // All three survivors hold pending host rescues; retire h_m1 onto h_m2
+  // (merging into h_m2's existing pending_rescue), then retire h_m2 onto h_m3.
+  assert!(e.service(h_m1).unwrap().has_pending_rescue());
+  assert!(e.service(h_m2).unwrap().has_pending_rescue());
+  assert!(e.service(h_m3).unwrap().has_pending_rescue());
+  e.unregister_service(h_m1, t_m);
+  assert!(e.service(h_m2).unwrap().has_pending_rescue());
+  e.unregister_service(h_m2, t_m);
+  assert!(e.service(h_m3).unwrap().has_pending_rescue());
+}
+

@@ -609,6 +609,7 @@ cfg_heap! {
   #[derive(Debug, Clone, Copy)]
   struct PendingProbeDefense<I> {
     per_family: [withdraw::ProbeDefenseRecords; 2],
+    prefer_v6: bool,
     due: I,
     until: I,
   }
@@ -832,6 +833,9 @@ cfg_heap! {
   /// response cycle, used to coalesce records already answered by a confirmed
   /// announcement at or after that instant.
   response_cycle_latest_query: Option<I>,
+  /// Families `[v4, v6]` already attempted in a split two-family response
+  /// cycle so a non-delivering family cannot re-trigger 1 ms retries.
+  response_cycle_done: [bool; 2],
   /// Whether the current response cycle or lifecycle announcement was deferred
   /// by a recent goodbye rescue, activating full-multicast §6 recheck and
   /// announcement-response coalescing.
@@ -1236,6 +1240,7 @@ where
       host_rescue_handoff: None,
       mcast_sub_kind: MulticastSubKind::Ordinary,
       response_cycle_latest_query: None,
+      response_cycle_done: [false, false],
       rescue_deferred_response: false,
       rescue_deferred_announce: false,
       last_rescue_activity: None,
@@ -2641,6 +2646,15 @@ where
     respond::canonical_rdata_forms(&self.records, rtype)
   }
 
+  /// Clear per-response-cycle suppression and family-attempt state.
+  fn clear_response_cycle(&mut self) {
+    self.kas_hints = [None; KAS_RING_SIZE];
+    self.questioner_srcs.clear();
+    self.response_cycle_latest_query = None;
+    self.response_cycle_done = [false, false];
+    self.rescue_deferred_response = false;
+  }
+
   /// clear pending response-CYCLE state — queued legacy unicast
   /// replies and the KAS-hint / questioner-source suppression set. Called when a
   /// response cycle is cancelled: on a §9 revert-to-probe (we must NOT answer
@@ -2649,9 +2663,8 @@ where
   /// touch `announce_emitted` — see [`Self::reset_advertised_name_state`].
   fn clear_response_cycle_state(&mut self) {
     self.pending_legacy.clear();
-    self.kas_hints = [None; KAS_RING_SIZE];
+    self.clear_response_cycle();
     self.kas_next_slot = 0;
-    self.questioner_srcs.clear();
     // §9: a pending meta-query reply belongs to the response cycle of the
     // old (Established) name — drop it on a revert-to-probe / rename so we don't
     // answer the meta-query while not authoritative.
@@ -2669,8 +2682,6 @@ where
     self.pending_rescue = None;
     self.pending_probe_defense = None;
     self.mcast_sub_kind = MulticastSubKind::Ordinary;
-    self.response_cycle_latest_query = None;
-    self.rescue_deferred_response = false;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -3230,11 +3241,13 @@ where
           let mut defense = match self.pending_probe_defense.take() {
             Some(prev) => PendingProbeDefense {
               per_family: prev.per_family,
+              prefer_v6: prev.prefer_v6,
               due: prev.due,
               until: prev.until.max(new_until),
             },
             None => PendingProbeDefense {
               per_family: [withdraw::ProbeDefenseRecords::default(); 2],
+              prefer_v6: false,
               due: now,
               until: new_until,
             },
@@ -3289,6 +3302,7 @@ where
           _ => new_rd,
         });
         withdraw::max_instant_opt(&mut self.response_cycle_latest_query, Some(now));
+        self.response_cycle_done = [false, false];
         // record the questioner's source so KAS hints from this same
         // source can be accepted in the current response cycle (bounded).
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
@@ -4353,6 +4367,8 @@ where
           (true, true) => {
             if ready_v4 == ready_v6 {
               Some((ready_v4, [true, true]))
+            } else if defense.prefer_v6 {
+              Some((ready_v6, [ready_v6.is_subset_of(ready_v4), true]))
             } else {
               Some((ready_v4, [true, ready_v4.is_subset_of(ready_v6)]))
             }
@@ -4664,10 +4680,7 @@ where
           // not a send failure. Continue so any remaining queued transmit or
           // due goodbye rescue still drains.
           if resp_emitted.is_empty() {
-            self.kas_hints = [None; KAS_RING_SIZE];
-            self.questioner_srcs.clear();
-            self.response_cycle_latest_query = None;
-            self.rescue_deferred_response = false;
+            self.clear_response_cycle();
             #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if let Some(s) = self.stat() {
               let suppressed = kas_suppressed;
@@ -4687,24 +4700,33 @@ where
           // family (or omitted by a tight announcement buffer) still emit.
           let mut keep_response_cycle = false;
           if self.rescue_spacing_active(now) {
-            let (ready_v4, def_v4, floor_v4) = self.mcast_spacing.filter_response_for_family(
-              &self.records,
-              &resp_emitted,
-              crate::transmit::Family::V4,
-              self.sibling_host_a_spaced,
-              self.sibling_host_aaaa_spaced,
-              self.response_cycle_latest_query,
-              now,
-            );
-            let (ready_v6, def_v6, floor_v6) = self.mcast_spacing.filter_response_for_family(
-              &self.records,
-              &resp_emitted,
-              crate::transmit::Family::V6,
-              self.sibling_host_a_spaced,
-              self.sibling_host_aaaa_spaced,
-              self.response_cycle_latest_query,
-              now,
-            );
+            let [done_v4, done_v6] = self.response_cycle_done;
+            let (ready_v4, def_v4, floor_v4) = if done_v4 {
+              (RescueRecords::default(), false, None)
+            } else {
+              self.mcast_spacing.filter_response_for_family(
+                &self.records,
+                &resp_emitted,
+                crate::transmit::Family::V4,
+                self.sibling_host_a_spaced,
+                self.sibling_host_aaaa_spaced,
+                self.response_cycle_latest_query,
+                now,
+              )
+            };
+            let (ready_v6, def_v6, floor_v6) = if done_v6 {
+              (RescueRecords::default(), false, None)
+            } else {
+              self.mcast_spacing.filter_response_for_family(
+                &self.records,
+                &resp_emitted,
+                crate::transmit::Family::V6,
+                self.sibling_host_a_spaced,
+                self.sibling_host_aaaa_spaced,
+                self.response_cycle_latest_query,
+                now,
+              )
+            };
             if def_v4 || def_v6 {
               self.rescue_deferred_response = true;
               let floor = max_instant_pair(floor_v4, floor_v6);
@@ -4715,44 +4737,27 @@ where
                     _ => defer_to,
                   });
                 }
-                _ => {
-                  self.kas_hints = [None; KAS_RING_SIZE];
-                  self.questioner_srcs.clear();
-                  self.response_cycle_latest_query = None;
-                  self.rescue_deferred_response = false;
-                }
+                _ => self.clear_response_cycle(),
               }
-              continue;
-            }
-            if ready_v4.is_empty() && ready_v6.is_empty() {
-              self.kas_hints = [None; KAS_RING_SIZE];
-              self.questioner_srcs.clear();
-              self.response_cycle_latest_query = None;
-              self.rescue_deferred_response = false;
               continue;
             }
             let full_set = RescueRecords::from_emitted(&self.records, &resp_emitted);
             if !(ready_v4.same_set(&full_set) && ready_v6.same_set(&full_set)) {
               let (subset, target, other_remaining) = match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+                (false, false) => {
+                  self.clear_response_cycle();
+                  continue;
+                }
                 (true, true) if ready_v4.same_set(&ready_v6) => (ready_v4, [true, true], false),
                 (true, true) => {
                   if ready_v4.rrset_count() >= ready_v6.rrset_count() {
-                    let also_v6 = ready_v4.is_subset_of(&ready_v6);
-                    (ready_v4, [true, also_v6], true)
+                    (ready_v4, [true, false], true)
                   } else {
-                    let also_v4 = ready_v6.is_subset_of(&ready_v4);
-                    (ready_v6, [also_v4, true], true)
+                    (ready_v6, [false, true], true)
                   }
                 }
                 (true, false) => (ready_v4, [true, false], false),
                 (false, true) => (ready_v6, [false, true], false),
-                (false, false) => {
-                  self.kas_hints = [None; KAS_RING_SIZE];
-                  self.questioner_srcs.clear();
-                  self.response_cycle_latest_query = None;
-                  self.rescue_deferred_response = false;
-                  continue;
-                }
               };
               out_target_families = target;
               if !subset.same_set(&full_set) {
@@ -4774,16 +4779,15 @@ where
                   ))
                 })?;
                 if re_emitted.is_empty() {
-                  self.kas_hints = [None; KAS_RING_SIZE];
-                  self.questioner_srcs.clear();
-                  self.response_cycle_latest_query = None;
-                  self.rescue_deferred_response = false;
+                  self.clear_response_cycle();
                   continue;
                 }
                 out_len = re_len;
                 resp_emitted = re_emitted;
               }
               if other_remaining && let Some(next_tick) = now.checked_add_duration(Duration::from_millis(1)) {
+                let [t4, t6] = target;
+                self.response_cycle_done = [done_v4 || t4, done_v6 || t6];
                 keep_response_cycle = true;
                 self.response_deadline = Some(match self.response_deadline {
                   Some(prev) if prev <= next_tick => prev,
@@ -4795,10 +4799,7 @@ where
           if !keep_response_cycle {
             // KAS state is per-response-cycle — clear the hint ring and
             // questioner set now that this Response consumed it.
-            self.kas_hints = [None; KAS_RING_SIZE];
-            self.questioner_srcs.clear();
-            self.response_cycle_latest_query = None;
-            self.rescue_deferred_response = false;
+            self.clear_response_cycle();
           }
           // Partial suppression: carry the suppressed count in the
           // AwaitingConfirm token and defer the answers_suppressed_kas bump to
