@@ -1259,11 +1259,7 @@ where
       return TransmitConfirm::NOTHING;
     };
     let (confirm, reclaim_work) = {
-      let Self {
-        services,
-        withdrawals,
-        ..
-      } = self;
+      let Self { services, .. } = self;
       let Some(route) = services.get_mut(key) else {
         return TransmitConfirm::NOTHING;
       };
@@ -1300,23 +1296,35 @@ where
       // FAMILY directly from this confirmed multicast transmission (covering
       // both announcements and multicast query responses), honoring RFC 6762
       // §10.2's 1-second cache-flush grace period for changed identities.
-      let reclaim_work = if !withdrawals.is_empty() {
-        mcast_emitted.map(|mcast| {
-          let svc_handle = route.proto.has_fully_announced().handle();
-          (
-            svc_handle,
-            route.name().clone(),
-            mcast.emitted,
-            mcast.accepted_at,
-          )
-        })
-      } else {
-        None
-      };
-      (confirm, reclaim_work)
+      // Also capture confirmed host-address rescues so same-host siblings
+      // defer overlapping ordinary multicast responses for 1 second (§6).
+      let post_mcast = mcast_emitted.map(|mcast| {
+        let svc_handle = route.proto.has_fully_announced().handle();
+        let host_rescue = mcast.was_rescue
+          && (!mcast.emitted.a_slice().is_empty() || !mcast.emitted.aaaa_slice().is_empty());
+        (
+          svc_handle,
+          route.name().clone(),
+          route.host().clone(),
+          mcast.emitted,
+          mcast.accepted_at,
+          host_rescue,
+        )
+      });
+      (confirm, post_mcast)
     };
-    if let Some((svc_handle, name, emitted, accepted_at)) = reclaim_work {
-      self.reclaim_detached_goodbyes(svc_handle, &name, &emitted, accepted_at, false);
+    if let Some((svc_handle, name, host, emitted, accepted_at, host_rescue)) = reclaim_work {
+      if host_rescue {
+        for (_, r) in self.services.iter_mut() {
+          if r.withdrawing || r.handle() == svc_handle || !r.host().same_owner(&host) {
+            continue;
+          }
+          r.proto.note_sibling_host_rescue(&emitted, accepted_at);
+        }
+      }
+      if !self.withdrawals.is_empty() {
+        self.reclaim_detached_goodbyes(svc_handle, &name, &emitted, accepted_at, false);
+      }
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

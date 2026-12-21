@@ -1676,11 +1676,16 @@ where
 /// Write a targeted RFC 6762 §10.1 goodbye-rescue response carrying ONLY the
 /// requested records at their full authoritative TTL.
 ///
-/// Positive records are written first; if `include_nsec` is set alongside
-/// positive records, the trailing NSEC uses a best-effort checkpoint so a tight
-/// buffer still delivers the positive records and reports `emitted.nsec ==
-/// false` for a compact standalone NSEC follow-up. When ONLY `include_nsec` is
-/// requested, encoding failure surfaces `EncodeError::BufferTooSmall`.
+/// Positive host address rescues (`include_a` / `include_aaaa`) ALWAYS emit the
+/// service's complete distinct A / AAAA RRset with RFC 6762 §10.2's cache-flush
+/// bit set, written atomically under a builder checkpoint once at least one
+/// record is already in the message so a tight buffer splits cleanly into a
+/// short packet burst rather than publishing an incomplete unique RRset.
+/// Likewise, when `include_nsec` rides alongside positive records it uses a
+/// best-effort checkpoint so a tight buffer delivers the positive records and
+/// leaves `emitted.nsec == false` for a compact standalone NSEC follow-up. If
+/// the very first requested atomic RRset cannot fit even alone in `out`,
+/// encoding fails with `EncodeError::BufferTooSmall`.
 // Internal rescue encoder mirroring `write_goodbye`'s independent per-record selection flags.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_rescue(
@@ -1690,8 +1695,8 @@ pub(crate) fn write_rescue(
   include_srv: bool,
   include_txt: bool,
   subtypes: &[crate::Name],
-  a_addrs: &[Ipv4Addr],
-  aaaa_addrs: &[Ipv6Addr],
+  include_a: bool,
+  include_aaaa: bool,
   include_nsec: bool,
 ) -> Result<(usize, EmittedRecords), EncodeError> {
   let header = Header::new().with_flags(
@@ -1713,56 +1718,112 @@ pub(crate) fn write_rescue(
       if written.iter().any(|seen| seen.same_owner(sub)) {
         continue;
       }
-      b.push_ptr_answer(sub, ttl, records.instance())?;
-      written.push(sub.clone());
+      if emitted.is_empty() && written.is_empty() {
+        b.push_ptr_answer(sub, ttl, records.instance())?;
+        written.push(sub.clone());
+      } else if b
+        .try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance()))
+        .is_ok()
+      {
+        written.push(sub.clone());
+      }
     }
     if !written.is_empty() {
       emitted.subtypes = EmittedSubtypes::Subset(written);
     }
   }
   if include_srv {
-    b.push_srv_answer(
-      records.instance(),
-      ttl,
-      records.priority(),
-      records.weight(),
-      records.port(),
-      records.host(),
-      true,
-    )?;
-    emitted.srv = true;
-  }
-  if include_txt {
-    b.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)?;
-    emitted.txt = true;
-  }
-  if !a_addrs.is_empty() {
-    // Only set RFC 6762 §10.2 cache-flush when emitting the complete configured
-    // A RRset; a partial host-address rescue clears cache-flush so surviving
-    // sibling addresses on the same host are never evicted.
-    let flush_a = records
-      .a_addrs_slice()
-      .iter()
-      .all(|ip| a_addrs.contains(ip));
-    for a in a_addrs {
-      if emitted.a.contains(a) {
-        continue;
-      }
-      b.push_a_answer(records.host(), ttl, *a, flush_a)?;
-      emitted.a.push(*a);
+    if emitted.is_empty() {
+      b.push_srv_answer(
+        records.instance(),
+        ttl,
+        records.priority(),
+        records.weight(),
+        records.port(),
+        records.host(),
+        true,
+      )?;
+      emitted.srv = true;
+    } else if b
+      .try_with_checkpoint(|scope| {
+        scope.push_srv_answer(
+          records.instance(),
+          ttl,
+          records.priority(),
+          records.weight(),
+          records.port(),
+          records.host(),
+          true,
+        )
+      })
+      .is_ok()
+    {
+      emitted.srv = true;
     }
   }
-  if !aaaa_addrs.is_empty() {
-    let flush_aaaa = records
-      .aaaa_addrs_slice()
-      .iter()
-      .all(|ip| aaaa_addrs.contains(ip));
-    for a in aaaa_addrs {
-      if emitted.aaaa.contains(a) {
-        continue;
+  if include_txt {
+    if emitted.is_empty() {
+      b.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)?;
+      emitted.txt = true;
+    } else if b
+      .try_with_checkpoint(|scope| {
+        scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)
+      })
+      .is_ok()
+    {
+      emitted.txt = true;
+    }
+  }
+  if include_a {
+    let mut distinct_a: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
+    for a in records.a_addrs_slice() {
+      if !distinct_a.contains(a) {
+        distinct_a.push(*a);
       }
-      b.push_aaaa_answer(records.host(), ttl, *a, flush_aaaa)?;
-      emitted.aaaa.push(*a);
+    }
+    if !distinct_a.is_empty() {
+      if emitted.is_empty() {
+        for a in &distinct_a {
+          b.push_a_answer(records.host(), ttl, *a, true)?;
+        }
+        emitted.a = distinct_a;
+      } else if b
+        .try_with_checkpoint(|scope| {
+          for a in &distinct_a {
+            scope.push_a_answer(records.host(), ttl, *a, true)?;
+          }
+          Ok(())
+        })
+        .is_ok()
+      {
+        emitted.a = distinct_a;
+      }
+    }
+  }
+  if include_aaaa {
+    let mut distinct_aaaa: std::vec::Vec<Ipv6Addr> = std::vec::Vec::new();
+    for a in records.aaaa_addrs_slice() {
+      if !distinct_aaaa.contains(a) {
+        distinct_aaaa.push(*a);
+      }
+    }
+    if !distinct_aaaa.is_empty() {
+      if emitted.is_empty() {
+        for a in &distinct_aaaa {
+          b.push_aaaa_answer(records.host(), ttl, *a, true)?;
+        }
+        emitted.aaaa = distinct_aaaa;
+      } else if b
+        .try_with_checkpoint(|scope| {
+          for a in &distinct_aaaa {
+            scope.push_aaaa_answer(records.host(), ttl, *a, true)?;
+          }
+          Ok(())
+        })
+        .is_ok()
+      {
+        emitted.aaaa = distinct_aaaa;
+      }
     }
   }
   if include_nsec {

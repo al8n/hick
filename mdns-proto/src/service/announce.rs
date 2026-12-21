@@ -194,9 +194,10 @@ where
       self.settle_confirm(now, kind, delivery, accepted_at, any_gate_shut, no_socket);
     (
       confirm,
-      mcast_emitted.map(|emitted| ConfirmedMulticast {
+      mcast_emitted.map(|(emitted, was_rescue)| ConfirmedMulticast {
         emitted,
         accepted_at,
+        was_rescue,
       }),
     )
   }
@@ -231,7 +232,7 @@ where
     accepted_at: [Option<I>; 2],
     any_gate_shut: bool,
     no_socket: [bool; 2],
-  ) -> Option<respond::EmittedRecords> {
+  ) -> Option<(respond::EmittedRecords, bool)> {
     match kind {
       AwaitingConfirm::Probe => {
         // §8.1's conflict window opens at the FIRST probe packet that is sent,
@@ -339,6 +340,7 @@ where
           ) {
             self.lifecycle_deadline = announce_deadline(now, 1);
           }
+          self.settle_pending_rescue_after_all_miss(now, no_socket, any_gate_shut, false);
           return None;
         }
         // At least one obligated link accepted it → peers reachable over THAT
@@ -354,12 +356,13 @@ where
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
         self.mcast_freshness.record(&emitted, accepted_at);
-        if let Some(ref mut rescue) = self.pending_rescue {
-          let _ = rescue.subtract(&self.records, &emitted, delivery.delivered_on(), no_socket);
-          if rescue.is_empty() {
-            self.pending_rescue = None;
-          }
-        }
+        self.settle_pending_rescue_after_mcast(
+          now,
+          &emitted,
+          delivery.delivered_on(),
+          no_socket,
+          false,
+        );
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -373,7 +376,7 @@ where
           // so the first all-delivered confirm resumes from here.
           self.arm_announcement(now, advance);
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
-          return Some(emitted);
+          return Some((emitted, false));
         }
         // The phase advances. Only a genuine delivery earns the credit that goes
         // with it: `announcements_tx` counts datagrams confirmed by every
@@ -436,7 +439,7 @@ where
           // rather than reset by it.
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
         }
-        return Some(emitted);
+        return Some((emitted, false));
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
         let was_rescue = self.rescue_in_flight.take().is_some();
@@ -491,98 +494,20 @@ where
           self.generation_advertised |= emitted.claims_instance_name();
           if matches!(class, SendClass::Multicast) {
             self.mcast_freshness.record(&emitted, accepted_at);
-            if let Some(ref mut rescue) = self.pending_rescue {
-              let shrank =
-                rescue.subtract(&self.records, &emitted, delivery.delivered_on(), no_socket);
-              if rescue.is_empty() {
-                self.pending_rescue = None;
-              } else if was_rescue {
-                // Record-aware per-family settlement: if a tight buffer emitted
-                // positive records while rolling back NSEC, `rescue` still holds
-                // the exact omitted records per required transport and schedules
-                // a compact follow-up (at `now` when `rescue` strictly shrank
-                // and remaining records are not §6-blocked; otherwise strictly
-                // advancing past `now` up to `rescue.until`).
-                let union = rescue.union_records();
-                let [f4, f6] = self.mcast_freshness.last_sent_for_need(&union);
-                let floor_v4 =
-                  f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-                let floor_v6 =
-                  f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-                let [ref p4, ref p6] = rescue.per_family;
-                let target_floor = if rescue.any_family.is_empty() {
-                  let fv4 = (!p4.is_empty()).then_some(floor_v4).flatten();
-                  let fv6 = (!p6.is_empty()).then_some(floor_v6).flatten();
-                  match (fv4, fv6) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                  }
-                } else {
-                  match (floor_v4, floor_v6) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                  }
-                };
-                if shrank && target_floor.is_none_or(|f| f <= now) {
-                  rescue.due = now;
-                } else {
-                  let min_step = target_floor
-                    .filter(|&f| f > now && f <= rescue.until)
-                    .or_else(|| {
-                      next_strict_deadline(now, Duration::from_millis(100), rescue.until)
-                    });
-                  match min_step {
-                    Some(next_due) => rescue.due = next_due,
-                    None => self.pending_rescue = None,
-                  }
-                }
-              }
+            if was_rescue {
+              self.rescue_mcast_freshness.record(&emitted, accepted_at);
             }
-            return Some(emitted);
+            self.settle_pending_rescue_after_mcast(
+              now,
+              &emitted,
+              delivery.delivered_on(),
+              no_socket,
+              was_rescue,
+            );
+            return Some((emitted, was_rescue));
           }
-        } else if matches!(class, SendClass::Multicast)
-          && was_rescue
-          && let Some(ref mut rescue) = self.pending_rescue
-        {
-          // Transient all-miss on a §10.1 goodbye rescue: advance strictly past
-          // `now` up to `rescue.until` (respecting a §6 gate floor when a
-          // family reported `GateShut`) so coarse clocks can never spin at a
-          // fixed `now`.
-          let [ns4, ns6] = no_socket;
-          let [p4, p6] = &mut rescue.per_family;
-          if ns4 {
-            *p4 = RescueRecords::default();
-          }
-          if ns6 {
-            *p6 = RescueRecords::default();
-          }
-          if rescue.is_empty() {
-            self.pending_rescue = None;
-          } else {
-            let union = rescue.union_records();
-            let gate_floor = if any_gate_shut {
-              let [f4, f6] = self.mcast_freshness.last_sent_for_need(&union);
-              let floor_v4 = f4
-                .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
-                .filter(|&f| f > now);
-              let floor_v6 = f6
-                .map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
-                .filter(|&f| f > now);
-              match (floor_v4, floor_v6) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-              }
-              .filter(|&f| f <= rescue.until)
-            } else {
-              None
-            };
-            let next_due = gate_floor
-              .or_else(|| next_strict_deadline(now, Duration::from_millis(100), rescue.until));
-            match next_due {
-              Some(due) => rescue.due = due,
-              None => self.pending_rescue = None,
-            }
-          }
+        } else if matches!(class, SendClass::Multicast) {
+          self.settle_pending_rescue_after_all_miss(now, no_socket, any_gate_shut, was_rescue);
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -735,6 +660,216 @@ where
       }
     }
     None
+  }
+
+  /// Update `pending_rescue` after any delivered multicast transmit
+  /// (announcement, ordinary response, or rescue), keeping bucket selection
+  /// and RFC 6762 §6 pacing aligned to the exact records selected for the next
+  /// packet so a blocked family's positives never strand a healthy family's
+  /// compact follow-up.
+  fn settle_pending_rescue_after_mcast(
+    &mut self,
+    now: I,
+    emitted: &respond::EmittedRecords,
+    delivered_on: [bool; 2],
+    no_socket: [bool; 2],
+    was_rescue: bool,
+  ) {
+    let Some(ref mut rescue) = self.pending_rescue else {
+      return;
+    };
+    let [any_shrank, p4_shrank, p6_shrank] =
+      rescue.subtract(&self.records, emitted, delivered_on, no_socket);
+    if rescue.is_empty() {
+      self.pending_rescue = None;
+      return;
+    }
+    let shrank = any_shrank || p4_shrank || p6_shrank;
+    let [ref p4, ref p6] = rescue.per_family;
+    if shrank {
+      rescue.burst_continuation = true;
+      if p4_shrank && !p4.is_empty() {
+        rescue.bucket_cursor = 0;
+      } else if p6_shrank && !p6.is_empty() {
+        rescue.bucket_cursor = 1;
+      } else if any_shrank && !rescue.any_family.is_empty() {
+        rescue.bucket_cursor = 2;
+      }
+    } else if was_rescue {
+      rescue.bucket_cursor = match rescue.bucket_cursor {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+      };
+    }
+    if !was_rescue && rescue.due > now {
+      return;
+    }
+    let (selected, bucket) = rescue.select_packet();
+    let [d4, d6] = delivered_on;
+    let [ref p4, ref p6] = rescue.per_family;
+    let only_v4 = rescue.any_family.is_empty() && p6.is_empty() && !p4.is_empty();
+    let only_v6 = rescue.any_family.is_empty() && p4.is_empty() && !p6.is_empty();
+    let bucket_delivered = match bucket {
+      SelectedBucket::PerV4 => d4,
+      SelectedBucket::PerV6 => d6,
+      SelectedBucket::AnyFamily => d4 || d6,
+      SelectedBucket::Union => {
+        if only_v4 {
+          d4
+        } else if only_v6 {
+          d6
+        } else if !p4.is_empty() && !p6.is_empty() {
+          d4 && d6
+        } else {
+          d4 || d6
+        }
+      }
+    };
+    let [own4, own6] = self
+      .mcast_freshness
+      .last_sent_for_need(&self.records, &selected);
+    let [peer4, peer6] = rescue.peer_last_sent_for_need(&selected);
+    let mut eff = [own4, own6];
+    withdraw::merge_family_times(&mut eff, [peer4, peer6]);
+    let [e4, e6] = eff;
+    let floor_v4 = e4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+    let floor_v6 = e6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+    let peer_floor = max_instant_pair(
+      peer4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t)),
+      peer6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t)),
+    );
+    let target_floor = match bucket {
+      SelectedBucket::PerV4 => max_instant_pair(floor_v4, peer_floor),
+      SelectedBucket::PerV6 => max_instant_pair(floor_v6, peer_floor),
+      SelectedBucket::AnyFamily => max_instant_pair(min_instant_both(floor_v4, floor_v6), peer_floor),
+      SelectedBucket::Union => {
+        let base = if only_v4 {
+          floor_v4
+        } else if only_v6 {
+          floor_v6
+        } else if rescue.any_family.is_empty() {
+          min_instant_both(
+            (!p4.is_empty()).then_some(floor_v4).flatten(),
+            (!p6.is_empty()).then_some(floor_v6).flatten(),
+          )
+        } else {
+          min_instant_both(floor_v4, floor_v6)
+        };
+        max_instant_pair(base, peer_floor)
+      }
+    };
+    if shrank
+      && bucket_delivered
+      && target_floor.is_none_or(|f| f <= now)
+      && peer_floor.is_none_or(|f| f <= now)
+    {
+      rescue.due = now;
+    } else {
+      let required_floor = max_instant_pair(
+        target_floor.filter(|&f| f > now),
+        peer_floor.filter(|&f| f > now),
+      );
+      let min_step = match required_floor {
+        Some(f) if f <= rescue.until => Some(f),
+        Some(_) => None,
+        None => next_strict_deadline(now, Duration::from_millis(100), rescue.until),
+      };
+      match min_step {
+        Some(next_due) => rescue.due = next_due,
+        None => self.pending_rescue = None,
+      }
+    }
+  }
+
+  /// Update `pending_rescue` after a multicast all-miss (`!any_delivered()`),
+  /// rotating across diverged buckets and advancing strictly past `now` up to
+  /// `rescue.until` so coarse clocks can never spin.
+  fn settle_pending_rescue_after_all_miss(
+    &mut self,
+    now: I,
+    no_socket: [bool; 2],
+    any_gate_shut: bool,
+    was_rescue: bool,
+  ) {
+    let Some(ref mut rescue) = self.pending_rescue else {
+      return;
+    };
+    if !was_rescue && rescue.due > now {
+      return;
+    }
+    let [ns4, ns6] = no_socket;
+    let [p4, p6] = &mut rescue.per_family;
+    if ns4 {
+      *p4 = RescueRecords::default();
+    }
+    if ns6 {
+      *p6 = RescueRecords::default();
+    }
+    if rescue.is_empty() {
+      self.pending_rescue = None;
+      return;
+    }
+    if was_rescue {
+      rescue.bucket_cursor = match rescue.bucket_cursor {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+      };
+    } else if any_gate_shut && rescue.select_packet().0.is_nsec_only() {
+      // A non-rescue announcement hit `GateShut` while a disjoint compact
+      // NSEC follow-up is due: allow the NSEC follow-up to proceed now.
+      return;
+    }
+    let (selected, bucket) = rescue.select_packet();
+    let [ref p4, ref p6] = rescue.per_family;
+    let only_v4 = rescue.any_family.is_empty() && p6.is_empty() && !p4.is_empty();
+    let only_v6 = rescue.any_family.is_empty() && p4.is_empty() && !p6.is_empty();
+    let [peer4, peer6] = rescue.peer_last_sent_for_need(&selected);
+    let peer_floor = max_instant_pair(
+      peer4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t)),
+      peer6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t)),
+    )
+    .filter(|&f| f > now);
+    let gate_floor = if was_rescue && any_gate_shut {
+      let [f4, f6] = self
+        .mcast_freshness
+        .last_sent_for_need(&self.records, &selected);
+      let floor_v4 = f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+      let floor_v6 = f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
+      match bucket {
+        SelectedBucket::PerV4 => floor_v4,
+        SelectedBucket::PerV6 => floor_v6,
+        SelectedBucket::AnyFamily => min_instant_both(floor_v4, floor_v6),
+        SelectedBucket::Union => {
+          if only_v4 {
+            floor_v4
+          } else if only_v6 {
+            floor_v6
+          } else if rescue.any_family.is_empty() {
+            min_instant_both(
+              (!p4.is_empty()).then_some(floor_v4).flatten(),
+              (!p6.is_empty()).then_some(floor_v6).flatten(),
+            )
+          } else {
+            min_instant_both(floor_v4, floor_v6)
+          }
+        }
+      }
+      .filter(|&f| f > now && f <= rescue.until)
+    } else {
+      None
+    };
+    let required_floor = max_instant_pair(gate_floor, peer_floor);
+    let next_due = match required_floor {
+      Some(f) if f <= rescue.until => Some(f),
+      Some(_) => None,
+      None => next_strict_deadline(now, Duration::from_millis(100), rescue.until),
+    };
+    match next_due {
+      Some(due) => rescue.due = due,
+      None => self.pending_rescue = None,
+    }
   }
 
   /// Void the LIFECYCLE meaning of a live commit token at a regression to

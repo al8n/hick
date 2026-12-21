@@ -1179,8 +1179,24 @@ where
         let [f4, f6] = fresh;
         let need_v4 = sent_v4 && f4;
         let need_v6 = sent_v6 && f6;
-        let need_any = (sent_v4 && f6 && !f4) || (sent_v6 && f4 && !f6);
+        let need_any = (sent_v4 && f6) || (sent_v6 && f4);
         (need_any, need_v4, need_v6)
+      };
+      let merge_times = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+        let [d4, d6] = dst;
+        let [s4, s6] = src;
+        if let Some(c) = s4 {
+          *d4 = Some(match *d4 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
+        if let Some(c) = s6 {
+          *d6 = Some(match *d6 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
       };
 
       match offer.route {
@@ -1188,92 +1204,157 @@ where
           if offer.lane != WithdrawalLane::Primary {
             return;
           }
-          for ip in &offer.retracted_a {
-            // Prefer a live sibling that already has a pending rescue so
-            // multiple addresses on one shared host coalesce into one packet.
-            let mut chosen_key = None;
-            let mut chosen_flags = (false, false, false);
+          // Shared-host A rescue: aggregate unexpired multicast exposure across
+          // ALL live same-host siblings BEFORE classifying required transports
+          // so one sibling's cross-family obligation can never shadow another
+          // sibling's same-family requirement, then pick one deterministic
+          // authoritative sender to rescue the COMPLETE distinct A RRset
+          // (RFC 6762 §10.2) paced against every other sibling's latest send.
+          if !offer.retracted_a.is_empty() {
+            let mut fresh_v4 = false;
+            let mut fresh_v6 = false;
+            let mut chosen_key: Option<usize> = None;
+            let mut chosen_has_rescue = false;
+            let mut chosen_exposed = false;
+            let mut chosen_raw = usize::MAX;
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle
                 || !r.host().same_owner(offer.records.host())
+                || r.proto.records().a_addrs_slice().is_empty()
               {
                 continue;
               }
-              let flags = classify(r.proto.unexpired_multicast_a(*ip, now));
-              if !flags.0 && !flags.1 && !flags.2 {
+              let mut sib_exposed = false;
+              for ip in &offer.retracted_a {
+                let [f4, f6] = r.proto.unexpired_multicast_a(*ip, now);
+                fresh_v4 |= f4;
+                fresh_v6 |= f6;
+                sib_exposed |= f4 || f6;
+              }
+              if !r.proto.can_send_goodbye_rescue() {
                 continue;
               }
-              if r.proto.has_pending_rescue() {
+              let has_rescue = r.proto.has_pending_rescue();
+              let raw = r.handle().raw();
+              let better = chosen_key.is_none()
+                || (has_rescue && !chosen_has_rescue)
+                || (has_rescue == chosen_has_rescue && sib_exposed && !chosen_exposed)
+                || (has_rescue == chosen_has_rescue
+                  && sib_exposed == chosen_exposed
+                  && raw < chosen_raw);
+              if better {
                 chosen_key = Some(key);
-                chosen_flags = flags;
-                break;
-              }
-              if chosen_key.is_none() {
-                chosen_key = Some(key);
-                chosen_flags = flags;
+                chosen_has_rescue = has_rescue;
+                chosen_exposed = sib_exposed;
+                chosen_raw = raw;
               }
             }
-            if let Some(key) = chosen_key
-              && let Some(r) = self.services.get_mut(key)
+            let (need_any, need_v4, need_v6) = classify([fresh_v4, fresh_v6]);
+            if (need_any || need_v4 || need_v6)
+              && let Some(key) = chosen_key
             {
-              let (need_any, need_v4, need_v6) = chosen_flags;
-              let mut any_rec = crate::service::RescueRecords::default();
-              let mut v4_rec = crate::service::RescueRecords::default();
-              let mut v6_rec = crate::service::RescueRecords::default();
-              if need_any {
-                any_rec.a.push(*ip);
+              let mut peer_sent = [None, None];
+              for (k, r) in self.services.iter() {
+                if k == key
+                  || r.withdrawing
+                  || r.handle() == handle
+                  || !r.host().same_owner(offer.records.host())
+                  || r.proto.records().a_addrs_slice().is_empty()
+                {
+                  continue;
+                }
+                merge_times(&mut peer_sent, r.proto.latest_multicast_a_rrset());
               }
-              if need_v4 {
-                v4_rec.a.push(*ip);
+              if let Some(r) = self.services.get_mut(key) {
+                let mut any_rec = crate::service::RescueRecords::default();
+                let mut v4_rec = crate::service::RescueRecords::default();
+                let mut v6_rec = crate::service::RescueRecords::default();
+                any_rec.a = need_any;
+                v4_rec.a = need_v4;
+                v6_rec.a = need_v6;
+                r.proto.schedule_goodbye_rescue(
+                  now,
+                  any_rec,
+                  [v4_rec, v6_rec],
+                  peer_sent,
+                  [None, None],
+                );
               }
-              if need_v6 {
-                v6_rec.a.push(*ip);
-              }
-              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
             }
           }
-          for ip in &offer.retracted_aaaa {
-            let mut chosen_key = None;
-            let mut chosen_flags = (false, false, false);
+          // Shared-host AAAA rescue: symmetric complete-RRset aggregation.
+          if !offer.retracted_aaaa.is_empty() {
+            let mut fresh_v4 = false;
+            let mut fresh_v6 = false;
+            let mut chosen_key: Option<usize> = None;
+            let mut chosen_has_rescue = false;
+            let mut chosen_exposed = false;
+            let mut chosen_raw = usize::MAX;
             for (key, r) in self.services.iter() {
               if r.withdrawing
                 || r.handle() == handle
                 || !r.host().same_owner(offer.records.host())
+                || r.proto.records().aaaa_addrs_slice().is_empty()
               {
                 continue;
               }
-              let flags = classify(r.proto.unexpired_multicast_aaaa(*ip, now));
-              if !flags.0 && !flags.1 && !flags.2 {
+              let mut sib_exposed = false;
+              for ip in &offer.retracted_aaaa {
+                let [f4, f6] = r.proto.unexpired_multicast_aaaa(*ip, now);
+                fresh_v4 |= f4;
+                fresh_v6 |= f6;
+                sib_exposed |= f4 || f6;
+              }
+              if !r.proto.can_send_goodbye_rescue() {
                 continue;
               }
-              if r.proto.has_pending_rescue() {
+              let has_rescue = r.proto.has_pending_rescue();
+              let raw = r.handle().raw();
+              let better = chosen_key.is_none()
+                || (has_rescue && !chosen_has_rescue)
+                || (has_rescue == chosen_has_rescue && sib_exposed && !chosen_exposed)
+                || (has_rescue == chosen_has_rescue
+                  && sib_exposed == chosen_exposed
+                  && raw < chosen_raw);
+              if better {
                 chosen_key = Some(key);
-                chosen_flags = flags;
-                break;
-              }
-              if chosen_key.is_none() {
-                chosen_key = Some(key);
-                chosen_flags = flags;
+                chosen_has_rescue = has_rescue;
+                chosen_exposed = sib_exposed;
+                chosen_raw = raw;
               }
             }
-            if let Some(key) = chosen_key
-              && let Some(r) = self.services.get_mut(key)
+            let (need_any, need_v4, need_v6) = classify([fresh_v4, fresh_v6]);
+            if (need_any || need_v4 || need_v6)
+              && let Some(key) = chosen_key
             {
-              let (need_any, need_v4, need_v6) = chosen_flags;
-              let mut any_rec = crate::service::RescueRecords::default();
-              let mut v4_rec = crate::service::RescueRecords::default();
-              let mut v6_rec = crate::service::RescueRecords::default();
-              if need_any {
-                any_rec.aaaa.push(*ip);
+              let mut peer_sent = [None, None];
+              for (k, r) in self.services.iter() {
+                if k == key
+                  || r.withdrawing
+                  || r.handle() == handle
+                  || !r.host().same_owner(offer.records.host())
+                  || r.proto.records().aaaa_addrs_slice().is_empty()
+                {
+                  continue;
+                }
+                merge_times(&mut peer_sent, r.proto.latest_multicast_aaaa_rrset());
               }
-              if need_v4 {
-                v4_rec.aaaa.push(*ip);
+              if let Some(r) = self.services.get_mut(key) {
+                let mut any_rec = crate::service::RescueRecords::default();
+                let mut v4_rec = crate::service::RescueRecords::default();
+                let mut v6_rec = crate::service::RescueRecords::default();
+                any_rec.aaaa = need_any;
+                v4_rec.aaaa = need_v4;
+                v6_rec.aaaa = need_v6;
+                r.proto.schedule_goodbye_rescue(
+                  now,
+                  any_rec,
+                  [v4_rec, v6_rec],
+                  [None, None],
+                  peer_sent,
+                );
               }
-              if need_v6 {
-                v6_rec.aaaa.push(*ip);
-              }
-              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
             }
           }
         }
@@ -1349,7 +1430,13 @@ where
               (any_rec, v4_rec, v6_rec)
             };
             if !any_rec.is_empty() || !v4_rec.is_empty() || !v6_rec.is_empty() {
-              r.proto.schedule_goodbye_rescue(now, any_rec, [v4_rec, v6_rec]);
+              r.proto.schedule_goodbye_rescue(
+                now,
+                any_rec,
+                [v4_rec, v6_rec],
+                [None, None],
+                [None, None],
+              );
             }
           }
         }

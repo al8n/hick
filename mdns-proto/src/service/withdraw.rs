@@ -378,14 +378,19 @@ pub(super) const fn any_family(mask: [bool; 2]) -> bool {
 
 /// Records requiring an RFC 6762 §10.1 goodbye rescue reassertion on one live
 /// service.
+///
+/// Host `a` and `aaaa` are whole-RRset booleans: RFC 6762 §10.2 requires
+/// asserting the complete distinct unique A / AAAA RRset with cache-flush set
+/// rather than a partial subset that would leave peers with an incomplete
+/// address list.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RescueRecords {
   pub(crate) ptr: bool,
   pub(crate) srv: bool,
   pub(crate) txt: bool,
   pub(crate) subtypes: std::vec::Vec<crate::Name>,
-  pub(crate) a: std::vec::Vec<core::net::Ipv4Addr>,
-  pub(crate) aaaa: std::vec::Vec<core::net::Ipv6Addr>,
+  pub(crate) a: bool,
+  pub(crate) aaaa: bool,
   pub(crate) nsec: bool,
 }
 
@@ -395,8 +400,8 @@ impl RescueRecords {
       && !self.srv
       && !self.txt
       && self.subtypes.is_empty()
-      && self.a.is_empty()
-      && self.aaaa.is_empty()
+      && !self.a
+      && !self.aaaa
       && !self.nsec
   }
 
@@ -406,28 +411,34 @@ impl RescueRecords {
       && !self.srv
       && !self.txt
       && self.subtypes.is_empty()
-      && self.a.is_empty()
-      && self.aaaa.is_empty()
+      && !self.a
+      && !self.aaaa
+  }
+
+  pub(crate) fn same_set(&self, other: &Self) -> bool {
+    self.ptr == other.ptr
+      && self.srv == other.srv
+      && self.txt == other.txt
+      && self.a == other.a
+      && self.aaaa == other.aaaa
+      && self.nsec == other.nsec
+      && self.subtypes.len() == other.subtypes.len()
+      && self
+        .subtypes
+        .iter()
+        .all(|a| other.subtypes.iter().any(|b| a.same_owner(b)))
   }
 
   pub(crate) fn merge(&mut self, other: Self) {
     self.ptr |= other.ptr;
     self.srv |= other.srv;
     self.txt |= other.txt;
+    self.a |= other.a;
+    self.aaaa |= other.aaaa;
     self.nsec |= other.nsec;
     for sub in other.subtypes {
       if !self.subtypes.iter().any(|s| s.same_owner(&sub)) {
         self.subtypes.push(sub);
-      }
-    }
-    for ip in other.a {
-      if !self.a.contains(&ip) {
-        self.a.push(ip);
-      }
-    }
-    for ip in other.aaaa {
-      if !self.aaaa.contains(&ip) {
-        self.aaaa.push(ip);
       }
     }
   }
@@ -474,18 +485,34 @@ impl RescueRecords {
     if self.subtypes.len() < before_sub {
       shrank = true;
     }
-    let before_a = self.a.len();
-    self.a.retain(|ip| !emitted.a_slice().contains(ip));
-    if self.a.len() < before_a {
-      shrank = true;
+    if self.a {
+      let all_a = records.a_addrs_slice();
+      if all_a.is_empty() || all_a.iter().all(|ip| emitted.a_slice().contains(ip)) {
+        self.a = false;
+        shrank = true;
+      }
     }
-    let before_aaaa = self.aaaa.len();
-    self.aaaa.retain(|ip| !emitted.aaaa_slice().contains(ip));
-    if self.aaaa.len() < before_aaaa {
-      shrank = true;
+    if self.aaaa {
+      let all_aaaa = records.aaaa_addrs_slice();
+      if all_aaaa.is_empty() || all_aaaa.iter().all(|ip| emitted.aaaa_slice().contains(ip)) {
+        self.aaaa = false;
+        shrank = true;
+      }
     }
     shrank
   }
+}
+
+/// Whether a candidate ordinary multicast response overlaps a rescue sent
+/// inside RFC 6762 §6's 1-second per-interface floor.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum RescueOverlap<I> {
+  /// No emitted record was multicast by a rescue within the last second.
+  None,
+  /// At least one emitted record was multicast by a rescue within the last
+  /// second; `floor` is the earliest instant at which every overlapping
+  /// record's 1-second floor expires (`None` only on clock saturation).
+  Recent { floor: Option<I> },
 }
 
 /// Per-family `[v4, v6]` timestamps of the most recent confirmed multicast
@@ -527,7 +554,7 @@ fn max_instant_opt<I: Instant>(slot: &mut Option<I>, candidate: Option<I>) {
   }
 }
 
-fn merge_family_times<I: Instant>(dst: &mut [Option<I>; 2], src: [Option<I>; 2]) {
+pub(super) fn merge_family_times<I: Instant>(dst: &mut [Option<I>; 2], src: [Option<I>; 2]) {
   let [d4, d6] = dst;
   let [s4, s6] = src;
   max_instant_opt(d4, s4);
@@ -673,9 +700,38 @@ impl<I: Instant> MulticastFreshness<I> {
       })
   }
 
+  /// Latest confirmed multicast timestamp on `[v4, v6]` across the complete
+  /// configured host A RRset.
+  pub(super) fn latest_a_rrset(&self, addrs: &[core::net::Ipv4Addr]) -> [Option<I>; 2] {
+    let mut latest = [None, None];
+    for ip in addrs {
+      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    latest
+  }
+
+  /// Latest confirmed multicast timestamp on `[v4, v6]` across the complete
+  /// configured host AAAA RRset.
+  pub(super) fn latest_aaaa_rrset(&self, addrs: &[core::net::Ipv6Addr]) -> [Option<I>; 2] {
+    let mut latest = [None, None];
+    for ip in addrs {
+      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    latest
+  }
+
   /// Latest confirmed multicast timestamp on `[v4, v6]` across ONLY the
-  /// specific records currently listed in `need`.
-  pub(super) fn last_sent_for_need(&self, need: &RescueRecords) -> [Option<I>; 2] {
+  /// specific records currently listed in `need` (using the complete distinct
+  /// A / AAAA RRsets of `records` whenever `need.a` / `need.aaaa` is set).
+  pub(super) fn last_sent_for_need(
+    &self,
+    records: &ServiceRecords,
+    need: &RescueRecords,
+  ) -> [Option<I>; 2] {
     let mut latest = [None, None];
     if need.ptr {
       merge_family_times(&mut latest, self.ptr);
@@ -695,17 +751,87 @@ impl<I: Instant> MulticastFreshness<I> {
         merge_family_times(&mut latest, *each);
       }
     }
-    for ip in &need.a {
-      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
-        merge_family_times(&mut latest, *times);
-      }
+    if need.a {
+      merge_family_times(&mut latest, self.latest_a_rrset(records.a_addrs_slice()));
     }
-    for ip in &need.aaaa {
-      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
-        merge_family_times(&mut latest, *times);
-      }
+    if need.aaaa {
+      merge_family_times(
+        &mut latest,
+        self.latest_aaaa_rrset(records.aaaa_addrs_slice()),
+      );
     }
     latest
+  }
+
+  /// Check whether any record present in `emitted` was recorded inside RFC
+  /// 6762 §6's 1-second per-interface floor at `now`, returning the latest
+  /// expiry floor across all overlapping records.
+  pub(super) fn overlap_floor(
+    &self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+    now: I,
+  ) -> RescueOverlap<I> {
+    let mut any_recent = false;
+    let mut max_floor: Option<I> = None;
+    let mut check = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      for ts in [t4, t6].into_iter().flatten() {
+        let is_recent = now
+          .checked_duration_since(ts)
+          .is_none_or(|age| age < Duration::from_secs(1));
+        if is_recent {
+          any_recent = true;
+          max_instant_opt(&mut max_floor, ts.checked_add_duration(Duration::from_secs(1)));
+        }
+      }
+    };
+    if emitted.ptr() {
+      check(self.ptr);
+    }
+    if emitted.srv() {
+      check(self.srv);
+    }
+    if emitted.txt() {
+      check(self.txt);
+    }
+    if emitted.nsec() {
+      check(self.nsec);
+    }
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => {
+        check(self.subtypes_all);
+        for sub in records.subtype_names() {
+          if let Some((_, times)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+            check(*times);
+          }
+        }
+      }
+      respond::EmittedSubtypes::Subset(names) => {
+        check(self.subtypes_all);
+        for sub in names {
+          if let Some((_, times)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+            check(*times);
+          }
+        }
+      }
+    }
+    for ip in emitted.a_slice() {
+      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
+        check(*times);
+      }
+    }
+    for ip in emitted.aaaa_slice() {
+      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
+        check(*times);
+      }
+    }
+    if any_recent {
+      RescueOverlap::Recent { floor: max_floor }
+    } else {
+      RescueOverlap::None
+    }
   }
 }
 
