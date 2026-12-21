@@ -201,6 +201,17 @@ where
       matches!(v4, FamilyAttempt::NoSocket),
       matches!(v6, FamilyAttempt::NoSocket),
     ];
+    let [ref mut fns4, ref mut fns6] = self.family_has_no_socket;
+    match v4 {
+      FamilyAttempt::NoSocket => *fns4 = true,
+      FamilyAttempt::GateShut => {}
+      _ => *fns4 = false,
+    }
+    match v6 {
+      FamilyAttempt::NoSocket => *fns6 = true,
+      FamilyAttempt::GateShut => {}
+      _ => *fns6 = false,
+    }
     let mcast_emitted = self.settle_confirm(
       now,
       post_now,
@@ -363,7 +374,7 @@ where
           ) {
             self.lifecycle_deadline = announce_deadline(now, 1);
           }
-          self.settle_pending_rescue_after_all_miss(post_now, no_socket, any_gate_shut, false);
+          self.settle_pending_rescue_after_all_miss(post_now, no_socket, any_gate_shut, None);
           return None;
         }
         // At least one obligated link accepted it → peers reachable over THAT
@@ -559,12 +570,13 @@ where
             return Some((emitted, is_paced_reply));
           }
         } else if matches!(class, SendClass::Multicast) {
-          self.settle_pending_probe_defense_after_all_miss(
+          self.settle_pending_probe_defense_after_all_miss(post_now, no_socket, probe_attempted);
+          self.settle_pending_rescue_after_all_miss(
             post_now,
             no_socket,
-            probe_attempted.is_some(),
+            any_gate_shut,
+            rescue_attempted,
           );
-          self.settle_pending_rescue_after_all_miss(post_now, no_socket, any_gate_shut, was_rescue);
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -739,6 +751,29 @@ where
       };
       let [d4, d6] = delivered_on;
       let [ns4, ns6] = no_socket;
+      let [ref mut f4, ref mut f6] = defense.failed_at;
+      match attempted {
+        Some([a4, a6]) => {
+          if d4 || ns4 {
+            *f4 = None;
+          } else if a4 {
+            *f4 = Some(now);
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          } else if a6 {
+            *f6 = Some(now);
+          }
+        }
+        None => {
+          if d4 || ns4 {
+            *f4 = None;
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          }
+        }
+      }
       let [p4, p6] = &mut defense.per_family;
       let s4 = if ns4 && !p4.is_empty() {
         *p4 = withdraw::ProbeDefenseRecords::default();
@@ -769,9 +804,10 @@ where
       (s4 || s6, *defense)
     };
     let [d4, d6] = delivered_on;
+    let [f4, f6] = defense_copy.failed_at;
     let [allow_v4, allow_v6] = match attempted {
-      Some([a4, a6]) => [d4 || !a4, d6 || !a6],
-      None => [true, true],
+      Some([a4, a6]) => [(d4 || !a4) && f4 != Some(now), (d6 || !a6) && f6 != Some(now)],
+      None => [f4 != Some(now), f6 != Some(now)],
     };
     let [p4, p6] = defense_copy.per_family;
     let imm_v4 = allow_v4
@@ -830,20 +866,19 @@ where
     }
   }
 
-  /// Update `pending_probe_defense` after a multicast all-miss.
+  /// Update `pending_probe_defense` after a multicast all-miss. Unrelated
+  /// misses clear absent-socket buckets only and never consume or discard a
+  /// pending probe defense.
   fn settle_pending_probe_defense_after_all_miss(
     &mut self,
     now: I,
     no_socket: [bool; 2],
-    was_defense: bool,
+    attempted: Option<[bool; 2]>,
   ) {
     let until = {
       let Some(ref mut defense) = self.pending_probe_defense else {
         return;
       };
-      if !was_defense && defense.due > now {
-        return;
-      }
       let [ns4, ns6] = no_socket;
       let [p4, p6] = &mut defense.per_family;
       if ns4 {
@@ -856,9 +891,17 @@ where
         self.pending_probe_defense = None;
         return;
       }
-      if was_defense {
-        defense.prefer_v6 = !defense.prefer_v6;
+      let Some([a4, a6]) = attempted else {
+        return;
+      };
+      let [ref mut f4, ref mut f6] = defense.failed_at;
+      if a4 && !ns4 {
+        *f4 = Some(now);
       }
+      if a6 && !ns6 {
+        *f6 = Some(now);
+      }
+      defense.prefer_v6 = !defense.prefer_v6;
       defense.until
     };
     match next_strict_deadline(now, Duration::from_millis(50), until) {
@@ -891,6 +934,31 @@ where
       };
       let [any_shrank, p4_shrank, p6_shrank] =
         rescue.subtract(&self.records, emitted, delivered_on, no_socket);
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let [ref mut f4, ref mut f6] = rescue.failed_at;
+      match attempted {
+        Some([a4, a6]) => {
+          if d4 || ns4 {
+            *f4 = None;
+          } else if a4 {
+            *f4 = Some(now);
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          } else if a6 {
+            *f6 = Some(now);
+          }
+        }
+        None => {
+          if d4 || ns4 {
+            *f4 = None;
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          }
+        }
+      }
       if rescue.is_empty() {
         self.pending_rescue = None;
         return;
@@ -919,9 +987,10 @@ where
       return;
     }
     let [d4, d6] = delivered_on;
+    let [f4, f6] = rescue_copy.failed_at;
     let [can_v4, can_v6] = match attempted {
-      Some([a4, a6]) => [d4 || !a4, d6 || !a6],
-      None => [true, true],
+      Some([a4, a6]) => [(d4 || !a4) && f4 != Some(now), (d6 || !a6) && f6 != Some(now)],
+      None => [f4 != Some(now), f6 != Some(now)],
     };
     let imm4 = can_v4 && self.rescue_has_ready_on(&rescue_copy, now, [true, false]);
     let imm6 = can_v6 && self.rescue_has_ready_on(&rescue_copy, now, [false, true]);
@@ -955,21 +1024,19 @@ where
 
   /// Update `pending_rescue` after a multicast all-miss (`!any_delivered()`),
   /// rotating across diverged buckets and advancing strictly past `now` up to
-  /// `rescue.until` so coarse clocks can never spin.
+  /// `rescue.until` so coarse clocks can never spin. Unrelated misses clear
+  /// absent-socket buckets only and never consume or discard a due rescue.
   fn settle_pending_rescue_after_all_miss(
     &mut self,
     now: I,
     no_socket: [bool; 2],
     any_gate_shut: bool,
-    was_rescue: bool,
+    attempted: Option<[bool; 2]>,
   ) {
     let rescue_copy = {
       let Some(ref mut rescue) = self.pending_rescue else {
         return;
       };
-      if !was_rescue && rescue.due > now {
-        return;
-      }
       let [ns4, ns6] = no_socket;
       let [p4, p6] = &mut rescue.per_family;
       if ns4 {
@@ -982,21 +1049,25 @@ where
         self.pending_rescue = None;
         return;
       }
-      if was_rescue {
-        rescue.bucket_cursor = match rescue.bucket_cursor {
-          0 => 1,
-          1 => 2,
-          _ => 0,
-        };
-      } else if any_gate_shut && rescue.select_packet().0.is_nsec_only() {
-        // A non-rescue announcement hit `GateShut` while a disjoint compact
-        // NSEC follow-up is due: allow the NSEC follow-up to proceed now.
+      let Some([a4, a6]) = attempted else {
         return;
+      };
+      let [ref mut f4, ref mut f6] = rescue.failed_at;
+      if a4 && !ns4 {
+        *f4 = Some(now);
       }
+      if a6 && !ns6 {
+        *f6 = Some(now);
+      }
+      rescue.bucket_cursor = match rescue.bucket_cursor {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+      };
       rescue.clone()
     };
     let until = rescue_copy.until;
-    let gate_floor = if was_rescue && any_gate_shut {
+    let gate_floor = if any_gate_shut {
       let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
       if any_ready_now {
         None

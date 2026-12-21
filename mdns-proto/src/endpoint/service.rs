@@ -1741,7 +1741,28 @@ where
       return;
     }
     if self.recent_host_spacing.len() >= MAX_RECENT_HOST_SPACING {
-      let _ = self.recent_host_spacing.remove(0);
+      let has_active_floor = |entry: &RecentHostSpacing<I>| {
+        let active = |times: [Option<I>; 2]| {
+          let [t4, t6] = times;
+          [t4, t6].into_iter().flatten().any(|ts| {
+            now
+              .checked_duration_since(ts)
+              .is_none_or(|age| age < core::time::Duration::from_secs(1))
+          })
+        };
+        active(entry.a_spaced)
+          || active(entry.aaaa_spaced)
+          || active(entry.a_rescue)
+          || active(entry.aaaa_rescue)
+      };
+      if let Some((victim_idx, _)) = self
+        .recent_host_spacing
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| (has_active_floor(entry), entry.updated_at))
+      {
+        let _ = self.recent_host_spacing.swap_remove(victim_idx);
+      }
     }
     let none = [None, None];
     self.recent_host_spacing.push(RecentHostSpacing {

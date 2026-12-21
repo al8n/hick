@@ -451,11 +451,13 @@ cfg_heap! {
   struct PendingRescue<I> {
     any_family: RescueRecords,
     per_family: [RescueRecords; 2],
-    /// Rotation cursor (`0` = v4, `1` = v6, `2` = any) used when buckets
-    /// diverge (e.g. one family already confirmed positives and owes only NSEC
-    /// or an atomic A/AAAA RRset while the other family is blocked on
-    /// positives) so neither transport can strand or starve the other.
+    /// Rotation cursor (0 for v4, 1 for v6, 2 for any/larger) used when
+    /// buckets diverge or a transport misses so neither family can starve.
     bucket_cursor: u8,
+    /// Per-family instant of the most recent failed rescue attempt so an
+    /// immediate follow-up on the healthy transport never retries a family
+    /// that already failed at the same instant.
+    failed_at: [Option<I>; 2],
     due: I,
     until: I,
   }
@@ -499,16 +501,11 @@ cfg_heap! {
       }
     }
 
-    /// Choose the record set to encode next. When every non-empty bucket asks
-    /// for the same records, returns the union so one packet serves every
-    /// family. When buckets diverge (e.g. a healthy family confirmed positives
-    /// and now owes only NSEC while a blocked family still owes positives),
-    /// returns the single bucket pointed to by `bucket_cursor` so the blocked
-    /// family's positives cannot crowd out the healthy family's follow-up.
-    fn select_packet(&self) -> (RescueRecords, SelectedBucket) {
-      self.select_packet_from(self.bucket_cursor)
-    }
-
+    /// Choose the record set to encode next from `cursor`. When every
+    /// non-empty bucket asks for the same records, returns the union so one
+    /// packet serves every family. When buckets diverge, returns the single
+    /// bucket pointed to by `cursor` so a blocked family's positives cannot
+    /// crowd out a healthy family's follow-up.
     fn select_packet_from(&self, cursor: u8) -> (RescueRecords, SelectedBucket) {
       let [ref p4, ref p6] = self.per_family;
       let any = &self.any_family;
@@ -610,6 +607,7 @@ cfg_heap! {
   struct PendingProbeDefense<I> {
     per_family: [withdraw::ProbeDefenseRecords; 2],
     prefer_v6: bool,
+    failed_at: [Option<I>; 2],
     due: I,
     until: I,
   }
@@ -638,6 +636,14 @@ cfg_heap! {
   pub(super) fn max_instant_pair<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
     match (a, b) {
       (Some(x), Some(y)) => Some(x.max(y)),
+      (x, y) => x.or(y),
+    }
+  }
+
+  /// Return the earlier of two optional instants.
+  pub(super) fn min_instant_pair<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
+    match (a, b) {
+      (Some(x), Some(y)) => Some(x.min(y)),
       (x, y) => x.or(y),
     }
   }
@@ -823,6 +829,9 @@ cfg_heap! {
   /// Pending RFC 6762 §8.1 / §8.2 unique-name probe defense waiting to be
   /// emitted under RFC 6762 §6's 250 ms probe-defense interval.
   pending_probe_defense: Option<PendingProbeDefense<I>>,
+  /// Bounded pending RFC 6762 §5.4 unicast replies to QU uniqueness probes,
+  /// drained immediately with authoritative TTLs and cache-flush semantics.
+  pending_qu_probe_defenses: std::vec::Vec<(core::net::SocketAddr, withdraw::ProbeDefenseRecords)>,
   /// One-shot handoff of pending host-level (A / AAAA) rescue obligations
   /// stashed whenever `clear_response_cycle_state` drops `pending_rescue` so
   /// the endpoint can transfer them to a surviving eligible same-host sibling.
@@ -833,9 +842,14 @@ cfg_heap! {
   /// response cycle, used to coalesce records already answered by a confirmed
   /// announcement at or after that instant.
   response_cycle_latest_query: Option<I>,
-  /// Families `[v4, v6]` already attempted in a split two-family response
-  /// cycle so a non-delivering family cannot re-trigger 1 ms retries.
-  response_cycle_done: [bool; 2],
+  /// Per-family RRsets already attempted in the current split or partially
+  /// deferred response cycle so each RRset is emitted at most once per family
+  /// even across the 2-second activity boundary or transport failures.
+  response_cycle_sent: [RescueRecords; 2],
+  /// Observed absent-socket state `[v4, v6]` from recent transmit outcomes
+  /// (cleared for a family whenever traffic arrives on or uses that family),
+  /// preventing phantom response splits for non-existent sockets.
+  family_has_no_socket: [bool; 2],
   /// Whether the current response cycle or lifecycle announcement was deferred
   /// by a recent goodbye rescue, activating full-multicast §6 recheck and
   /// announcement-response coalescing.
@@ -1237,10 +1251,12 @@ where
       sibling_host_aaaa_rescue_spaced: [None, None],
       pending_rescue: None,
       pending_probe_defense: None,
+      pending_qu_probe_defenses: std::vec::Vec::new(),
       host_rescue_handoff: None,
       mcast_sub_kind: MulticastSubKind::Ordinary,
       response_cycle_latest_query: None,
-      response_cycle_done: [false, false],
+      response_cycle_sent: [RescueRecords::default(), RescueRecords::default()],
+      family_has_no_socket: [false, false],
       rescue_deferred_response: false,
       rescue_deferred_announce: false,
       last_rescue_activity: None,
@@ -2112,12 +2128,13 @@ where
     if any_need.is_empty() && v4_need.is_empty() && v6_need.is_empty() {
       return;
     }
-    let (mut any_family, mut per_family, prev_cursor, merged_due, merged_until) =
+    let (mut any_family, mut per_family, prev_cursor, prev_failed, merged_due, merged_until) =
       match self.pending_rescue.take() {
         Some(prev) => (
           prev.any_family,
           prev.per_family,
           prev.bucket_cursor,
+          prev.failed_at,
           prev.due.min(due),
           prev.until.max(until),
         ),
@@ -2125,6 +2142,7 @@ where
           RescueRecords::default(),
           [RescueRecords::default(), RescueRecords::default()],
           2u8,
+          [None, None],
           due,
           until.max(due),
         ),
@@ -2137,6 +2155,7 @@ where
       any_family,
       per_family,
       bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
       due: merged_due,
       until: merged_until,
     });
@@ -2265,12 +2284,13 @@ where
     if has_aaaa {
       withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, host_aaaa_peer_spaced);
     }
-    let (mut any_family, mut per_family, prev_cursor, existing_due, existing_until) =
+    let (mut any_family, mut per_family, prev_cursor, prev_failed, existing_due, existing_until) =
       match self.pending_rescue.take() {
         Some(prev) => (
           prev.any_family,
           prev.per_family,
           prev.bucket_cursor,
+          prev.failed_at,
           Some(prev.due),
           Some(prev.until),
         ),
@@ -2278,6 +2298,7 @@ where
           RescueRecords::default(),
           [RescueRecords::default(), RescueRecords::default()],
           2u8,
+          [None, None],
           None,
           None,
         ),
@@ -2338,6 +2359,7 @@ where
       any_family,
       per_family,
       bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
       due: new_due,
       until: clamp_margin,
     };
@@ -2366,6 +2388,7 @@ where
       any_family: merged_probe.any_family,
       per_family: merged_probe.per_family,
       bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
       due: merged_due,
       until: merged_until,
     });
@@ -2391,8 +2414,9 @@ where
   /// and starved the goodbye that frees the route. Public plus a stale deadline
   /// is not inert. One door in, and it is the endpoint's.
   pub(crate) fn poll_timeout(&self) -> Option<I> {
-    // a queued legacy unicast response is due immediately (no jitter).
-    if !self.pending_legacy.is_empty() {
+    // a queued legacy unicast response or QU uniqueness probe reply is due
+    // immediately (no jitter or multicast pacing delay).
+    if !self.pending_legacy.is_empty() || !self.pending_qu_probe_defenses.is_empty() {
       return self.last_now;
     }
     // An unresolved conflict classification is due immediately too, and for a
@@ -2646,12 +2670,12 @@ where
     respond::canonical_rdata_forms(&self.records, rtype)
   }
 
-  /// Clear per-response-cycle suppression and family-attempt state.
+  /// Clear per-response-cycle suppression and per-family attempt state.
   fn clear_response_cycle(&mut self) {
     self.kas_hints = [None; KAS_RING_SIZE];
     self.questioner_srcs.clear();
     self.response_cycle_latest_query = None;
-    self.response_cycle_done = [false, false];
+    self.response_cycle_sent = [RescueRecords::default(), RescueRecords::default()];
     self.rescue_deferred_response = false;
   }
 
@@ -2681,6 +2705,7 @@ where
     }
     self.pending_rescue = None;
     self.pending_probe_defense = None;
+    self.pending_qu_probe_defenses.clear();
     self.mcast_sub_kind = MulticastSubKind::Ordinary;
   }
 
@@ -3099,6 +3124,11 @@ where
           return;
         }
         let src = sq.src();
+        let [ref mut ns4, ref mut ns6] = self.family_has_no_socket;
+        match crate::transmit::Family::of(src) {
+          crate::transmit::Family::V4 => *ns4 = false,
+          crate::transmit::Family::V6 => *ns6 = false,
+        }
         let qname = sq.question().qname();
         let qtype = sq.question().qtype();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
@@ -3214,12 +3244,12 @@ where
           return;
         }
 
-        // RFC 6762 §8.1 / §6 prompt probe defense: a genuine uniqueness probe
-        // from port 5353 challenges ONLY the questioned unique owner's RRsets
-        // (instance SRV/TXT/NSEC and/or host A/AAAA) and MUST be answered
-        // promptly under §6's 250 ms probe-defense interval, omitting
-        // unrelated recently multicast records so an unrelated host rescue
-        // cannot suppress a distinct instance's defense.
+        // RFC 6762 §8.1 / §5.4 / §6 prompt probe defense: a genuine uniqueness
+        // probe from port 5353 challenges ONLY the questioned unique owner's
+        // RRsets (instance SRV/TXT/NSEC and/or host A/AAAA). QU probes receive
+        // an immediate directed mDNS unicast reply with cache-flush semantics
+        // (and an optional multicast refresh only when stale past TTL/4 per
+        // §5.4); QM probes schedule multicast under §6's 250 ms interval.
         if sq.is_probe_defense() {
           let mut need = withdraw::ProbeDefenseRecords::default();
           if crate::endpoint::names_match(self.records.instance(), &qname) {
@@ -3235,6 +3265,30 @@ where
             return;
           }
           let family = crate::transmit::Family::of(src);
+          let schedule_mcast = if sq.unicast_response() {
+            if let Some((_, existing)) = self
+              .pending_qu_probe_defenses
+              .iter_mut()
+              .find(|(dst, _)| *dst == src)
+            {
+              existing.merge(need);
+            } else if self.pending_qu_probe_defenses.len() < MAX_LEGACY_RESPONSES {
+              self.pending_qu_probe_defenses.push((src, need));
+            }
+            self.mcast_spacing.probe_defense_needs_multicast_refresh(
+              &self.records,
+              need,
+              family,
+              self.sibling_host_a_spaced,
+              self.sibling_host_aaaa_spaced,
+              now,
+            )
+          } else {
+            true
+          };
+          if !schedule_mcast {
+            return;
+          }
           let new_until = now
             .checked_add_duration(Duration::from_secs(1))
             .unwrap_or(now);
@@ -3242,12 +3296,14 @@ where
             Some(prev) => PendingProbeDefense {
               per_family: prev.per_family,
               prefer_v6: prev.prefer_v6,
+              failed_at: prev.failed_at,
               due: prev.due,
               until: prev.until.max(new_until),
             },
             None => PendingProbeDefense {
               per_family: [withdraw::ProbeDefenseRecords::default(); 2],
               prefer_v6: false,
+              failed_at: [None, None],
               due: now,
               until: new_until,
             },
@@ -3302,7 +3358,7 @@ where
           _ => new_rd,
         });
         withdraw::max_instant_opt(&mut self.response_cycle_latest_query, Some(now));
-        self.response_cycle_done = [false, false];
+        self.response_cycle_sent = [RescueRecords::default(), RescueRecords::default()];
         // record the questioner's source so KAS hints from this same
         // source can be accepted in the current response cycle (bounded).
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
@@ -4328,6 +4384,38 @@ where
         }
       }
     }
+    // RFC 6762 §5.4 / §8.1 immediate directed unicast replies to QU uniqueness
+    // probes: sent with full authoritative TTLs and cache-flush semantics,
+    // never delayed by multicast spacing floors, withheld while a conflict is
+    // unresolved. Un-encodable entries are dropped cleanly so a remote probe
+    // cannot poison a healthy service.
+    while !self.conflict_classified_unresolved()
+      && let Some((dst, need)) = self.pending_qu_probe_defenses.first().copied()
+    {
+      let _ = self.pending_qu_probe_defenses.remove(0);
+      if let Ok((n, emitted)) = respond::write_rescue(
+        &self.records,
+        buf,
+        false,
+        need.srv,
+        need.txt,
+        &[],
+        need.a,
+        need.aaaa,
+        need.nsec,
+      ) && !emitted.is_empty()
+      {
+        self.mcast_sub_kind = MulticastSubKind::Ordinary;
+        self.awaiting_confirm = Some(AwaitingConfirm::Response(emitted, 0, SendClass::Unicast));
+        return Ok(Some(Transmit::new(
+          dst,
+          None,
+          n,
+          TransmitObligation::OneShot,
+          Duration::ZERO,
+        )));
+      }
+    }
     // RFC 6762 §8.1 / §6 prompt probe defense: drained BEFORE ordinary queued
     // transmits and rescues so an active uniqueness defense for a challenged
     // owner is never held behind unrelated recently multicast records.
@@ -4690,75 +4778,121 @@ where
             }
             continue;
           }
-          // RFC 6762 §6: while rescue spacing / deferral is active, recheck
-          // ALL confirmed multicast timestamps (`mcast_spacing` and
-          // `sibling_host_*_spaced`) per RRset and per family. Records already
-          // multicast at or after the latest query in this cycle (e.g. by a
-          // just-confirmed announcement) are coalesced on the covered family,
-          // while records sent before the query inside the 1-second floor
-          // defer cleanly. Any outstanding uncovered records on an unserved
-          // family (or omitted by a tight announcement buffer) still emit.
+          // RFC 6762 §6: while rescue / probe-reply spacing is active OR a
+          // split / partially deferred response cycle is already in progress,
+          // evaluate ALL confirmed multicast timestamps per RRset and per
+          // family. Eligible records emit immediately at the browse deadline
+          // rather than waiting behind unrelated deferred RRsets; records
+          // already multicast at or after `query_at` coalesce, and deferred
+          // RRsets schedule only their outstanding portion at their earliest
+          // legal 1-second floor.
           let mut keep_response_cycle = false;
-          if self.rescue_spacing_active(now) {
-            let [done_v4, done_v6] = self.response_cycle_done;
-            let (ready_v4, def_v4, floor_v4) = if done_v4 {
-              (RescueRecords::default(), false, None)
-            } else {
-              self.mcast_spacing.filter_response_for_family(
-                &self.records,
-                &resp_emitted,
-                crate::transmit::Family::V4,
-                self.sibling_host_a_spaced,
-                self.sibling_host_aaaa_spaced,
-                self.response_cycle_latest_query,
-                now,
+          let [ref sent_v4, ref sent_v6] = self.response_cycle_sent;
+          let in_split_cycle = !sent_v4.is_empty() || !sent_v6.is_empty();
+          if self.rescue_spacing_active(now) || in_split_cycle {
+            let full_set = RescueRecords::from_emitted(&self.records, &resp_emitted);
+            let [ns_v4, ns_v6] = self.family_has_no_socket;
+            let (ready_v4, coal_v4, def_v4, floor_v4) = if ns_v4 {
+              (
+                RescueRecords::default(),
+                RescueRecords::default(),
+                false,
+                None,
               )
-            };
-            let (ready_v6, def_v6, floor_v6) = if done_v6 {
-              (RescueRecords::default(), false, None)
             } else {
-              self.mcast_spacing.filter_response_for_family(
-                &self.records,
-                &resp_emitted,
-                crate::transmit::Family::V6,
-                self.sibling_host_a_spaced,
-                self.sibling_host_aaaa_spaced,
-                self.response_cycle_latest_query,
-                now,
-              )
+              let mut rem = full_set.clone();
+              rem.subtract_set(sent_v4);
+              if rem.is_empty() {
+                (
+                  RescueRecords::default(),
+                  RescueRecords::default(),
+                  false,
+                  None,
+                )
+              } else {
+                self.mcast_spacing.filter_response_for_family(
+                  &self.records,
+                  &rem,
+                  crate::transmit::Family::V4,
+                  self.sibling_host_a_spaced,
+                  self.sibling_host_aaaa_spaced,
+                  self.response_cycle_latest_query,
+                  now,
+                )
+              }
             };
-            if def_v4 || def_v6 {
-              self.rescue_deferred_response = true;
-              let floor = max_instant_pair(floor_v4, floor_v6);
-              match floor {
-                Some(defer_to) if defer_to > now => {
-                  self.response_deadline = Some(match self.response_deadline {
-                    Some(prev) if prev >= defer_to => prev,
-                    _ => defer_to,
-                  });
+            let (ready_v6, coal_v6, def_v6, floor_v6) = if ns_v6 {
+              (
+                RescueRecords::default(),
+                RescueRecords::default(),
+                false,
+                None,
+              )
+            } else {
+              let mut rem = full_set.clone();
+              rem.subtract_set(sent_v6);
+              if rem.is_empty() {
+                (
+                  RescueRecords::default(),
+                  RescueRecords::default(),
+                  false,
+                  None,
+                )
+              } else {
+                self.mcast_spacing.filter_response_for_family(
+                  &self.records,
+                  &rem,
+                  crate::transmit::Family::V6,
+                  self.sibling_host_a_spaced,
+                  self.sibling_host_aaaa_spaced,
+                  self.response_cycle_latest_query,
+                  now,
+                )
+              }
+            };
+            if ready_v4.is_empty() && ready_v6.is_empty() {
+              if def_v4 || def_v6 {
+                let [ref mut s4, ref mut s6] = self.response_cycle_sent;
+                s4.merge(coal_v4);
+                s6.merge(coal_v6);
+                let earliest = min_instant_pair(floor_v4, floor_v6);
+                match earliest {
+                  Some(defer_to) if defer_to > now => {
+                    self.rescue_deferred_response = true;
+                    self.response_deadline = Some(match self.response_deadline {
+                      Some(prev) if prev >= defer_to => prev,
+                      _ => defer_to,
+                    });
+                  }
+                  _ => self.clear_response_cycle(),
                 }
-                _ => self.clear_response_cycle(),
+              } else {
+                self.clear_response_cycle();
               }
               continue;
             }
-            let full_set = RescueRecords::from_emitted(&self.records, &resp_emitted);
-            if !(ready_v4.same_set(&full_set) && ready_v6.same_set(&full_set)) {
-              let (subset, target, other_remaining) = match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
-                (false, false) => {
-                  self.clear_response_cycle();
-                  continue;
-                }
-                (true, true) if ready_v4.same_set(&ready_v6) => (ready_v4, [true, true], false),
-                (true, true) => {
-                  if ready_v4.rrset_count() >= ready_v6.rrset_count() {
-                    (ready_v4, [true, false], true)
-                  } else {
-                    (ready_v6, [false, true], true)
+            let any_deferred = def_v4 || def_v6;
+            if any_deferred
+              || in_split_cycle
+              || !(ready_v4.same_set(&full_set) && ready_v6.same_set(&full_set))
+            {
+              let (subset, target, other_ready_now) =
+                match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+                  (true, true) if ready_v4.same_set(&ready_v6) => (ready_v4, [true, true], false),
+                  (true, true) => {
+                    if ready_v4.rrset_count() >= ready_v6.rrset_count() {
+                      (ready_v4, [true, false], true)
+                    } else {
+                      (ready_v6, [false, true], true)
+                    }
                   }
-                }
-                (true, false) => (ready_v4, [true, false], false),
-                (false, true) => (ready_v6, [false, true], false),
-              };
+                  (true, false) => (ready_v4, [true, false], false),
+                  (false, true) => (ready_v6, [false, true], false),
+                  (false, false) => {
+                    self.clear_response_cycle();
+                    continue;
+                  }
+                };
               out_target_families = target;
               if !subset.same_set(&full_set) {
                 let (re_len, re_emitted) = respond::write_rescue(
@@ -4785,14 +4919,36 @@ where
                 out_len = re_len;
                 resp_emitted = re_emitted;
               }
-              if other_remaining && let Some(next_tick) = now.checked_add_duration(Duration::from_millis(1)) {
+              if other_ready_now || any_deferred {
                 let [t4, t6] = target;
-                self.response_cycle_done = [done_v4 || t4, done_v6 || t6];
-                keep_response_cycle = true;
-                self.response_deadline = Some(match self.response_deadline {
-                  Some(prev) if prev <= next_tick => prev,
-                  _ => next_tick,
-                });
+                let [ref mut s4, ref mut s6] = self.response_cycle_sent;
+                s4.merge(coal_v4);
+                s6.merge(coal_v6);
+                if t4 {
+                  s4.merge(subset.clone());
+                }
+                if t6 {
+                  s6.merge(subset);
+                }
+                if other_ready_now
+                  && let Some(next_tick) = now.checked_add_duration(Duration::from_millis(1))
+                {
+                  keep_response_cycle = true;
+                  self.response_deadline = Some(match self.response_deadline {
+                    Some(prev) if prev <= next_tick => prev,
+                    _ => next_tick,
+                  });
+                } else if any_deferred
+                  && let Some(defer_to) =
+                    min_instant_pair(floor_v4, floor_v6).filter(|&t| t > now)
+                {
+                  self.rescue_deferred_response = true;
+                  keep_response_cycle = true;
+                  self.response_deadline = Some(match self.response_deadline {
+                    Some(prev) if prev <= defer_to => prev,
+                    _ => defer_to,
+                  });
+                }
               }
             }
           }

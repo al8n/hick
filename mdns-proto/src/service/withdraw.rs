@@ -1118,86 +1118,134 @@ impl<I: Instant> MulticastFreshness<I> {
   /// Evaluate a queued ordinary response's `emitted` records on `family` at
   /// `now` against RFC 6762 §6's 1-second floor:
   /// - Any RRset already multicast on `family` within the last second AND at or
-  ///   after `query_at` (for example, by a just-confirmed announcement) is
-  ///   coalesced (omitted without deferring).
+  ///   after `query_at` (for example, by a just-confirmed announcement or probe
+  ///   reply) is coalesced (omitted without deferring).
   /// - Any RRset multicast within the last second BEFORE `query_at` marks the
-  ///   response deferred and raises `defer_floor` to `ts + 1s`.
-  /// - Every other RRset in `emitted` is returned in `ready_uncovered`.
+  ///   response as having deferred records and lowers `earliest_defer_floor`
+  ///   toward `ts + 1s`.
+  /// - Every other RRset in `desired` is returned in `ready_uncovered`.
   #[allow(clippy::too_many_arguments)]
   pub(super) fn filter_response_for_family(
     &self,
     records: &ServiceRecords,
-    emitted: &respond::EmittedRecords,
+    desired: &RescueRecords,
     family: crate::transmit::Family,
     sibling_a: [Option<I>; 2],
     sibling_aaaa: [Option<I>; 2],
     query_at: Option<I>,
     now: I,
-  ) -> (RescueRecords, bool, Option<I>) {
+  ) -> (RescueRecords, RescueRecords, bool, Option<I>) {
     let mut ready = RescueRecords::default();
+    let mut coalesced = RescueRecords::default();
     let mut any_deferred = false;
-    let mut defer_floor: Option<I> = None;
-    let mut eval = |ts: Option<I>| -> bool {
+    let mut earliest_floor: Option<I> = None;
+    let mut classify = |ts: Option<I>| -> u8 {
+      // 0 = ready, 1 = coalesced (>= query_at), 2 = deferred (< query_at)
       let Some(sent_at) = ts else {
-        return true;
+        return 0;
       };
       let is_recent = now
         .checked_duration_since(sent_at)
         .is_none_or(|age| age < Duration::from_secs(1));
       if !is_recent {
-        return true;
+        return 0;
       }
       // Confirmed multicast at or after the latest query in this cycle already
       // answered the question on this family: coalesce without deferring.
       if query_at.is_some_and(|q| sent_at >= q) {
-        return false;
+        return 1;
       }
       any_deferred = true;
-      max_instant_opt(&mut defer_floor, sent_at.checked_add_duration(Duration::from_secs(1)));
-      false
+      if let Some(floor) = sent_at.checked_add_duration(Duration::from_secs(1)) {
+        earliest_floor = Some(match earliest_floor {
+          Some(prev) if prev <= floor => prev,
+          _ => floor,
+        });
+      }
+      2
     };
-    if emitted.ptr() && eval(family.pick(self.ptr)) {
-      ready.ptr = true;
-    }
-    if emitted.srv() && eval(family.pick(self.srv)) {
-      ready.srv = true;
-    }
-    if emitted.txt() && eval(family.pick(self.txt)) {
-      ready.txt = true;
-    }
-    if emitted.nsec() && eval(family.pick(self.nsec)) {
-      ready.nsec = true;
-    }
-    match emitted.emitted_subtypes() {
-      respond::EmittedSubtypes::None => {}
-      respond::EmittedSubtypes::All => {
-        for sub in records.subtype_names() {
-          if eval(family.pick(self.latest_subtype(sub))) {
-            ready.subtypes.push(sub.clone());
-          }
-        }
-      }
-      respond::EmittedSubtypes::Subset(names) => {
-        for sub in names {
-          if eval(family.pick(self.latest_subtype(sub))) {
-            ready.subtypes.push(sub.clone());
-          }
-        }
+    if desired.ptr {
+      match classify(family.pick(self.ptr)) {
+        0 => ready.ptr = true,
+        1 => coalesced.ptr = true,
+        _ => {}
       }
     }
-    if !emitted.a_slice().is_empty()
-      && !records.a_addrs_slice().is_empty()
-      && eval(self.family_a_ts(records, family, sibling_a))
-    {
-      ready.a = true;
+    if desired.srv {
+      match classify(family.pick(self.srv)) {
+        0 => ready.srv = true,
+        1 => coalesced.srv = true,
+        _ => {}
+      }
     }
-    if !emitted.aaaa_slice().is_empty()
-      && !records.aaaa_addrs_slice().is_empty()
-      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
-    {
-      ready.aaaa = true;
+    if desired.txt {
+      match classify(family.pick(self.txt)) {
+        0 => ready.txt = true,
+        1 => coalesced.txt = true,
+        _ => {}
+      }
     }
-    (ready, any_deferred, defer_floor)
+    if desired.nsec {
+      match classify(family.pick(self.nsec)) {
+        0 => ready.nsec = true,
+        1 => coalesced.nsec = true,
+        _ => {}
+      }
+    }
+    for sub in &desired.subtypes {
+      match classify(family.pick(self.latest_subtype(sub))) {
+        0 => ready.subtypes.push(sub.clone()),
+        1 => coalesced.subtypes.push(sub.clone()),
+        _ => {}
+      }
+    }
+    if desired.a && !records.a_addrs_slice().is_empty() {
+      match classify(self.family_a_ts(records, family, sibling_a)) {
+        0 => ready.a = true,
+        1 => coalesced.a = true,
+        _ => {}
+      }
+    }
+    if desired.aaaa && !records.aaaa_addrs_slice().is_empty() {
+      match classify(self.family_aaaa_ts(records, family, sibling_aaaa)) {
+        0 => ready.aaaa = true,
+        1 => coalesced.aaaa = true,
+        _ => {}
+      }
+    }
+    (ready, coalesced, any_deferred, earliest_floor)
+  }
+
+  /// Return whether any RRset in `need` has NOT been multicast on `family`
+  /// within one quarter of its TTL (RFC 6762 §5.4 multicast-refresh criterion
+  /// for QU questions).
+  pub(super) fn probe_defense_needs_multicast_refresh(
+    &self,
+    records: &ServiceRecords,
+    need: ProbeDefenseRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    now: I,
+  ) -> bool {
+    let quarter_ttl = Duration::from_millis(u64::from(records.ttl_secs()).saturating_mul(250));
+    let stale = |ts: Option<I>| -> bool {
+      match ts {
+        None => true,
+        Some(sent_at) => now
+          .checked_duration_since(sent_at)
+          .is_some_and(|age| age >= quarter_ttl),
+      }
+    };
+    (need.srv && stale(family.pick(self.srv)))
+      || (need.txt && stale(family.pick(self.txt)))
+      || (need.nsec && stale(family.pick(self.nsec)))
+      || (need.a
+        && !records.a_addrs_slice().is_empty()
+        && stale(self.family_a_ts(records, family, sibling_a)))
+      || (need.aaaa
+        && !records.aaaa_addrs_slice().is_empty()
+        && stale(self.family_aaaa_ts(records, family, sibling_aaaa)))
   }
 
   /// Filter a [`ProbeDefenseRecords`] on `family` at `now` against RFC 6762
