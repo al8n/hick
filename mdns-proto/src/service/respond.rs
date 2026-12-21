@@ -411,7 +411,7 @@ pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
 ///
 /// [`INSTANCE_NSEC_TYPES`] — plus A and/or AAAA when the HOST name IS the
 /// instance name and the corresponding address slice is non-empty, because then
-/// [`write_announce`] emits those address records at this very name (it writes
+/// [`write_announce_with_nsec`] emits those address records at this very name (it writes
 /// them at `records.host()`, and the two names are one).
 ///
 /// ONE home for that union, because two sides read it and they used to keep a
@@ -660,7 +660,7 @@ pub(crate) enum RecordSection {
 /// answers for rdata, and it lives beside that function for the same reason:
 /// "what this endpoint transmitted" gets ONE description, so the endpoint's
 /// relinquished-history screen cannot drift from the encoders it is describing.
-/// Both of this crate's positive multicast encoders — [`write_announce`] and
+/// Both of this crate's positive multicast encoders — [`write_announce_with_nsec`] and
 /// [`write_announce_filtered`] — write:
 ///
 /// * the unique instance SRV / TXT and the host A / AAAA in the ANSWER section,
@@ -728,7 +728,7 @@ pub(crate) const fn transmitted_envelope(
 /// these encoders never write.
 ///
 /// The ONE statement of the record-to-owner rule, and it lives beside the
-/// encoders because they are what make it true: [`write_announce`] and
+/// encoders because they are what make it true: [`write_announce_with_nsec`] and
 /// [`write_announce_filtered`] push the service-type PTR at
 /// `records.service_type()`, the SRV and TXT at `records.instance()`, every
 /// A / AAAA at `records.host()`, and [`push_service_nsec`] the §6.1 NSEC at

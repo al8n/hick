@@ -3578,6 +3578,7 @@ fn sibling_host_overlap_suppresses_standalone_instance_nsec() {
   use rand::SeedableRng;
 
   use crate::{
+    ServiceState,
     config::ServiceSpec,
     records::ServiceRecords,
     transmit::TransmitDelivery,
@@ -3740,6 +3741,7 @@ fn same_source_independent_meta_queries_do_not_share_known_answers() {
   use rand::SeedableRng;
 
   use crate::{
+    ServiceState,
     config::ServiceSpec,
     records::ServiceRecords,
     transmit::TransmitDelivery,
@@ -3863,6 +3865,7 @@ fn interleaved_question_preserves_multipacket_tc_continuation_end_to_end() {
   use rand::SeedableRng;
 
   use crate::{
+    ServiceState,
     config::ServiceSpec,
     records::ServiceRecords,
     transmit::TransmitDelivery,

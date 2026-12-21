@@ -229,6 +229,7 @@ fn write_announce_filtered_reports_emitted_groups() {
       super::ResponseOptions {
         require_instance_nsec: true,
         positives_requested: false,
+        suppress_instance_nsec: false,
       },
       |rt, _| rt != crate::wire::ResourceType::Nsec,
     ),
