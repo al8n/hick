@@ -152,9 +152,16 @@ where
   /// Returns [`RegisterServiceError::ServiceTypeIsRoot`] if `service_type` is
   /// the DNS root (the empty [`Name`]). RFC 6763 §4.1.2 defines `<Service>` as
   /// exactly two labels, so the root can never be valid — checked before, and
-  /// independently of, the parent-label-sequence test below, because the root
+  /// independently of, [`RegisterServiceError::InvalidServiceType`] and
+  /// [`RegisterServiceError::ServiceTypeNotParent`], because the root
   /// genuinely IS the immediate parent of any single-label `instance` and so
-  /// would otherwise pass it.
+  /// would otherwise pass the parent check.
+  ///
+  /// Returns [`RegisterServiceError::InvalidServiceType`] if `service_type` is
+  /// non-root but does not follow RFC 6763 §4.1.2 / §7.2 `<Service>.<Domain>`
+  /// structure (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a
+  /// 1-to-15-character underscore-prefixed ASCII service label and at least one
+  /// `<Domain>` label).
   ///
   /// Returns [`RegisterServiceError::ServiceTypeNotParent`] if `service_type`
   /// is not the parent label sequence of `instance` — i.e. `instance` is not
@@ -209,6 +216,16 @@ where
     if spec.records().service_type().is_empty() {
       return Err(RegisterServiceError::ServiceTypeIsRoot(
         spec.records().instance().clone(),
+      ));
+    }
+    // Enforce RFC 6763 §4.1.2 `<Service>.<Domain>` structure
+    // (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a non-empty
+    // `<Domain>` suffix). Checked after `ServiceTypeIsRoot` and before
+    // `ServiceTypeNotParent` so malformed service types are rejected before
+    // any name is reserved.
+    if !spec.records().service_type().is_valid_service_type() {
+      return Err(RegisterServiceError::InvalidServiceType(
+        spec.records().service_type().clone(),
       ));
     }
     // `service_type` must be the parent label sequence of `instance`
@@ -660,6 +677,38 @@ where
     self.enqueue_rename_withdrawal(handoff, now, holds_name);
   }
 
+  /// Whether any other registered route on this endpoint (or the shared DNS-SD
+  /// service-type enumeration meta owner) publishes records at the instance
+  /// name of route `key`.
+  ///
+  /// When another route publishes `A`/`AAAA` (as its host) or `PTR` (as its
+  /// service type, subtype, or the `_services._dns-sd._udp.local.` meta owner)
+  /// at this route's instance name, this single `Service` is not the sole
+  /// publisher at that owner name and must not emit a synthesized instance NSEC
+  /// whose bitmap would falsely negative-cache the sibling's live records.
+  fn instance_overlaps_other_role(&self, key: usize) -> bool {
+    let Some(route) = self.services.get(key) else {
+      return true;
+    };
+    let inst = route.name();
+    if inst.as_str().eq_ignore_ascii_case(DNS_SD_META_QUERY_NAME) {
+      return true;
+    }
+    for (other_key, other) in self.services.iter() {
+      if other_key == key {
+        continue;
+      }
+      if other.service_type().same_owner(inst)
+        || other.subtypes.iter().any(|s| s.same_owner(inst))
+        || (other.host().same_owner(inst)
+          && (!other.a_addrs().is_empty() || !other.aaaa_addrs().is_empty()))
+      {
+        return true;
+      }
+    }
+    false
+  }
+
   /// Produce the next outgoing datagram for a registered service, if one is due.
   /// Writes into `buf` and returns the [`Transmit`] descriptor.
   ///
@@ -703,6 +752,7 @@ where
     let Some(key) = self.service_key(handle) else {
       return Ok(None);
     };
+    let allow_instance_nsec = !self.instance_overlaps_other_role(key);
     let Self {
       services, flood, ..
     } = self;
@@ -713,6 +763,7 @@ where
       return Ok(None);
     }
     route.proto.defer_first_probe_under_flood(now, flood);
+    route.proto.set_instance_nsec_allowed(allow_instance_nsec);
     route.proto.poll_transmit(now, buf)
   }
 

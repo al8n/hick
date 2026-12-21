@@ -318,6 +318,9 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        if emitted.nsec() && delivery.all_delivered() {
+          self.satisfy_pending_nsec_demand(now);
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -440,6 +443,12 @@ where
           // on the link, and the next winning `ProbeProposal` was then dropped
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
+          if emitted.nsec()
+            && matches!(class, SendClass::Multicast)
+            && delivery.all_delivered()
+          {
+            self.satisfy_pending_nsec_demand(now);
+          }
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -536,9 +545,10 @@ where
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),
             );
-            if instance.is_empty() {
-              // §7.1 trimmed every instance record: the old name put nothing in
-              // any peer cache, so it has nothing to withdraw.
+            if !instance.has_wire_records() {
+              // §7.1 trimmed every instance record and no instance NSEC went
+              // out: the old name put nothing on the wire, so it has nothing to
+              // withdraw or screen in relinquished history.
               return;
             }
             // The old name's exposure is per family for the same reason the

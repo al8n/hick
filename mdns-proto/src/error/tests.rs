@@ -72,7 +72,18 @@ fn heap_error_enums_implement_eq() {
       stype.clone(),
       inst.clone(),
     )),
-    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(stype, inst))
+    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(
+      stype.clone(),
+      inst.clone(),
+    ))
+  );
+  assert_eq!(
+    RegisterServiceError::InvalidServiceType(stype.clone()),
+    RegisterServiceError::InvalidServiceType(stype.clone())
+  );
+  assert_ne!(
+    RegisterServiceError::InvalidServiceType(stype),
+    RegisterServiceError::ServiceTypeIsRoot(inst)
   );
 
   let c1 = CancelQueryError::QueryNotFound(QueryHandle::from_raw(7));

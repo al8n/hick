@@ -232,6 +232,56 @@ impl Name {
       None => !other_trimmed.is_empty() && trim(self.as_str()).is_empty(),
     }
   }
+
+  /// Returns `true` if `self` is a structurally valid RFC 6763 §4.1.2 / §7.2
+  /// `<Service>.<Domain>` service type: `_<app>._tcp.<domain>` or
+  /// `_<app>._udp.<domain>`, with a non-empty `<Domain>` suffix (at least one
+  /// label) and an underscore-prefixed ASCII service label (`[A-Za-z0-9-]`, 1
+  /// to 15 characters excluding the leading underscore, at least one ASCII
+  /// letter, no leading, trailing, or consecutive hyphens).
+  pub(crate) fn is_valid_service_type(&self) -> bool {
+    let trimmed = match self.as_str().strip_suffix('.') {
+      Some(rest) => rest,
+      None => self.as_str(),
+    };
+    if trimmed.is_empty() {
+      return false;
+    }
+    let mut labels = trimmed.split('.');
+    let Some(app) = labels.next() else {
+      return false;
+    };
+    let Some(proto) = labels.next() else {
+      return false;
+    };
+    // Require at least one `<Domain>` label after `_<app>._<proto>`.
+    if labels.next().is_none() {
+      return false;
+    }
+    if !proto.eq_ignore_ascii_case("_tcp") && !proto.eq_ignore_ascii_case("_udp") {
+      return false;
+    }
+    let Some(rest) = app.strip_prefix('_') else {
+      return false;
+    };
+    if rest.is_empty()
+      || rest.len() > 15
+      || rest.starts_with('-')
+      || rest.ends_with('-')
+      || rest.contains("--")
+    {
+      return false;
+    }
+    let mut has_letter = false;
+    for b in rest.bytes() {
+      if b.is_ascii_alphabetic() {
+        has_letter = true;
+      } else if !b.is_ascii_digit() && b != b'-' {
+        return false;
+      }
+    }
+    has_letter
+  }
 }
 
 impl core::fmt::Display for Name {

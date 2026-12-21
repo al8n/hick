@@ -706,7 +706,7 @@ fn a_handle_retained_past_its_terminal_cannot_address_the_lookup_that_reused_its
   // A zero timeout runs the whole first lookup inside one tick, so the slot is
   // free again with no sleeping and nothing that depends on what is on the link.
   let first = mdns
-    .browse(QueryParam::new(name("_hick-mio-aba-one._tcp.local.")).with_timeout(Duration::ZERO))
+    .browse(QueryParam::new(name("_hm-aba-one._tcp.local.")).with_timeout(Duration::ZERO))
     .expect("the first browse starts");
   mdns.tick().expect("tick");
   assert!(
@@ -717,9 +717,7 @@ fn a_handle_retained_past_its_terminal_cannot_address_the_lookup_that_reused_its
   assert!(mdns.lookups.is_empty(), "so its slot is free for reuse");
 
   let second = mdns
-    .browse(
-      QueryParam::new(name("_hick-mio-aba-two._tcp.local.")).with_timeout(Duration::from_secs(60)),
-    )
+    .browse(QueryParam::new(name("_hm-aba-two._tcp.local.")).with_timeout(Duration::from_secs(60)))
     .expect("the second browse starts");
   // Load-bearing: without slot reuse this test proves nothing at all.
   assert_eq!(
@@ -780,9 +778,7 @@ fn a_lookup_deadline_wakes_the_loop_with_no_subquery_to_announce_it() {
     "an endpoint with nothing scheduled blocks indefinitely"
   );
   mdns
-    .browse(
-      QueryParam::new(name("_hick-mio-timeout._tcp.local.")).with_timeout(Duration::from_secs(60)),
-    )
+    .browse(QueryParam::new(name("_hm-timeout._tcp.local.")).with_timeout(Duration::from_secs(60)))
     .expect("browse starts");
   // Strip everything else that could announce a deadline, leaving only the
   // lookup's own. Both removals model real driver states: `drain_transmits`
@@ -913,8 +909,7 @@ fn a_browses_first_leg_lands_on_the_lookup_deadline_it_was_opened_with() {
   // against the lookup now, so it coincides by construction.
   let lookup = mdns
     .browse(
-      QueryParam::new(name("_hick-mio-first-leg._tcp.local."))
-        .with_timeout(Duration::from_secs(60)),
+      QueryParam::new(name("_hm-first-leg._tcp.local.")).with_timeout(Duration::from_secs(60)),
     )
     .expect("browse starts");
   let deadline = lookup_deadline(&mdns, lookup);
@@ -1261,8 +1256,8 @@ fn a_tick_that_crosses_the_deadline_mid_tick_does_no_lookup_work() {
   let Some(mut mdns) = test_support::loopback_mdns_v4_only() else {
     return;
   };
-  let service = name("_hick-mio-midtick._tcp.local.");
-  let instance = name("i._hick-mio-midtick._tcp.local.");
+  let service = name("_hm-midtick._tcp.local.");
+  let instance = name("i._hm-midtick._tcp.local.");
   let host = name("hick-mio-midtick-host.local.");
   let lookup = browse_one_answer_short(
     &mut mdns,
@@ -1276,7 +1271,7 @@ fn a_tick_that_crosses_the_deadline_mid_tick_does_no_lookup_work() {
     &mut mdns,
     &service,
     &host,
-    &name("j._hick-mio-midtick._tcp.local."),
+    &name("j._hm-midtick._tcp.local."),
   );
 
   // Readable-but-empty: the stall is charged on the read attempt, and the real
@@ -1418,8 +1413,8 @@ fn a_window_that_shuts_mid_walk_retires_the_lookup_uncollected() {
   let Some(mut mdns) = test_support::loopback_mdns_v4_only() else {
     return;
   };
-  let service = name("_hick-mio-midwalk._tcp.local.");
-  let instance = name("i._hick-mio-midwalk._tcp.local.");
+  let service = name("_hm-midwalk._tcp.local.");
+  let instance = name("i._hm-midwalk._tcp.local.");
   let host = name("hick-mio-midwalk-host.local.");
   let lookup = browse_one_answer_short(
     &mut mdns,
@@ -1433,7 +1428,7 @@ fn a_window_that_shuts_mid_walk_retires_the_lookup_uncollected() {
     &mut mdns,
     &service,
     &host,
-    &name("j._hick-mio-midwalk._tcp.local."),
+    &name("j._hm-midwalk._tcp.local."),
   );
 
   #[cfg(feature = "stats")]

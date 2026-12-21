@@ -885,8 +885,8 @@ fn only_an_unproven_link_may_skip(what: &str) {
 
 #[tokio::test]
 async fn loopback_ptr_query_returns_instance() {
-  const SVC: &str = "_agnostic-mdns-test-ptr-v06._tcp.local.";
-  const INST: &str = "TestPtr._agnostic-mdns-test-ptr-v06._tcp.local.";
+  const SVC: &str = "_hick-ptr-v06._tcp.local.";
+  const INST: &str = "TestPtr._hick-ptr-v06._tcp.local.";
   const HOST: &str = "test-ptr-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -912,8 +912,8 @@ async fn loopback_ptr_query_returns_instance() {
 
 #[tokio::test]
 async fn loopback_srv_query_returns_target() {
-  const SVC: &str = "_agnostic-mdns-test-srv-v06._tcp.local.";
-  const INST: &str = "TestSrv._agnostic-mdns-test-srv-v06._tcp.local.";
+  const SVC: &str = "_hick-srv-v06._tcp.local.";
+  const INST: &str = "TestSrv._hick-srv-v06._tcp.local.";
   const HOST: &str = "test-srv-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -939,8 +939,8 @@ async fn loopback_srv_query_returns_target() {
 
 #[tokio::test]
 async fn loopback_a_query_returns_address() {
-  const SVC: &str = "_agnostic-mdns-test-a-v06._tcp.local.";
-  const INST: &str = "TestA._agnostic-mdns-test-a-v06._tcp.local.";
+  const SVC: &str = "_hick-a-v06._tcp.local.";
+  const INST: &str = "TestA._hick-a-v06._tcp.local.";
   const HOST: &str = "test-a-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -972,8 +972,8 @@ async fn loopback_a_query_returns_address() {
 
 #[tokio::test]
 async fn loopback_aaaa_query_returns_address() {
-  const SVC: &str = "_agnostic-mdns-test-aaaa-v06._tcp.local.";
-  const INST: &str = "TestAaaa._agnostic-mdns-test-aaaa-v06._tcp.local.";
+  const SVC: &str = "_hick-aaaa-v06._tcp.local.";
+  const INST: &str = "TestAaaa._hick-aaaa-v06._tcp.local.";
   const HOST: &str = "test-aaaa-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -1005,8 +1005,8 @@ async fn loopback_aaaa_query_returns_address() {
 
 #[tokio::test]
 async fn loopback_txt_query_returns_payload() {
-  const SVC: &str = "_agnostic-mdns-test-txt-v06._tcp.local.";
-  const INST: &str = "TestTxt._agnostic-mdns-test-txt-v06._tcp.local.";
+  const SVC: &str = "_hick-txt-v06._tcp.local.";
+  const INST: &str = "TestTxt._hick-txt-v06._tcp.local.";
   const HOST: &str = "test-txt-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -1032,8 +1032,8 @@ async fn loopback_txt_query_returns_payload() {
 
 #[tokio::test]
 async fn loopback_any_query_returns_full_record_set() {
-  const SVC: &str = "_agnostic-mdns-test-any-v06._tcp.local.";
-  const INST: &str = "TestAny._agnostic-mdns-test-any-v06._tcp.local.";
+  const SVC: &str = "_hick-any-v06._tcp.local.";
+  const INST: &str = "TestAny._hick-any-v06._tcp.local.";
   const HOST: &str = "test-any-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -1066,8 +1066,8 @@ async fn loopback_any_query_returns_full_record_set() {
 /// A/AAAA chained by the `Lookup`).
 #[tokio::test]
 async fn loopback_browse_resolves_service_entry() {
-  const SVC: &str = "_agnostic-mdns-test-browse-v06._tcp.local.";
-  const INST: &str = "TestBrowse._agnostic-mdns-test-browse-v06._tcp.local.";
+  const SVC: &str = "_hick-brw-v06._tcp.local.";
+  const INST: &str = "TestBrowse._hick-brw-v06._tcp.local.";
   const HOST: &str = "test-browse-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -1145,8 +1145,8 @@ async fn loopback_browse_resolves_service_entry() {
 /// `resolve_host`: plain mDNS hostname resolution (A/AAAA), no DNS-SD chain.
 #[tokio::test]
 async fn loopback_resolve_host_returns_addresses() {
-  const SVC: &str = "_agnostic-mdns-test-resolvehost-v06._tcp.local.";
-  const INST: &str = "TestResolveHost._agnostic-mdns-test-resolvehost-v06._tcp.local.";
+  const SVC: &str = "_hick-rhost-v06._tcp.local.";
+  const INST: &str = "TestResolveHost._hick-rhost-v06._tcp.local.";
   const HOST: &str = "test-resolvehost-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,
@@ -1176,8 +1176,8 @@ async fn loopback_resolve_host_returns_addresses() {
 /// skipping the PTR browse.
 #[tokio::test]
 async fn loopback_resolve_instance_returns_entry() {
-  const SVC: &str = "_agnostic-mdns-resolve-v06._tcp.local.";
-  const INST: &str = "ResolveOne._agnostic-mdns-resolve-v06._tcp.local.";
+  const SVC: &str = "_hick-res-v06._tcp.local.";
+  const INST: &str = "ResolveOne._hick-res-v06._tcp.local.";
   const HOST: &str = "resolve-one-host.local.";
   let pair = match build_pair(SVC, INST, HOST).await {
     Some(p) => p,

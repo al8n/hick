@@ -282,10 +282,7 @@ fn dropping_a_live_endpoint_does_not_panic() {
     return;
   };
   mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-dropped._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-dropped._tcp.local.", 8080))
     .expect("register_service");
   // The whole point of the degraded path: a caller that never ran the
   // `shutdown` + `is_idle` loop still gets one goodbye attempt, and dropping
