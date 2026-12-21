@@ -7,7 +7,7 @@ use async_channel::Sender;
 use hick_udp::{
   Family, MulticastOptionsV4, MulticastOptionsV6,
   interfaces::{has_addr_in, pick_default_interface_index},
-  try_bind_v4, try_bind_v6, try_join_v4, try_join_v6,
+  try_bind_v4_with_info, try_bind_v6_with_info, try_join_v4, try_join_v6,
 };
 use mdns_proto::{QuerySpec, ServiceSpec};
 
@@ -121,9 +121,17 @@ impl Endpoint {
       )));
     }
 
+    #[cfg(feature = "stats")]
+    let mut degraded_recv_timestamps: u64 = 0;
+
     let v4 = if bind_v4 {
-      match try_bind_v4(MulticastOptionsV4::new(interface_index)) {
-        Ok(std_sock) => {
+      match try_bind_v4_with_info(MulticastOptionsV4::new(interface_index)) {
+        Ok(bound) => {
+          #[cfg(feature = "stats")]
+          if !bound.recv_timestamp_enabled() {
+            degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+          }
+          let std_sock = bound.into_socket();
           debug!(interface_index, "bound v4 mDNS socket");
           match try_join_v4(&std_sock, interface_index) {
             Ok(()) => {
@@ -149,8 +157,13 @@ impl Endpoint {
     };
 
     let v6 = if bind_v6 {
-      match try_bind_v6(MulticastOptionsV6::new(interface_index)) {
-        Ok(std_sock) => {
+      match try_bind_v6_with_info(MulticastOptionsV6::new(interface_index)) {
+        Ok(bound) => {
+          #[cfg(feature = "stats")]
+          if !bound.recv_timestamp_enabled() {
+            degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+          }
+          let std_sock = bound.into_socket();
           debug!(interface_index, "bound v6 mDNS socket");
           match try_join_v6(&std_sock, interface_index) {
             Ok(()) => {
@@ -196,11 +209,19 @@ impl Endpoint {
       &mut stats_slot,
     );
 
+    #[cfg(feature = "stats")]
+    let stats =
+      stats_slot.expect("spawn always populates stats_slot when stats feature is enabled");
+    #[cfg(feature = "stats")]
+    if degraded_recv_timestamps > 0 {
+      stats.recv_timestamp_degraded_sockets(degraded_recv_timestamps);
+    }
+
     Ok(Self {
       cmd: cmd_tx,
       recv_health,
       #[cfg(feature = "stats")]
-      stats: stats_slot.expect("spawn always populates stats_slot when stats feature is enabled"),
+      stats,
     })
   }
 

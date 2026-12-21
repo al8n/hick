@@ -148,6 +148,7 @@ fn stats_round_trip() {
   // Increment counters.
   s.packets_rx(3);
   s.parse_errors(1);
+  s.recv_timestamp_degraded_sockets(2);
 
   // Gauge increment/decrement.
   s.incr_cache_size(5);
@@ -156,6 +157,7 @@ fn stats_round_trip() {
   let snap = s.snapshot();
   assert_eq!(snap.packets_rx, 3);
   assert_eq!(snap.parse_errors, 1);
+  assert_eq!(snap.recv_timestamp_degraded_sockets, 2);
   assert_eq!(snap.cache_size, 3);
   // Untouched fields stay zero.
   assert_eq!(snap.packets_tx, 0);

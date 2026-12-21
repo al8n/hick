@@ -27,7 +27,7 @@ mod family;
 pub use error::{
   BindError, BufferTooShortDetail, InterfaceNotFoundDetail, JoinError,
   MulticastHopsNotAppliedDetail, MulticastLoopNotAppliedDetail, MulticastTtlNotAppliedDetail,
-  ParseRecvMetaError, RxDestinationNotEnabledDetail,
+  ParseRecvMetaError, RecvTimestampNotEnabledDetail, RxDestinationNotEnabledDetail,
 };
 pub use family::Family;
 
@@ -44,9 +44,9 @@ pub mod sync;
 #[cfg(unix)]
 pub use multicast::recv_with_meta;
 pub use multicast::{
-  LinkDelivery, MulticastOptionsV4, MulticastOptionsV6, RX_TIMESTAMP_GRAIN, RecvMeta,
-  reports_rx_interface_v4, reports_rx_interface_v6, try_bind_v4, try_bind_v6, try_join_v4,
-  try_join_v6,
+  BoundUdpSocket, LinkDelivery, MulticastOptionsV4, MulticastOptionsV6, RX_TIMESTAMP_GRAIN,
+  RecvMeta, reports_rx_interface_v4, reports_rx_interface_v6, try_bind_v4, try_bind_v4_with_info,
+  try_bind_v6, try_bind_v6_with_info, try_join_v4, try_join_v6,
 };
 // A driver with its own `recvmsg` still has to read the kernel's `msg_flags`,
 // and what its bits mean is this crate's business rather than each driver's.

@@ -208,3 +208,138 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
 
   super::force_enumeration_for_test(None);
 }
+
+#[test]
+fn admits_ingress_witness_and_delivery_contract_is_falsifiable() {
+  use crate::constants::MDNS_IPV4_GROUP;
+
+  let Some(bound) = NonZeroU32::new(3) else {
+    return;
+  };
+  let Some(other) = NonZeroU32::new(4) else {
+    return;
+  };
+  let our_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+  let on_link_src = peer(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
+  let off_link_src = peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
+  let foreign_group = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 252));
+  let subnets = [(our_ip, 24u8)];
+  let link = bound_link_from_snapshot(3, false, &subnets, true);
+  let on_bound_if = IfaceWitness::Witnessed(bound);
+
+  // 1. Witnessed destination: mDNS group admitted regardless of source; held
+  // unicast checks source prefix; foreign group refused; foreign link refused.
+  assert_eq!(
+    admits_ingress(
+      off_link_src,
+      DestinationWitness::Witnessed(IpAddr::V4(MDNS_IPV4_GROUP)),
+      None,
+      link,
+      on_bound_if,
+    ),
+    Verdict::Admit(Admit::MdnsGroup)
+  );
+  assert_eq!(
+    admits_ingress(
+      on_link_src,
+      DestinationWitness::Witnessed(our_ip),
+      None,
+      link,
+      on_bound_if,
+    ),
+    Verdict::Admit(Admit::HeldDestination)
+  );
+  assert_eq!(
+    admits_ingress(
+      on_link_src,
+      DestinationWitness::Witnessed(foreign_group),
+      None,
+      link,
+      on_bound_if,
+    ),
+    Verdict::Refuse(Refuse::ForeignGroup)
+  );
+  assert_eq!(
+    admits_ingress(
+      on_link_src,
+      DestinationWitness::Witnessed(IpAddr::V4(MDNS_IPV4_GROUP)),
+      None,
+      link,
+      IfaceWitness::Witnessed(other),
+    ),
+    Verdict::Refuse(Refuse::ForeignLink)
+  );
+
+  // 2. Lost destination or interface witness fails closed.
+  assert_eq!(
+    admits_ingress(
+      on_link_src,
+      DestinationWitness::Lost,
+      None,
+      link,
+      on_bound_if,
+    ),
+    Verdict::Refuse(Refuse::DestinationWitnessLost)
+  );
+  assert_eq!(
+    admits_ingress(
+      on_link_src,
+      DestinationWitness::Witnessed(IpAddr::V4(MDNS_IPV4_GROUP)),
+      None,
+      link,
+      IfaceWitness::Lost,
+    ),
+    Verdict::Refuse(Refuse::IfaceWitnessLost)
+  );
+
+  // 3 & 4. Declined and Blind destination witnesses follow the exact
+  // LinkDelivery table (Broadcast -> refuse, Multicast -> BlindMulticastDelivery,
+  // Unicast/None -> source prefix arm).
+  for dst_witness in [DestinationWitness::Declined, DestinationWitness::Blind] {
+    assert_eq!(
+      admits_ingress(
+        on_link_src,
+        dst_witness,
+        Some(super::LinkDelivery::Broadcast),
+        link,
+        on_bound_if,
+      ),
+      Verdict::Refuse(Refuse::BroadcastDelivery)
+    );
+    assert_eq!(
+      admits_ingress(
+        off_link_src,
+        dst_witness,
+        Some(super::LinkDelivery::Multicast),
+        link,
+        on_bound_if,
+      ),
+      Verdict::Admit(Admit::BlindMulticastDelivery)
+    );
+    for delivery in [Some(super::LinkDelivery::Unicast), None] {
+      assert_eq!(
+        admits_ingress(on_link_src, dst_witness, delivery, link, on_bound_if),
+        Verdict::Admit(Admit::BlindSourceOnLink)
+      );
+      assert_eq!(
+        admits_ingress(off_link_src, dst_witness, delivery, link, on_bound_if),
+        Verdict::Refuse(Refuse::SourceOffLink)
+      );
+    }
+  }
+
+  // Declined and Blind interface witnesses withhold arm one's unconditional
+  // group exemption for an off-link source when no multicast delivery bit exists.
+  for iface_witness in [IfaceWitness::Declined, IfaceWitness::Blind] {
+    assert_eq!(
+      admits_ingress(
+        off_link_src,
+        DestinationWitness::Witnessed(IpAddr::V4(MDNS_IPV4_GROUP)),
+        None,
+        link,
+        iface_witness,
+      ),
+      Verdict::Refuse(Refuse::UnscopedGroupSourceOffLink)
+    );
+  }
+}

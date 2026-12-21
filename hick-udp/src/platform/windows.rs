@@ -106,10 +106,20 @@ pub(crate) fn set_recv_pktinfo_v6(sock: &UdpSocket) -> std::io::Result<()> {
   set_bool_sockopt(sock, IPPROTO_IPV6, IPV6_PKTINFO)
 }
 
+/// Kernel receive-timestamp cmsgs are not supported on Windows.
+pub(crate) const fn supports_recv_timestamp() -> bool {
+  false
+}
+
 /// No-op on Windows: kernel receive-timestamp cmsgs are out of scope here, so
 /// `RecvMeta::rx_time` is always `None`.
 pub(crate) fn set_recv_timestamp(_sock: &UdpSocket) -> std::io::Result<()> {
   Ok(())
+}
+
+/// Read-back stub on Windows where receive timestamps are unsupported.
+pub(crate) fn get_recv_timestamp(_sock: &UdpSocket) -> std::io::Result<i32> {
+  Ok(0)
 }
 
 /// No-op on Windows: inbound TTL receipt is out of scope here, so

@@ -277,6 +277,7 @@ pub mod stats {
     parse_errors: AtomicU64,
     send_errors: AtomicU64,
     recv_errors: AtomicU64,
+    recv_timestamp_degraded_sockets: AtomicU64,
     questions_rx: AtomicU64,
     answers_rx: AtomicU64,
     answers_collected: AtomicU64,
@@ -363,6 +364,10 @@ pub mod stats {
       // rising count is the degradation, and a count that stops rising while the
       // endpoint reports no traffic is the deafness.
       recv_errors => "mdns_recv_errors",
+      // Bound mDNS multicast sockets whose kernel receive timestamps could not
+      // be enabled or verified at bind time, degrading self-send matching to
+      // content-only (`MatchMode::Degraded`) for the life of the socket.
+      recv_timestamp_degraded_sockets => "mdns_recv_timestamp_degraded_sockets",
       questions_rx => "mdns_questions_rx",
       answers_rx => "mdns_answers_rx",
       answers_collected => "mdns_answers_collected",
@@ -428,6 +433,7 @@ pub mod stats {
         parse_errors: self.parse_errors.load(Relaxed),
         send_errors: self.send_errors.load(Relaxed),
         recv_errors: self.recv_errors.load(Relaxed),
+        recv_timestamp_degraded_sockets: self.recv_timestamp_degraded_sockets.load(Relaxed),
         questions_rx: self.questions_rx.load(Relaxed),
         answers_rx: self.answers_rx.load(Relaxed),
         answers_collected: self.answers_collected.load(Relaxed),
@@ -492,6 +498,10 @@ pub mod stats {
     /// Receive calls that failed without consuming a datagram (see the counter
     /// declaration for why this is not `packets_dropped`).
     pub recv_errors: u64,
+    /// Bound mDNS multicast sockets on which kernel receive timestamps could
+    /// not be enabled or verified at bind time (running self-send matching in
+    /// content-only `Degraded` mode for the life of the socket).
+    pub recv_timestamp_degraded_sockets: u64,
     pub questions_rx: u64,
     pub answers_rx: u64,
     pub answers_collected: u64,

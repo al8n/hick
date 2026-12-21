@@ -292,36 +292,14 @@ pub(crate) fn set_recv_pktinfo_v4(_sock: &UdpSocket) -> std::io::Result<()> {
   Ok(())
 }
 
-/// Enable the BSD IPv4 receive-metadata pair — `IP_RECVDSTADDR`, which delivers
-/// the IP header destination as a bare `struct in_addr`, and `IP_RECVIF`, which
-/// delivers the receiving interface as a `struct sockaddr_dl` — so
-/// [`crate::parse_dstaddr_recvif_v4`] has something to parse.
+/// Enable the BSD IPv4 receive-metadata pair — `IP_RECVDSTADDR` and
+/// `IP_RECVIF` — so [`crate::parse_dstaddr_recvif_v4`] has something to parse.
 ///
-/// The BSD counterpart of `set_recv_pktinfo_v4`, and gated on the
-/// `has_ip_dstaddr_recvif` capability cfg (see `build.rs` for the four evidence
-/// items it rests on). Both options are `int`-valued booleans in every one of
-/// the four kernels' `ip_ctloutput`, so they may go through the
-/// `set_bool_sockopt` chokepoint.
-///
-/// # Both, or neither, and the bind fails
-///
-/// NOT best-effort, and not for the intuitive reason: an enable that failed
-/// silently would NOT make the socket deaf. A missing, non-truncated cmsg is
-/// `Declined`, and `hick_onlink::admits_ingress` passes `Declined` exactly as it
-/// passes `Blind`. What it costs is a REFUSAL, quietly and for the life of the
-/// socket, and which refusal depends on which option went missing — because
-/// these are two cmsgs and not one `IP_PKTINFO`:
-///
-/// * without `IP_RECVDSTADDR` the destination partition is gone
-///   (`Refuse::ForeignGroup`, `BroadcastAddressed`, `DestinationNotHeld`, …)
-///   while `Refuse::ForeignLink` still refuses on the interface index;
-/// * without `IP_RECVIF` the interface index is `Declined`, so `ForeignLink` is
-///   unreachable for IPv4, while every destination refusal still fires.
-///
-/// `?` on the first is what keeps this crate from CREATING that state: the two
-/// are separate `setsockopt` calls but one capability, and the read-back in
-/// `crate::multicast::verify_rx_dstaddr_recvif_v4` catches the case a kernel
-/// creates by accepting both calls and honouring one.
+/// Both options are required (failing the bind on error and verified by
+/// `crate::multicast::verify_rx_dstaddr_recvif_v4`): silently dropping either
+/// leaves that witness `Declined` for the life of the socket. See
+/// [`hick_onlink::admits_ingress`] for the authoritative admission rules under
+/// `Declined` witnesses.
 ///
 /// rustix has no setter for either option (see the module docs).
 #[cfg(has_ip_dstaddr_recvif)]
@@ -399,6 +377,37 @@ pub(crate) fn set_recv_timestamp(sock: &UdpSocket) -> std::io::Result<()> {
   #[cfg(not(recv_timestamp_ns))]
   let optname = libc::SO_TIMESTAMP;
   set_bool_sockopt(sock, libc::SOL_SOCKET, optname)
+}
+
+/// Whether this target supports enabling kernel receive-timestamp cmsgs.
+#[cfg(has_recv_timestamp)]
+pub(crate) const fn supports_recv_timestamp() -> bool {
+  true
+}
+
+/// Whether this target supports enabling kernel receive-timestamp cmsgs.
+#[cfg(not(has_recv_timestamp))]
+pub(crate) const fn supports_recv_timestamp() -> bool {
+  false
+}
+
+/// Read back the kernel receive-timestamp sockopt (`SO_TIMESTAMPNS` or
+/// `SO_TIMESTAMP`) through the existing `get_int_sockopt` chokepoint.
+/// Non-zero means enabled (Linux returns `1`; macOS/BSD may return the
+/// `SO_TIMESTAMP` bitmask or `1`); `0` means not enabled.
+#[cfg(has_recv_timestamp)]
+pub(crate) fn get_recv_timestamp(sock: &UdpSocket) -> std::io::Result<i32> {
+  #[cfg(recv_timestamp_ns)]
+  let optname = libc::SO_TIMESTAMPNS;
+  #[cfg(not(recv_timestamp_ns))]
+  let optname = libc::SO_TIMESTAMP;
+  get_int_sockopt(sock, libc::SOL_SOCKET, optname)
+}
+
+/// Fallback where no receive-timestamp cmsg is wired up.
+#[cfg(not(has_recv_timestamp))]
+pub(crate) fn get_recv_timestamp(_sock: &UdpSocket) -> std::io::Result<i32> {
+  Ok(0)
 }
 
 /// Fallback where no receive-timestamp cmsg is wired up: no-op. See the
@@ -510,26 +519,13 @@ fn set_bool_sockopt(
 }
 
 /// The SINGLE `libc::getsockopt` call site in the crate: read back an
-/// arbitrary `c_int`-valued sockopt. It has exactly two callers, and each is
-/// read back for a DIFFERENT reason:
+/// arbitrary `c_int`-valued sockopt (`get_multicast_hops_v6`,
+/// `get_recv_dstaddr_recvif_v4`, and `get_recv_timestamp`).
 ///
-///   * `get_multicast_hops_v6` just below, so `crate::multicast::try_bind_v6`
-///     can confirm `set_multicast_hops_v6` actually took — see that function's
-///     doc for the RFC 6762 §11 justification and the Linux wrong-level history
-///     that makes a read-back necessary for that option;
-///   * `get_recv_dstaddr_recvif_v4` above, not for a known defect but because
-///     three of the four targets it runs on have no CI runner, so an on-bind
-///     check is the only execution `build.rs`'s evidence item 1 can point at
-///     there.
-///
-/// Nothing else is read back THROUGH HERE. The two IPv4 multicast scalars are
-/// read back too — see `get_multicast_loop_v4` / `get_multicast_ttl_v4` — but
-/// through `std`, in both directions, because this chokepoint is `c_int`-only
-/// and their whole subject is that their width is not `c_int` everywhere. The
-/// remaining rustix-covered setters have no comparable known defect, and the
-/// remaining receive-cmsg enablers (`set_recv_timestamp`, `set_recv_ttl_v4`,
-/// `set_recv_hoplimit_v6`) are deliberately best-effort and feed only
-/// diagnostics, so confirming them would add a syscall without adding safety.
+/// The two IPv4 multicast scalars are read back through `std` instead
+/// (`get_multicast_loop_v4` / `get_multicast_ttl_v4`) because their width is
+/// not `c_int` everywhere. `set_recv_ttl_v4` and `set_recv_hoplimit_v6` feed
+/// only diagnostics and are not read back.
 ///
 /// Valid ONLY for genuinely `int`-sized options — the same caveat as
 /// `set_int_sockopt` above applies to the read side. A `getsockopt` that

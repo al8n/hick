@@ -16,7 +16,7 @@ use hick_udp::{
   Family, MulticastOptionsV4, MulticastOptionsV6,
   interfaces::{has_addr_in, pick_default_interface_index},
   onlink::{collect_local_subnets_checked, is_loopback_interface},
-  try_bind_v4, try_bind_v6, try_join_v4, try_join_v6,
+  try_bind_v4_with_info, try_bind_v6_with_info, try_join_v4, try_join_v6,
 };
 use mdns_proto::{
   Name, QuerySpec, ServiceSpec,
@@ -90,9 +90,17 @@ impl Endpoint {
       )));
     }
 
+    #[cfg(feature = "stats")]
+    let mut degraded_recv_timestamps: u64 = 0;
+
     let std_v4 = if bind_v4 {
-      match try_bind_v4(MulticastOptionsV4::new(interface_index)) {
-        Ok(s) => {
+      match try_bind_v4_with_info(MulticastOptionsV4::new(interface_index)) {
+        Ok(bound) => {
+          #[cfg(feature = "stats")]
+          if !bound.recv_timestamp_enabled() {
+            degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+          }
+          let s = bound.into_socket();
           debug!(interface_index, "bound v4 mDNS socket");
           // Fail construction on a join error: a bound-but-unjoined socket can
           // send but never receives multicast, making the endpoint silently
@@ -117,8 +125,13 @@ impl Endpoint {
     };
 
     let std_v6 = if bind_v6 {
-      match try_bind_v6(MulticastOptionsV6::new(interface_index)) {
-        Ok(s) => {
+      match try_bind_v6_with_info(MulticastOptionsV6::new(interface_index)) {
+        Ok(bound) => {
+          #[cfg(feature = "stats")]
+          if !bound.recv_timestamp_enabled() {
+            degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+          }
+          let s = bound.into_socket();
           debug!(interface_index, "bound v6 mDNS socket");
           match try_join_v6(&s, interface_index) {
             Ok(()) => debug!(interface_index, "joined v6 mDNS multicast group"),
@@ -169,6 +182,11 @@ impl Endpoint {
       let (subnets, known) = collect_local_subnets_checked(interface_index);
       st.local_subnets = subnets;
       st.local_subnets_known = known;
+      #[cfg(feature = "stats")]
+      if degraded_recv_timestamps > 0 {
+        st.stats
+          .recv_timestamp_degraded_sockets(degraded_recv_timestamps);
+      }
     }
 
     let driver_fut = run(inner.clone(), sock_v4, sock_v6);

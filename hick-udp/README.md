@@ -93,54 +93,16 @@ stands in for execution on them. `build.rs` records, at the
 `has_ip_dstaddr_recvif` emit site, the four evidence items the capability rests
 on and where each has run.
 
-A datagram that arrives with **no control message at all** is a different thing,
-and it does **not** fail closed. `recv_with_meta` reports it as a `Declined`
-witness, and `hick-onlink`'s rule treats `Declined` exactly like `Blind`: it
-passes the interface stage and takes the residual arm — the kernel's
-`LinkDelivery` class where the target reports one, and RFC 6762 §11's
-source-prefix rule otherwise. The isolation **degrades** for that datagram; it is
-not refused. That is deliberate: every BSD builds its ancillary mbufs with
-`M_NOWAIT` and skips the cmsg with no error, no counter and no truncation flag
-when the allocation fails, so refusing there would take a responder off the air
-during exactly the flood that caused the shortage. The one absence that *does*
-refuse is `Lost` — `MSG_CTRUNC`, meaning the kernel had the fact and **our**
-buffer could not hold it — and `CmsgBuf` is sized (512 bytes against a worst case
-near 152) so that flag is a defect report rather than something the wire can
-provoke.
+A datagram that arrives with no control message (`Declined` witness, e.g. a BSD
+kernel skipping ancillary mbufs under `M_NOWAIT` pressure) degrades rather than
+refusing unconditionally, while `MSG_CTRUNC` (`Lost` witness) fails closed. For
+the authoritative per-witness (`Witnessed`, `Lost`, `Declined`, `Blind`) and
+per-`LinkDelivery` admission rules, see [`hick_onlink::admits_ingress`].
 
-Those two facts together are why the enable is checked rather than assumed. An
-enable that failed silently would **not** make the responder deaf. It would cost
-a **refusal**, permanently and quietly, while the endpoint went on answering —
-and which refusal depends on which option went missing, because the BSD row is
-two cmsgs rather than one:
-
-| lost | destination | interface | what stops refusing |
-|---|---|---|---|
-| `IP_PKTINFO` / `IPV6_PKTINFO` (one cmsg) | `Declined` | `Declined` | the interface stage *and* the whole destination partition |
-| `IP_RECVDSTADDR` only | `Declined` | still witnessed | `ForeignGroup`, `BroadcastAddressed`, `DestinationNotHeld`, … — `ForeignLink` still works |
-| `IP_RECVIF` only | still witnessed | `Declined` | `ForeignLink` for IPv4 — every destination refusal still fires |
-
-None of those is "isolating nothing", and none is silent: an IPv6 peer's scope id
-remains a second interface witness, and the drivers count every degraded
-admission on `ingress_witness_declined`. What survives on the destination side
-depends entirely on the kernel's coarse delivery class, so it is enumerated
-rather than summarised — a general sentence here has been wrong three times:
-
-| kernel `LinkDelivery` | where it occurs | verdict with no destination witness |
-|---|---|---|
-| `Broadcast` | OpenBSD / NetBSD only (`MSG_BCAST`) | **refused**, `BroadcastDelivery` |
-| `Multicast` | OpenBSD / NetBSD only (`MSG_MCAST`) | **admitted**, `BlindMulticastDelivery` — any source, any group, and the source arm never runs |
-| `Unicast` | OpenBSD / NetBSD only | source arm — `SourceOffLink` refuses an out-of-prefix source |
-| absent (`None`) | every other supported target | source arm — `SourceOffLink` refuses an out-of-prefix source |
-
-The `Multicast` row is the one that keeps catching people out: `admits_ingress`
-answers it immediately, so an out-of-prefix multicast source is **admitted** and
-`SourceOffLink` never gets a say.
-
-What justifies failing the bind is narrower than any of that and still enough:
-losing **either** witness dimension is a permanent, per-socket loss of half the
-trust boundary that no return code reported, and the read-back is the only thing
-that sees it.
+What justifies failing the bind when enabling `IP_PKTINFO` / `IPV6_RECVPKTINFO`
+or the BSD `IP_RECVDSTADDR` / `IP_RECVIF` pair fails (or reads back zero) is
+that losing either witness dimension is a permanent, per-socket loss of half the
+trust boundary.
 
 ## Installation
 

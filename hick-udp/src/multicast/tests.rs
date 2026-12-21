@@ -2779,3 +2779,100 @@ fn try_bind_v6_errors_on_nonzero_index_with_no_ipv6_interface() {
     "expected InterfaceNotFound variant"
   );
 }
+
+/// Exercise `configure_recv_timestamp` against a real ephemeral socket:
+/// normal enable + read-back, forced zero read-back under best-effort and
+/// strict modes, and a non-zero BSD/macOS bitmask read-back.
+#[cfg(has_recv_timestamp)]
+#[test]
+fn configure_recv_timestamp_reads_back_and_enforces_strict_mode() {
+  let sock =
+    std::net::UdpSocket::bind("0.0.0.0:0").expect("binding an ephemeral UDP socket must succeed");
+
+  assert!(
+    configure_recv_timestamp(&sock, 0, "IPv4", false)
+      .expect("best-effort enable on a supported target must succeed"),
+    "kernel must hold the enabled receive-timestamp option on read-back"
+  );
+  assert!(
+    configure_recv_timestamp(&sock, 0, "IPv4", true)
+      .expect("strict enable on a supported target must succeed"),
+    "strict mode must succeed when the kernel holds the option"
+  );
+
+  // Forced non-zero bitmask (BSD/macOS SO_TIMESTAMP flag style) must pass.
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0x0400)));
+  let bitmask_res = configure_recv_timestamp(&sock, 0, "IPv4", true);
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  assert!(
+    bitmask_res.expect("non-zero bitmask read-back must verify enabled"),
+    "non-zero bitmask read-back must report enabled"
+  );
+
+  // Forced zero read-back degrades under best-effort mode.
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let degraded_res = configure_recv_timestamp(&sock, 0, "IPv4", false);
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  assert!(
+    !degraded_res.expect("zero read-back must degrade, not fail, when require=false"),
+    "zero read-back must report recv_timestamp_enabled = false"
+  );
+
+  // Forced zero read-back fails with RecvTimestampNotEnabled under strict mode.
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let strict_res = configure_recv_timestamp(&sock, 0, "IPv4", true);
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  let err = strict_res.expect_err("zero read-back must fail bind when require=true");
+  let detail = err
+    .try_unwrap_recv_timestamp_not_enabled()
+    .expect("expected BindError::RecvTimestampNotEnabled");
+  assert_eq!(detail.observed(), 0);
+}
+
+/// Pin production wiring for `try_bind_v4_with_info` and `try_bind_v6_with_info`
+/// so removing `configure_recv_timestamp` from either bind path fails CI.
+#[cfg(has_recv_timestamp)]
+#[test]
+fn try_bind_with_info_wires_recv_timestamp_verification() {
+  if let Some(bound) = expect_bind_or_skip(
+    "try_bind_v4_with_info normal",
+    try_bind_v4_with_info(MulticastOptionsV4::new(0)),
+  ) {
+    assert!(
+      bound.recv_timestamp_enabled(),
+      "supported Unix target must report recv_timestamp_enabled = true on v4"
+    );
+    let _ = bound.socket().local_addr().unwrap();
+  }
+
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let v4_degraded = try_bind_v4_with_info(MulticastOptionsV4::new(0));
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  if let Some(bound) = expect_bind_or_skip("try_bind_v4_with_info forced zero", v4_degraded) {
+    assert!(!bound.recv_timestamp_enabled());
+  }
+
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let v4_strict =
+    try_bind_v4_with_info(MulticastOptionsV4::new(0).with_require_recv_timestamp(true));
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  match v4_strict {
+    Err(BindError::Io(e)) if is_environment_refusal(&e) => {}
+    other => {
+      let err = other.expect_err("strict v4 bind must fail when read-back is 0");
+      assert!(err.is_recv_timestamp_not_enabled());
+    }
+  }
+
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(Some(0)));
+  let v6_strict =
+    try_bind_v6_with_info(MulticastOptionsV6::new(0).with_require_recv_timestamp(true));
+  FORCE_RECV_TIMESTAMP_READBACK.with(|cell| cell.set(None));
+  match v6_strict {
+    Err(BindError::Io(e)) if is_environment_refusal(&e) => {}
+    other => {
+      let err = other.expect_err("strict v6 bind must fail when read-back is 0");
+      assert!(err.is_recv_timestamp_not_enabled());
+    }
+  }
+}

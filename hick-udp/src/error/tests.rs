@@ -1,6 +1,7 @@
 use super::{
   BindError, BufferTooShortDetail, InterfaceNotFoundDetail, JoinError,
   MulticastLoopNotAppliedDetail, MulticastTtlNotAppliedDetail, ParseRecvMetaError,
+  RecvTimestampNotEnabledDetail,
 };
 
 #[test]
@@ -35,6 +36,13 @@ fn detail_accessors_and_display() {
     t.to_string(),
     "IPv4 multicast TTL not applied: requested 255, observed 0"
   );
+
+  let ts = RecvTimestampNotEnabledDetail::new(0);
+  assert_eq!(ts.observed(), 0);
+  assert_eq!(
+    ts.to_string(),
+    "kernel receive timestamps not enabled (observed 0; must be non-zero)"
+  );
 }
 
 #[test]
@@ -42,6 +50,13 @@ fn error_enum_display_and_is_variant() {
   let bind = BindError::InterfaceNotFound(InterfaceNotFoundDetail::new(3));
   assert!(bind.is_interface_not_found());
   assert_eq!(bind.to_string(), "interface index 3 not found");
+
+  let bind_ts = BindError::RecvTimestampNotEnabled(RecvTimestampNotEnabledDetail::new(0));
+  assert!(bind_ts.is_recv_timestamp_not_enabled());
+  assert_eq!(
+    bind_ts.to_string(),
+    "kernel receive timestamps not enabled (observed 0; must be non-zero)"
+  );
 
   let join = JoinError::InterfaceNotFound(InterfaceNotFoundDetail::new(4));
   assert!(join.is_interface_not_found());

@@ -49,60 +49,11 @@ pub const fn reports_rx_interface(src: SocketAddr) -> bool {
   }
 }
 
-/// Addresses + prefix lengths configured on the bound interface. Scoped to the
-/// BOUND interface only — not every local NIC — so the §11 fallback cannot be
-/// widened by an unrelated interface's subnet. An `iface_index` of `0` names no
-/// interface and so enumerates nothing; it must never stand in for "every NIC".
-///
-/// # `addr()`, not a network address, and both §11 arms depend on that
-///
-/// Each entry pairs the interface's **assigned** address with its prefix length.
-/// The source arm reads it as an address *and mask*, which is §11's own unicast
-/// comparison. `is_bound_address` reads the address alone, which is how a
-/// recovered destination is recognised as one addressed to this host. So this
-/// one enumeration answers both of §11's arms and there is nothing to derive.
-///
-/// # A failed enumeration is deliberately read as "no evidence"
-///
-/// Every fallible read below collapses to *nothing collected*, which is the
-/// opposite direction from a driver's bind, where the same collapse is a defect:
-/// there a failed family read masquerades as a family with no address and
-/// silently binds the wrong thing, so it propagates. Here the caller is the
-/// §11 trust boundary and the answer it needs is a yes or a no, and
-/// `src_on_local_link` admits a source **only** on positive on-link evidence —
-/// so an empty list is a refusal there, and a refusal is what an interface
-/// nobody could read must produce. Returning a `Result` here would only move the
-/// same decision one frame up.
-///
-/// The cost is the fail-closed one and it is bounded: while the read fails, a
-/// global-address on-link peer is treated as off-link and dropped. Group
-/// destinations and a loopback-bound endpoint's own traffic short-circuit
-/// before this list decides anything.
-///
-/// An EMPTY list is read as "could not enumerate" at the destination test and as
-/// "no prefix matches" at the source test, which are not in tension: [the arm
-/// that takes it](admits_ingress) hands such a destination to the source arm,
-/// and the source arm then refuses everything but a loopback-bound endpoint's
-/// own traffic. A PARTIAL list — one family read succeeded and the other did not
-/// — is not distinguished from an interface that genuinely holds no address of
-/// that family, and both fail closed for that family at both arms.
-///
-/// # What this does NOT enumerate, named rather than implied
-///
-/// **Anycast addresses.** `ipv4_addrs`/`ipv6_addrs` are the only accessors
-/// `getifs` 0.6.1 offers, and on Linux its netlink reader consumes `IFA_LOCAL`
-/// and `IFA_ADDRESS` only (`src/linux/netlink.rs`) while Linux carries anycast
-/// under a separate `IFA_ANYCAST` attribute; on Windows its
-/// `FirstAnycastAddress` walk is present but commented out behind a TODO
-/// (`src/windows.rs`). So an address the host will accept locally-delivered
-/// traffic for is missing from this list, `is_bound_address` refuses it, and a
-/// datagram unicast to it takes no §11 arm. This is a **dependency gap at the
-/// pinned version**, not a decision here: nothing in this crate can reach the
-/// attribute, and both consumers work unchanged once `getifs` reports it. A
-/// loopback-BOUND endpoint is unaffected — `is_bound_address` holds the whole
-/// `127.0.0.0/8` block for it regardless of what was enumerated.
 /// Enumerate the addresses + prefix lengths configured on `iface_index`,
-/// propagating OS enumeration failures honestly via [`InterfaceLookup`].
+/// propagating OS enumeration failures honestly.
+///
+/// Scoped to the BOUND interface only — not every local NIC — so the RFC 6762
+/// §11 fallback cannot be widened by an unrelated interface's subnet.
 ///
 /// * `iface_index == 0` returns [`ErrorKind::InvalidInput`] (index `0` names
 ///   no interface and must never stand in for every NIC).
@@ -111,6 +62,19 @@ pub const fn reports_rx_interface(src: SocketAddr) -> bool {
 ///   returns `Ok(Vec::new())` — distinct from an enumeration error (`Err`).
 /// * Any failure reading the interface or either address family propagates
 ///   with the OS [`ErrorKind`] preserved.
+///
+/// # `addr()`, not a network address
+///
+/// Each entry pairs the interface's **assigned** address with its prefix length:
+/// the source arm reads it as an address and mask, while `is_bound_address`
+/// reads the address alone to recognize destinations addressed to this host.
+///
+/// # What this does NOT enumerate
+///
+/// **Anycast addresses.** `getifs` exposes `ipv4_addrs`/`ipv6_addrs` only (no
+/// `IFA_ANYCAST` on Linux or `FirstAnycastAddress` on Windows), so anycast
+/// destinations are absent from this list. A loopback-bound endpoint is
+/// unaffected (`127.0.0.0/8` is held regardless of enumeration).
 pub fn try_collect_local_subnets(iface_index: u32) -> io::Result<Vec<(IpAddr, u8)>> {
   #[cfg(feature = "test-support")]
   if let Some(forced) = forced_enumeration(iface_index) {
@@ -335,7 +299,7 @@ fn refresh_at_inner(
 }
 
 /// Determine whether `iface_index` names a loopback interface, propagating OS
-/// enumeration errors honestly via [`InterfaceLookup`].
+/// enumeration errors honestly.
 ///
 /// * `iface_index == 0` returns [`ErrorKind::InvalidInput`].
 /// * A missing interface returns [`ErrorKind::NotFound`].
@@ -355,7 +319,7 @@ pub fn try_is_loopback_interface(iface_index: u32) -> io::Result<bool> {
   )
 }
 
-/// Map an [`InterfaceLookup<bool>`] for loopback detection into an explicit
+/// Map an [`InterfaceLookup`] for loopback detection into an explicit
 /// `io::Result`.
 pub(crate) fn resolve_is_loopback(
   iface_index: u32,

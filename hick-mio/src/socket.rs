@@ -42,7 +42,7 @@ use hick_udp::{
   interfaces::{has_addr_in, pick_default_interface_index},
   onlink::{DestinationWitness, IfaceWitness},
   selfsend::RxDatagram,
-  try_bind_v4, try_bind_v6, try_join_v4, try_join_v6,
+  try_bind_v4_with_info, try_bind_v6_with_info, try_join_v4, try_join_v6,
 };
 use mio::{Interest, Registry, Token, net::UdpSocket};
 
@@ -1258,16 +1258,38 @@ impl Sockets {
       )));
     }
 
+    #[cfg(feature = "stats")]
+    let mut degraded_recv_timestamps: u64 = 0;
+
     let v4 = if bind_v4 {
-      Some(bind_v4_family(interface_index)?)
+      let (sock, ts_enabled) = bind_v4_family(interface_index)?;
+      #[cfg(feature = "stats")]
+      if !ts_enabled {
+        degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+      }
+      #[cfg(not(feature = "stats"))]
+      let _ = ts_enabled;
+      Some(sock)
     } else {
       None
     };
     let v6 = if bind_v6 {
-      Some(bind_v6_family(interface_index)?)
+      let (sock, ts_enabled) = bind_v6_family(interface_index)?;
+      #[cfg(feature = "stats")]
+      if !ts_enabled {
+        degraded_recv_timestamps = degraded_recv_timestamps.saturating_add(1);
+      }
+      #[cfg(not(feature = "stats"))]
+      let _ = ts_enabled;
+      Some(sock)
     } else {
       None
     };
+
+    #[cfg(feature = "stats")]
+    if degraded_recv_timestamps > 0 {
+      stats.recv_timestamp_degraded_sockets(degraded_recv_timestamps);
+    }
 
     Ok(Self {
       v4,
@@ -2437,14 +2459,16 @@ fn rearm_readiness(
 }
 
 /// Bind + join the IPv4 mDNS group on `interface_index`.
-fn bind_v4_family(interface_index: u32) -> Result<BoundSocket, ServerError> {
-  let std_sock = match try_bind_v4(MulticastOptionsV4::new(interface_index)) {
-    Ok(s) => s,
+fn bind_v4_family(interface_index: u32) -> Result<(BoundSocket, bool), ServerError> {
+  let bound = match try_bind_v4_with_info(MulticastOptionsV4::new(interface_index)) {
+    Ok(b) => b,
     Err(e) => {
       hick_trace::warn!(error = %e, interface_index, "failed to bind v4 mDNS socket");
       return Err(ServerError::BindV4(e));
     }
   };
+  let recv_timestamp_enabled = bound.recv_timestamp_enabled();
+  let std_sock = bound.into_socket();
   hick_trace::debug!(interface_index, "bound v4 mDNS socket");
   if let Err(e) = try_join_v4(&std_sock, interface_index) {
     hick_trace::warn!(error = %e, interface_index, "failed to join v4 mDNS multicast group");
@@ -2454,18 +2478,23 @@ fn bind_v4_family(interface_index: u32) -> Result<BoundSocket, ServerError> {
   // `mio::net::UdpSocket::from_std` assumes nothing about blocking mode, so the
   // non-blocking flag is ours to set.
   std_sock.set_nonblocking(true)?;
-  BoundSocket::new(UdpSocket::from_std(std_sock)).map_err(ServerError::Io)
+  Ok((
+    BoundSocket::new(UdpSocket::from_std(std_sock)).map_err(ServerError::Io)?,
+    recv_timestamp_enabled,
+  ))
 }
 
 /// Bind + join the IPv6 mDNS group on `interface_index`.
-fn bind_v6_family(interface_index: u32) -> Result<BoundSocket, ServerError> {
-  let std_sock = match try_bind_v6(MulticastOptionsV6::new(interface_index)) {
-    Ok(s) => s,
+fn bind_v6_family(interface_index: u32) -> Result<(BoundSocket, bool), ServerError> {
+  let bound = match try_bind_v6_with_info(MulticastOptionsV6::new(interface_index)) {
+    Ok(b) => b,
     Err(e) => {
       hick_trace::warn!(error = %e, interface_index, "failed to bind v6 mDNS socket");
       return Err(ServerError::BindV6(e));
     }
   };
+  let recv_timestamp_enabled = bound.recv_timestamp_enabled();
+  let std_sock = bound.into_socket();
   hick_trace::debug!(interface_index, "bound v6 mDNS socket");
   if let Err(e) = try_join_v6(&std_sock, interface_index) {
     hick_trace::warn!(error = %e, interface_index, "failed to join v6 mDNS multicast group");
@@ -2473,7 +2502,10 @@ fn bind_v6_family(interface_index: u32) -> Result<BoundSocket, ServerError> {
   }
   hick_trace::debug!(interface_index, "joined v6 mDNS multicast group");
   std_sock.set_nonblocking(true)?;
-  BoundSocket::new(UdpSocket::from_std(std_sock)).map_err(ServerError::Io)
+  Ok((
+    BoundSocket::new(UdpSocket::from_std(std_sock)).map_err(ServerError::Io)?,
+    recv_timestamp_enabled,
+  ))
 }
 
 fn map_join_to_bind_v4(e: hick_udp::JoinError) -> ServerError {
