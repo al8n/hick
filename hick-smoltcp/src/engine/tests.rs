@@ -5623,3 +5623,56 @@ fn burst_and_send_multicast_age_family_credits_independently_in_both_orders() {
     );
   }
 }
+
+#[test]
+fn unrelated_service_retirement_preserves_goodbye_credit_while_republication_demotes_it() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |ttl: u32| {
+    let mut buf = vec![0u8; 256];
+    let host = Name::try_from_str("retire-host.local.").unwrap();
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, core::net::Ipv4Addr::new(10, 9, 1, 1), true)
+      .unwrap();
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+  let goodbye = encode_a(0);
+  let positive = encode_a(120);
+
+  let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+  tx.record(&goodbye, at(0), [true, true]);
+  tx.record(&positive, at(0), [true, true]);
+
+  // Unrelated service retirement bumps the global generation: positive
+  // assertions become Superseded tombstones, while take-once TTL=0 goodbye
+  // credits and their family indices stay intact so a peer's subsequent
+  // identical goodbye burst remains visible after our own echo spends its copy.
+  tx.supersede();
+  assert_eq!(
+    tx.claim(Family::V4, &positive, at(1_000)),
+    SelfLog::Superseded
+  );
+  assert!(tx.has_goodbye_candidates(Family::V4, at(1_000)));
+  assert_eq!(tx.claim(Family::V4, &goodbye, at(1_000)), SelfLog::Current);
+  assert_eq!(tx.claim(Family::V4, &goodbye, at(2_000)), SelfLog::None);
+
+  // Matching republication on IPv6 still demotes the preserved IPv6 goodbye
+  // credit into a standing tombstone across the earlier generation bump.
+  assert!(tx.has_goodbye_candidates(Family::V6, at(2_000)));
+  tx.supersede_goodbyes_where(Family::V6, |bytes| bytes == goodbye.as_slice());
+  assert!(!tx.has_goodbye_candidates(Family::V6, at(2_000)));
+  for copy in 1..=3i64 {
+    assert_eq!(
+      tx.claim(Family::V6, &goodbye, at(2_000 + copy * 100)),
+      SelfLog::Superseded
+    );
+  }
+}

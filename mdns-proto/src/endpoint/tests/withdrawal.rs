@@ -5065,6 +5065,11 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
     false,
     false,
   );
+  // Replacement registers first, then a non-reclaimable held detached goodbye
+  // is queued alongside its partial IPv4 announce so both IPv4 and IPv6
+  // goodbyes actually drain before the replacement's retry confirmation.
+  let new_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
   e.enqueue_rename_withdrawal(
     RenameGoodbyeHandoff {
       records: old_recs,
@@ -5072,14 +5077,8 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
       multicast: [full_inst.clone(), full_inst],
     },
     t,
-    false,
+    true,
   );
-
-  // Replacement registers and sends its first announcement: IPv4 succeeds,
-  // IPv6 transiently fails -> IPv4 exposure latches while `has_fully_announced`
-  // remains false and the detached goodbye stays alive.
-  let new_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
-  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
   let mut buf = [0u8; 1500];
   t = e.poll_service_timeout(h).unwrap_or(t).max(t);
   e.handle_service_timeout(h, t).unwrap();
@@ -5093,7 +5092,7 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
   assert!(!partial_delta.is_empty());
   assert!(
     e.detached_withdrawal_owed_for(&inst).is_some(),
-    "detached goodbye must stay alive after partial IPv4-only announce"
+    "held detached goodbye must stay alive across partial IPv4-only announce"
   );
 
   // Intervening detached goodbye sends all rounds on IPv4 & IPv6 and drains

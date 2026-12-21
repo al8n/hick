@@ -117,11 +117,19 @@ const RECENT_SEND_TTL: Duration = Duration::from_secs(5);
 /// set of bytes.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 enum SendClass {
-  /// The datagram asserts records — a response of any kind, or a query carrying
-  /// records outside the Answer section (the RFC 6762 §8.2 probe proposal). A
-  /// change in what this engine publishes can leave its echo asserting rdata no
-  /// live route holds, so its entry is supersedable.
+  /// The datagram asserts positive records — a positive response, or a query
+  /// carrying records outside the Answer section (the RFC 6762 §8.2 probe
+  /// proposal). A global publication change (`Multicaster::supersede`) can
+  /// leave its echo asserting rdata no live route holds, so its entry is
+  /// generation-supersedable.
   Assertion,
+  /// A valid RFC 6762 §10.1 TTL=0 goodbye response. Unrelated service
+  /// retirements (`Multicaster::supersede`) must NOT turn a goodbye credit
+  /// into a standing tombstone (which would mute a peer's subsequent goodbye
+  /// burst); instead it stays take-once per family until explicitly demoted by
+  /// [`Multicaster::supersede_goodbyes_where`] when a confirmed publication on
+  /// that family intersects its records.
+  Goodbye,
   /// The datagram asks and asserts nothing, so nothing this engine does to its
   /// own records can make its echo stale. Its entry stays take-once per family
   /// for its whole life.
@@ -129,37 +137,42 @@ enum SendClass {
 }
 
 impl SendClass {
-  /// Read the class off the datagram's own 12-byte DNS header.
-  ///
-  /// # What each section is weighed as
-  ///
-  /// * **QR set** — a response. Every record in it is an assertion of ours, in
-  ///   whichever section it sits;
-  /// * **AUTHORITY records in a query** — the RFC 6762 §8.2 probe proposal, and
-  ///   the whole reason the class cannot be the QR bit: a probe is a query by the
-  ///   header and asserts by its content;
-  /// * **ADDITIONAL records in a query** — no §7.x query shape puts publishable
-  ///   records there, so this is the unclassifiable case rather than a known one,
-  ///   and it takes the supersedable reading;
-  /// * **ANSWER records in a query** — §7.1 known answers, which are records read
-  ///   out of the CACHE. They are what peers publish, not what this engine
-  ///   publishes. (`mdns-proto` does not emit them today: a query datagram is the
-  ///   question alone.)
-  ///
-  /// A body too short to hold a header cannot be classified, so it takes the
-  /// reading that suppresses more. Nothing this engine sends is shorter than a
-  /// DNS header.
+  /// Read the class off the datagram's own DNS header and records.
   fn of(data: &[u8]) -> Self {
     // RFC 1035 §4.1.1: ID, flags, QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT — six
     // 16-bit big-endian fields. Destructured rather than indexed, so every octet
     // this rule reads is named here and a short body cannot index out of one.
-    let Some(&[_, _, flags_hi, _, _, _, _, _, ns_hi, ns_lo, ar_hi, ar_lo]) =
-      data.first_chunk::<12>()
+    let Some(
+      &[
+        _,
+        _,
+        flags_hi,
+        _,
+        _,
+        _,
+        an_hi,
+        an_lo,
+        ns_hi,
+        ns_lo,
+        ar_hi,
+        ar_lo,
+      ],
+    ) = data.first_chunk::<12>()
     else {
       return Self::Assertion;
     };
     // QR is the high bit of the first flags octet.
     if flags_hi & 0x80 != 0 {
+      if (an_hi | an_lo | ar_hi | ar_lo) != 0
+        && let Ok(reader) = mdns_proto::wire::MessageReader::try_parse(data)
+        && reader.answers().chain(reader.additional()).any(|r| {
+          r.ttl() == 0
+            && r.rtype() != mdns_proto::wire::ResourceType::Opt
+            && r.mdns_class().class() == mdns_proto::wire::ResourceClass::In
+        })
+      {
+        return Self::Goodbye;
+      }
       return Self::Assertion;
     }
     // Non-zero NSCOUNT or ARCOUNT, read without assembling either `u16`.
@@ -168,29 +181,6 @@ impl SendClass {
     }
     Self::Question
   }
-}
-
-/// Classify at record time whether `data` is a candidate TTL=0 goodbye response
-/// (`QR = 1` with at least one TTL=0 class-IN non-OPT record in its Answer or
-/// Additional section). Malformed `QR = 1` responses declaring Answer or
-/// Additional records fail conservatively to `true` so targeted invalidation
-/// never under-supersedes.
-fn is_goodbye_candidate(data: &[u8]) -> bool {
-  let Some(&[_, _, flags_hi, _, _, _, an_hi, an_lo, _, _, ar_hi, ar_lo]) = data.first_chunk::<12>()
-  else {
-    return false;
-  };
-  if flags_hi & 0x80 == 0 || (an_hi | an_lo | ar_hi | ar_lo) == 0 {
-    return false;
-  }
-  let Ok(reader) = mdns_proto::wire::MessageReader::try_parse(data) else {
-    return true;
-  };
-  reader.answers().chain(reader.additional()).any(|r| {
-    r.ttl() == 0
-      && r.rtype() != mdns_proto::wire::ResourceType::Opt
-      && r.mdns_class().class() == mdns_proto::wire::ResourceClass::In
-  })
 }
 
 /// A recent multicast datagram we handed to the transport, kept (exact bytes +
@@ -944,7 +934,7 @@ fn record_into<I: Instant>(
       });
     }
   }
-  let is_goodbye = is_goodbye_candidate(data);
+  let class = SendClass::of(data);
   let pos = recent.len();
   let [a4, a6] = accepted_at;
   let sent_on = [a4.is_some(), a6.is_some()];
@@ -952,7 +942,7 @@ fn record_into<I: Instant>(
   recent.push_back(SelfSend {
     // Classified from the bytes being stored, so the class and the body a claim
     // compares can never be two different datagrams. See `SendClass`.
-    class: SendClass::of(data),
+    class,
     superseded_on: [false; 2],
     data: data.to_vec(),
     at: accepted_at,
@@ -960,7 +950,7 @@ fn record_into<I: Instant>(
     sent_on,
     owed: sent_on,
   });
-  if is_goodbye {
+  if class == SendClass::Goodbye {
     let [acc4, acc6] = sent_on;
     let [g4, g6] = goodbye_slots;
     if acc4 {
@@ -1342,7 +1332,12 @@ impl<I: Instant> Multicaster<I> {
       // suppress every byte-identical peer retransmission for the entry's whole
       // life. See `SendClass`.
       let superseded_here = s.superseded_on.get(idx).copied().unwrap_or(false);
-      if s.class == SendClass::Question || (s.generation == self.generation && !superseded_here) {
+      let is_current = match s.class {
+        SendClass::Question => true,
+        SendClass::Goodbye => !superseded_here,
+        SendClass::Assertion => s.generation == self.generation && !superseded_here,
+      };
+      if is_current {
         // The CURRENT tier is take-once, so only an entry that still owes this
         // family a loopback copy can answer for one.
         if owed_here {
@@ -1486,9 +1481,10 @@ impl<I: Instant> Multicaster<I> {
   /// direction. See `SelfSendTracker::supersede`, which states the same residual.
   fn supersede(&mut self) {
     self.generation = self.generation.wrapping_add(1);
-    let [g4, g6] = &mut self.goodbye_slots;
-    g4.clear();
-    g6.clear();
+    // Preserve `self.goodbye_slots` and take-once `SendClass::Goodbye` credits
+    // across unrelated service retirements; goodbye credits are demoted per
+    // family only via `supersede_goodbyes_where` when a confirmed publication
+    // intersects their records.
   }
 
   /// Returns `true` when at least one live, currently-unsuperseded candidate
@@ -1501,11 +1497,9 @@ impl<I: Instant> Multicaster<I> {
       return false;
     }
     let recent = &self.recent;
-    let current_gen = self.generation;
     slots.retain(|&pos| {
       recent.get(pos).is_some_and(|s| {
-        s.class != SendClass::Question
-          && s.generation == current_gen
+        s.class == SendClass::Goodbye
           && s.sent_on.get(idx).copied().unwrap_or(false)
           && s.owed.get(idx).copied().unwrap_or(false)
           && !s.superseded_on.get(idx).copied().unwrap_or(false)
@@ -1530,13 +1524,11 @@ impl<I: Instant> Multicaster<I> {
       return;
     }
     let recent = &mut self.recent;
-    let current_gen = self.generation;
     slots.retain(|&pos| {
       let Some(s) = recent.get_mut(pos) else {
         return false;
       };
-      if s.class == SendClass::Question
-        || s.generation != current_gen
+      if s.class != SendClass::Goodbye
         || !s.sent_on.get(idx).copied().unwrap_or(false)
         || !s.owed.get(idx).copied().unwrap_or(false)
         || s.superseded_on.get(idx).copied().unwrap_or(false)
