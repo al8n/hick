@@ -561,8 +561,8 @@ cfg_heap! {
       let [ref p4, ref p6] = self.per_family;
       let any = !self.any_family.is_empty();
       match bucket {
-        SelectedBucket::PerV4 => [true, !p6.is_empty() || any],
-        SelectedBucket::PerV6 => [!p4.is_empty() || any, true],
+        SelectedBucket::PerV4 => [true, false],
+        SelectedBucket::PerV6 => [false, true],
         SelectedBucket::AnyFamily => [true, true],
         SelectedBucket::Union => [!p4.is_empty() || any, !p6.is_empty() || any],
       }
@@ -1850,11 +1850,11 @@ where
           let pick_v4 = match bucket {
             SelectedBucket::PerV4 => true,
             SelectedBucket::PerV6 => false,
-            SelectedBucket::AnyFamily | SelectedBucket::Union => {
-              let c4 = ready_v4.rrset_count();
-              let c6 = ready_v6.rrset_count();
-              c4 > c6 || (c4 == c6 && rescue.bucket_cursor != 1)
-            }
+            SelectedBucket::AnyFamily | SelectedBucket::Union => match rescue.bucket_cursor {
+              0 => true,
+              1 => false,
+              _ => ready_v4.rrset_count() >= ready_v6.rrset_count(),
+            },
           };
           if pick_v4 {
             let also_v6 = ready_v4.is_subset_of(&ready_v6);
@@ -2124,7 +2124,7 @@ where
         None => (
           RescueRecords::default(),
           [RescueRecords::default(), RescueRecords::default()],
-          0u8,
+          2u8,
           due,
           until.max(due),
         ),
@@ -2277,7 +2277,7 @@ where
         None => (
           RescueRecords::default(),
           [RescueRecords::default(), RescueRecords::default()],
-          0u8,
+          2u8,
           None,
           None,
         ),

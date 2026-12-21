@@ -10579,3 +10579,321 @@ fn asymmetric_response_subset_subtype_rescue_and_merged_handoffs() {
   assert!(r_m3.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
 }
 
+/// Regression: an instance uniqueness probe arriving while a browse response is
+/// pending emits SRV/TXT/NSEC immediately and activates §6 response coalescing
+/// so the browse response omits already-sent SRV/TXT/NSEC on covered families
+/// instead of repeating them milliseconds later; also verifies that asymmetric
+/// rescue transport failure rotates to the healthy family on retry.
+#[test]
+fn probe_defense_coalesces_pending_browse_response_and_rescue_rotates_on_failure() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Header, MessageBuilder, ResourceClass},
+  };
+
+  // Part A: Pending browse response + arriving instance probe (V4-only and dual-stack).
+  for probe_on_both_families in [false, true] {
+    let mut e = {
+      use rand::SeedableRng;
+      TestEndp::try_new(
+        EndpointConfig::new().with_probe_unique_names(false),
+        rand::rngs::StdRng::from_seed([99u8; 32]),
+      )
+    };
+    let mut now = StdInstant::now();
+    let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+    let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+    let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+    let inst = Name::try_from_str("BrowseProbe._ipp._tcp.local.").unwrap();
+    let host = Name::try_from_str("bp-host.local.").unwrap();
+    let rival = Name::try_from_str("rival.local.").unwrap();
+    let ip4 = Ipv4Addr::new(10, 0, 7, 10);
+
+    let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host, 631, 120);
+    recs.add_a(ip4);
+    let h = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+    let mut buf = std::vec![0u8; 4096];
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+      e.handle_service_timeout(h, now).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, now, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h,
+          now,
+          FamilyAttempt::Accepted { at: now },
+          FamilyAttempt::Accepted { at: now },
+        );
+      }
+    }
+    now = now
+      .checked_add_duration(core::time::Duration::from_secs(2))
+      .unwrap();
+
+    // Browse query arrives at `now`, arming jittered response deadline.
+    let mut qbuf = [0u8; 256];
+    let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+    qb.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+      .unwrap();
+    let qlen = qb.finish().unwrap();
+    for _ in e
+      .handle(
+        now,
+        Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+      )
+      .unwrap()
+    {}
+    let resp_dl = e.poll_service_timeout(h).unwrap();
+    assert!(resp_dl > now);
+
+    // Instance probe arrives 5 ms later (before `resp_dl`).
+    let t_probe = now
+      .checked_add_duration(core::time::Duration::from_millis(5))
+      .unwrap();
+    let mut pbuf = [0u8; 512];
+    let mut pb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pbuf, Header::new()).unwrap();
+    pb.push_question(&inst, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    pb.push_srv_authority(&inst, 120, 0, 0, 9999, &rival)
+      .unwrap();
+    let plen = pb.finish().unwrap();
+    for _ in e
+      .handle(
+        t_probe,
+        Received::new(peer_src_v4, &pbuf[..plen], Provenance::NotFromUs),
+      )
+      .unwrap()
+    {}
+    if probe_on_both_families {
+      for _ in e
+        .handle(
+          t_probe,
+          Received::new(peer_src_v6, &pbuf[..plen], Provenance::NotFromUs),
+        )
+        .unwrap()
+      {}
+    }
+    let tx_def = e
+      .poll_service_transmit(h, t_probe, &mut buf)
+      .unwrap()
+      .expect("instance probe defense must emit immediately");
+    let r_def = MessageReader::try_parse(&buf[..tx_def.size()]).unwrap();
+    assert!(r_def.answers().any(|rr| rr.rtype() == ResourceType::Srv));
+    assert!(r_def.answers().any(|rr| rr.rtype() == ResourceType::Txt));
+    let _ = e.note_service_transmit_outcome(
+      h,
+      t_probe,
+      FamilyAttempt::Accepted { at: t_probe },
+      if probe_on_both_families {
+        FamilyAttempt::Accepted { at: t_probe }
+      } else {
+        FamilyAttempt::GateShut
+      },
+    );
+
+    // Now fire `resp_dl` milliseconds later: SRV/TXT/NSEC MUST NOT be repeated
+    // on any family that just received the probe defense.
+    e.handle_service_timeout(h, resp_dl).unwrap();
+    let tx1 = e
+      .poll_service_transmit(h, resp_dl, &mut buf)
+      .unwrap()
+      .expect("browse response must emit uncovered PTR and A");
+    let r1 = MessageReader::try_parse(&buf[..tx1.size()]).unwrap();
+    if probe_on_both_families {
+      assert_eq!(tx1.target_families(), [true, true]);
+      assert!(r1.answers().any(|rr| rr.rtype() == ResourceType::Ptr));
+      assert!(
+        r1.answers().all(|rr| rr.rtype() != ResourceType::Srv && rr.rtype() != ResourceType::Txt),
+        "dual-stack browse response must not repeat SRV/TXT sent milliseconds earlier"
+      );
+      let _ = e.note_service_transmit_outcome(
+        h,
+        resp_dl,
+        FamilyAttempt::Accepted { at: resp_dl },
+        FamilyAttempt::Accepted { at: resp_dl },
+      );
+    } else {
+      // Unserved V6 gets full set first; then V4 gets ONLY PTR+A (no SRV/TXT).
+      assert_eq!(tx1.target_families(), [false, true]);
+      assert!(r1.answers().any(|rr| rr.rtype() == ResourceType::Srv));
+      let _ = e.note_service_transmit_outcome(
+        h,
+        resp_dl,
+        FamilyAttempt::GateShut,
+        FamilyAttempt::Accepted { at: resp_dl },
+      );
+      let t_v4 = e.poll_service_timeout(h).unwrap();
+      e.handle_service_timeout(h, t_v4).unwrap();
+      let tx2 = e
+        .poll_service_transmit(h, t_v4, &mut buf)
+        .unwrap()
+        .expect("V4 browse response must emit uncovered PTR and A");
+      assert_eq!(tx2.target_families(), [true, false]);
+      let r2 = MessageReader::try_parse(&buf[..tx2.size()]).unwrap();
+      assert!(r2.answers().any(|rr| rr.rtype() == ResourceType::Ptr));
+      assert!(
+        r2.answers().all(|rr| rr.rtype() != ResourceType::Srv && rr.rtype() != ResourceType::Txt),
+        "V4 browse response must omit SRV/TXT already sent by V4 probe defense"
+      );
+      let _ = e.note_service_transmit_outcome(
+        h,
+        t_v4,
+        FamilyAttempt::Accepted { at: t_v4 },
+        FamilyAttempt::GateShut,
+      );
+    }
+  }
+
+  // Part B: Asymmetric per-family rescue where larger transport (V6: A+AAAA)
+  // fails with WouldBlock must rotate to healthy V4 (A) on the very next retry.
+  {
+    let mut e = {
+      use rand::SeedableRng;
+      TestEndp::try_new(
+        EndpointConfig::new().with_probe_unique_names(false),
+        rand::rngs::StdRng::from_seed([99u8; 32]),
+      )
+    };
+    let mut now = StdInstant::now();
+    let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+    let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+    let host = Name::try_from_str("rot-fail.local.").unwrap();
+    let ip4 = Ipv4Addr::new(10, 0, 7, 20);
+    let ip6 = Ipv6Addr::new(0xfd00, 0, 7, 0, 0, 0, 0, 20);
+
+    let make = |name: &str, port: u16| {
+      let mut r = ServiceRecords::new(
+        stype.clone(),
+        Name::try_from_str(name).unwrap(),
+        host.clone(),
+        port,
+        120,
+      );
+      r.add_a(ip4);
+      r.add_aaaa(ip6);
+      r
+    };
+    let h_live = e
+      .try_register_service(ServiceSpec::new(make("RotLive._ipp._tcp.local.", 631)), now)
+      .unwrap();
+    let recs_w = make("RotW._ipp._tcp.local.", 632);
+    let h_w = e
+      .try_register_service(ServiceSpec::new(recs_w.clone()), now)
+      .unwrap();
+    let mut buf = std::vec![0u8; 4096];
+    for _ in 0..10 {
+      if matches!(svc_state(&e, h_live), crate::ServiceState::Established) {
+        break;
+      }
+      now = e.poll_service_timeout(h_live).unwrap_or(now).max(now);
+      e.handle_service_timeout(h_live, now).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h_live, now, &mut buf) {
+        let _ = e.note_service_transmit_outcome(
+          h_live,
+          now,
+          FamilyAttempt::NoSocket,
+          FamilyAttempt::Accepted { at: now },
+        );
+      }
+    }
+    now = now
+      .checked_add_duration(core::time::Duration::from_secs(2))
+      .unwrap();
+
+    // Put an AAAA multicast on V4 ONLY at `now` (KAS-suppressing A) so on V4
+    // AAAA is inside its 1 s floor while A is ready, and on V6 BOTH A and AAAA
+    // are ready (`c6 > c4`).
+    let mut qbuf = [0u8; 512];
+    let mut qb: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new()).unwrap();
+    qb.push_question(&host, ResourceType::Any, ResourceClass::In, false)
+      .unwrap();
+    qb.push_a_answer(&host, 120, ip4, false).unwrap();
+    let qlen = qb.finish().unwrap();
+    for _ in e
+      .handle(
+        now,
+        Received::new(peer_src_v4, &qbuf[..qlen], Provenance::NotFromUs),
+      )
+      .unwrap()
+    {}
+    let t_kas = e.poll_service_timeout(h_live).unwrap();
+    e.handle_service_timeout(h_live, t_kas).unwrap();
+    assert!(
+      e.poll_service_transmit(h_live, t_kas, &mut buf)
+        .unwrap()
+        .is_some()
+    );
+    // Pre-poll W's IPv4 goodbye for A+AAAA BEFORE confirming AAAA on V4 so W
+    // withdraws both A and AAAA on V4.
+    let w_v4 = EmittedRecords::new(
+      true,
+      true,
+      true,
+      std::vec![ip4],
+      std::vec![ip6],
+      false,
+      false,
+    );
+    e.begin_withdrawal(
+      h_w,
+      WithdrawalSnapshot::announced(recs_w, [w_v4, EmittedRecords::default()]),
+      t_kas,
+    );
+    let mut gb_buf = std::vec![0u8; 1500];
+    let tx_gb = e.poll_withdrawal_transmit(t_kas, &mut gb_buf).unwrap();
+    let _ = e.note_service_transmit_outcome(
+      h_live,
+      t_kas,
+      FamilyAttempt::Accepted { at: t_kas },
+      FamilyAttempt::NoSocket,
+    );
+    let t_gb = t_kas
+      .checked_add_duration(core::time::Duration::from_millis(10))
+      .unwrap();
+    e.note_withdrawal_result(
+      tx_gb.token(),
+      t_gb,
+      FamilyAttempt::Accepted { at: t_gb },
+      FamilyAttempt::NoSocket,
+    );
+
+    // Attempt 1 (cursor 2): picks larger V6 (`[false, true]`, A+AAAA) ->
+    // V6 fails with WouldBlock!
+    let t1 = e.poll_service_timeout(h_live).unwrap().max(t_gb);
+    let tx1 = e
+      .poll_service_transmit(h_live, t1, &mut buf)
+      .unwrap()
+      .expect("attempt 1 must try larger V6 ready set first");
+    assert_eq!(tx1.target_families(), [false, true]);
+    let _ = e.note_service_transmit_outcome(
+      h_live,
+      t1,
+      FamilyAttempt::GateShut,
+      FamilyAttempt::WouldBlock,
+    );
+
+    // Attempt 2 (100 ms later, cursor 0): MUST rotate to healthy V4 and
+    // rescue A cleanly instead of starving V4 behind failing V6!
+    let t2 = e.poll_service_timeout(h_live).unwrap();
+    assert!(t2 > t1);
+    let tx2 = e
+      .poll_service_transmit(h_live, t2, &mut buf)
+      .unwrap()
+      .expect("attempt 2 must rotate to healthy V4 ready set");
+    assert!(tx2.target_families()[0], "healthy V4 must be tried on retry");
+    let r2 = MessageReader::try_parse(&buf[..tx2.size()]).unwrap();
+    assert!(r2.answers().any(|rr| rr.rtype() == ResourceType::A));
+    assert!(
+      r2.answers().all(|rr| rr.rtype() != ResourceType::Aaaa),
+      "V4 retry must respect AAAA's 1 s floor while rescuing A"
+    );
+  }
+}
+

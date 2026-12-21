@@ -537,7 +537,8 @@ where
             self.mcast_freshness.record(&emitted, accepted_at);
             self.mcast_spacing.record(&emitted, spaced_at);
             withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
-            if was_rescue {
+            let is_paced_reply = was_rescue || probe_attempted.is_some();
+            if is_paced_reply {
               self.rescue_mcast_spacing.record(&emitted, spaced_at);
               self.note_rescue_activity(spaced_at);
             }
@@ -555,7 +556,7 @@ where
               no_socket,
               rescue_attempted,
             );
-            return Some((emitted, was_rescue));
+            return Some((emitted, is_paced_reply));
           }
         } else if matches!(class, SendClass::Multicast) {
           self.settle_pending_probe_defense_after_all_miss(
@@ -805,6 +806,11 @@ where
     if (shrank || !was_defense) && (imm_v4 || imm_v6) {
       if let Some(ref mut d) = self.pending_probe_defense {
         d.due = now;
+        if imm_v4 && !imm_v6 {
+          d.prefer_v6 = false;
+        } else if imm_v6 && !imm_v4 {
+          d.prefer_v6 = true;
+        }
       }
       return;
     }
@@ -913,13 +919,20 @@ where
       return;
     }
     let [d4, d6] = delivered_on;
-    let can_immediate = match attempted {
+    let [can_v4, can_v6] = match attempted {
       Some([a4, a6]) => [d4 || !a4, d6 || !a6],
       None => [true, true],
     };
-    if (shrank || !was_rescue) && self.rescue_has_ready_on(&rescue_copy, now, can_immediate) {
+    let imm4 = can_v4 && self.rescue_has_ready_on(&rescue_copy, now, [true, false]);
+    let imm6 = can_v6 && self.rescue_has_ready_on(&rescue_copy, now, [false, true]);
+    if (shrank || !was_rescue) && (imm4 || imm6) {
       if let Some(ref mut rescue) = self.pending_rescue {
         rescue.due = now;
+        if imm4 && !imm6 {
+          rescue.bucket_cursor = 0;
+        } else if imm6 && !imm4 {
+          rescue.bucket_cursor = 1;
+        }
       }
       return;
     }
