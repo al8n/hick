@@ -1,7 +1,7 @@
 //! Shared mDNS state + the handle API for embassy.
 
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::{cell::RefCell, net::IpAddr};
 
 use embassy_futures::select::{select, select3};
 use embassy_net::{IpCidr, udp::UdpSocket};
@@ -69,7 +69,11 @@ impl<R: Rng> MdnsState<R> {
   /// contract. Running this state with a `UdpIo` that aggregates more than one
   /// physical interface admits cross-interface unicast here, silently.
   pub fn set_local_addrs(&self, addrs: &[IpCidr]) {
-    self.engine.borrow_mut().set_local_addrs(addrs);
+    self.engine.borrow_mut().set_local_ip_addrs(
+      addrs
+        .iter()
+        .map(|cidr| (IpAddr::from(cidr.address()), cidr.prefix_len())),
+    );
   }
 
   /// Register a service; the driver starts probing/announcing it promptly.

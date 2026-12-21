@@ -5676,3 +5676,26 @@ fn unrelated_service_retirement_preserves_goodbye_credit_while_republication_dem
     );
   }
 }
+
+#[test]
+fn set_local_ip_addrs_matches_set_local_addrs_and_replaces_previous_entries() {
+  let mut by_cidr: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(90));
+  let mut by_ip: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(90));
+
+  let v4 = Ipv4Addr::new(192, 168, 1, 10);
+  let v6: core::net::Ipv6Addr = "2001:db8::10".parse().unwrap();
+
+  by_cidr.set_local_addrs(&[
+    IpCidr::new(IpAddress::from(v4), 24),
+    IpCidr::new(IpAddress::from(v6), 64),
+  ]);
+  by_ip.set_local_ip_addrs([(IpAddr::V4(v4), 24), (IpAddr::V6(v6), 64)]);
+  assert_eq!(by_ip.local_addrs, by_cidr.local_addrs);
+
+  // Subsequent call replaces rather than appends.
+  by_ip.set_local_ip_addrs([(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 8)]);
+  assert_eq!(
+    by_ip.local_addrs,
+    alloc::vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 8)]
+  );
+}
