@@ -318,6 +318,9 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        for (slot, delivered) in self.announced_on.iter_mut().zip(delivery.delivered_on()) {
+          *slot |= delivered;
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and

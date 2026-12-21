@@ -4988,7 +4988,7 @@ fn nsec_only_exposure_and_per_family_asymmetry_withdraw_nsec_with_ttl0() {
   let repl = e3
     .try_register_service(ServiceSpec::new(recs), t0)
     .unwrap();
-  e3.reclaim_detached_goodbyes(repl, &inst, [true, false]);
+  e3.reclaim_detached_goodbyes(repl, &inst, [true, true], [true, false]);
   assert_eq!(
     e3.detached_withdrawal_owed_for(&inst),
     Some([0, super::super::WITHDRAWAL_SENDS]),
@@ -5038,6 +5038,7 @@ fn combined_goodbye_overflow_splits_positive_and_nsec_into_separate_datagrams() 
     core::iter::empty(),
     true,
     true,
+    true,
   )
   .unwrap();
   let full_len = crate::service::write_goodbye(
@@ -5050,6 +5051,7 @@ fn combined_goodbye_overflow_splits_positive_and_nsec_into_separate_datagrams() 
     true,
     core::iter::once(ip),
     core::iter::empty(),
+    true,
     true,
     true,
   )
@@ -5202,19 +5204,34 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   assert!(matches!(svc_state(&e, h), crate::ServiceState::Announcing(0)));
 
   // First announcement delivered on IPv4 ONLY: `has_fully_announced` is still
-  // false, yet IPv4's fresh NSEC must already be protected from the old goodbye.
+  // false, yet IPv4's live discovery records (service-type PTR, SRV, TXT, and
+  // matching NSEC) must all be protected immediately from the old goodbye while
+  // dropped subtype `_old` remains owed on IPv4 and everything remains owed on
+  // IPv6.
   now = e.poll_service_timeout(h).unwrap_or(now).max(now);
   e.handle_service_timeout(h, now).unwrap();
   assert!(e.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
   e.note_service_delivery(h, now, TransmitDelivery::V4_ONLY);
   assert!(!e.service(h).unwrap().has_fully_announced().get());
 
-  // Poll detached goodbye at `now`: v4 and v6 payloads now differ (v4 has no
-  // NSEC, v6 still owes NSEC), so IPv4 is emitted without NSEC and IPv6 still
-  // emits TTL=0 NSEC.
+  // Poll detached goodbye at `now`: v4 carries ONLY the dropped `_old` subtype
+  // PTR (no live service-type PTR, SRV, TXT, or NSEC), while v6 still carries
+  // the full predecessor set including service-type PTR and TTL=0 NSEC.
   let tx_v4 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   assert!(tx_v4.debt().v4_owed() && !tx_v4.debt().v6_owed());
   let r_v4 = MessageReader::try_parse(&buf[..tx_v4.len()]).unwrap();
+  let v4_answers: std::vec::Vec<_> = r_v4.answers().collect();
+  assert_eq!(
+    v4_answers.len(),
+    1,
+    "IPv4 detached goodbye must withdraw ONLY the dropped subtype PTR after IPv4 announce"
+  );
+  assert_eq!(v4_answers[0].rtype(), ResourceType::Ptr);
+  assert!(
+    Name::from_wire_labels(v4_answers[0].name().labels())
+      .is_some_and(|n| n.same_owner(&old_sub)),
+    "IPv4 detached goodbye must not withdraw the live service-type PTR"
+  );
   assert!(
     r_v4.additional().all(|rr| rr.rtype() != ResourceType::Nsec),
     "IPv4 detached goodbye must not emit TTL=0 NSEC after IPv4 announcement"
@@ -5230,6 +5247,10 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   assert!(!tx_v6.debt().v4_owed() && tx_v6.debt().v6_owed());
   let r_v6 = MessageReader::try_parse(&buf[..tx_v6.len()]).unwrap();
   assert!(
+    r_v6.answers().any(|rr| rr.rtype() == ResourceType::Srv),
+    "IPv6 missed the announcement so its detached goodbye still retracts SRV/PTR/TXT"
+  );
+  assert!(
     r_v6
       .additional()
       .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0),
@@ -5243,8 +5264,9 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   );
 
   // Next partial announcement delivered on IPv6 ONLY (alternating partial
-  // delivery — `has_fully_announced` stays false, yet IPv6's NSEC is now also
-  // superseded while `_old` subtype PTR remains owed on both families).
+  // delivery — `has_fully_announced` stays false, yet IPv6 now also retires
+  // service-type PTR, SRV, TXT, and NSEC, leaving ONLY the dropped `_old`
+  // subtype PTR on both families).
   now = e.poll_service_timeout(h).unwrap_or(now).max(now);
   e.handle_service_timeout(h, now).unwrap();
   assert!(e.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
@@ -5254,19 +5276,218 @@ fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
   let tx_both = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
   assert!(tx_both.debt().v4_owed() && tx_both.debt().v6_owed());
   let r_both = MessageReader::try_parse(&buf[..tx_both.len()]).unwrap();
+  let both_answers: std::vec::Vec<_> = r_both.answers().collect();
+  assert_eq!(
+    both_answers.len(),
+    1,
+    "both families now carry ONLY the dropped subtype PTR"
+  );
+  assert!(
+    Name::from_wire_labels(both_answers[0].name().labels())
+      .is_some_and(|n| n.same_owner(&old_sub)),
+    "dropped subtype PTR remains owed until drained"
+  );
   assert!(
     r_both
       .additional()
       .all(|rr| rr.rtype() != ResourceType::Nsec),
     "both families now superseded NSEC even under alternating partial delivery"
   );
+
+  // Control with NO dropped subtypes: alternating V4_ONLY then V6_ONLY cancels
+  // the entire detached goodbye outright even though `has_fully_announced` stays
+  // false.
+  let mut e2 = build_endpoint();
+  let mut t2 = StdInstant::now();
+  let stype2 = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst2 = Name::try_from_str("Alternating._ipp._tcp.local.").unwrap();
+  let host2 = Name::try_from_str("alt.local.").unwrap();
+  let mut recs2 = ServiceRecords::new(stype2, inst2.clone(), host2, 631, 120);
+  recs2.add_a(Ipv4Addr::new(192, 168, 1, 78));
+  e2.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      recs2.clone(),
+      on_both(
+        EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          false,
+          true,
+        ),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    t2,
+    false,
+  );
+  let h2 = e2.try_register_service(ServiceSpec::new(recs2), t2).unwrap();
+  for _ in 0..20 {
+    if matches!(svc_state(&e2, h2), crate::ServiceState::Announcing(0)) {
+      break;
+    }
+    t2 = e2.poll_service_timeout(h2).unwrap_or(t2).max(t2);
+    e2.handle_service_timeout(h2, t2).unwrap();
+    while let Ok(Some(_)) = e2.poll_service_transmit(h2, t2, &mut buf) {
+      e2.note_service_delivery(h2, t2, TransmitDelivery::ALL);
+    }
+  }
+  t2 = e2.poll_service_timeout(h2).unwrap_or(t2).max(t2);
+  e2.handle_service_timeout(h2, t2).unwrap();
+  assert!(e2.poll_service_transmit(h2, t2, &mut buf).unwrap().is_some());
+  e2.note_service_delivery(h2, t2, TransmitDelivery::V4_ONLY);
+  assert_eq!(
+    e2.detached_withdrawal_owed_for(&inst2),
+    Some([0, super::super::WITHDRAWAL_SENDS]),
+    "IPv4 announcement cancels IPv4 debt while IPv6 keeps draining"
+  );
+  t2 = e2.poll_service_timeout(h2).unwrap_or(t2).max(t2);
+  e2.handle_service_timeout(h2, t2).unwrap();
+  assert!(e2.poll_service_transmit(h2, t2, &mut buf).unwrap().is_some());
+  e2.note_service_delivery(h2, t2, TransmitDelivery::V6_ONLY);
+  assert!(!e2.service(h2).unwrap().has_fully_announced().get());
+  assert_eq!(
+    e2.detached_withdrawal_owed_for(&inst2),
+    None,
+    "alternating V4_ONLY + V6_ONLY supersedes both families and cancels the detached item"
+  );
+}
+
+/// Regression: when a same-name replacement changes the RFC 6762 §6.1 NSEC
+/// bitmap (e.g. `{TXT, SRV}` -> `{A, TXT, SRV}` by reclaiming the name as its
+/// own host) within §10.2's 1-second cache-flush grace period, supersession
+/// must NOT cancel the predecessor's old NSEC withdrawal. The predecessor must
+/// explicitly retire the old `{TXT, SRV}` NSEC with TTL=0 and `cache_flush=false`,
+/// evicting only the stale negative entry from peer caches while leaving the
+/// replacement's live `{A, TXT, SRV}` NSEC intact.
+#[test]
+fn changed_nsec_bitmap_on_rapid_reclaim_retires_old_nsec_without_flushing_replacement() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    wire::ResourceClass,
+  };
+
+  let mut e = build_endpoint();
+  let mut peer = build_endpoint();
+  let mut now = StdInstant::now();
+  let peer_src: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let desk = Name::try_from_str("RapidReclaim._ipp._tcp.local.").unwrap();
+  let old_host = Name::try_from_str("other.local.").unwrap();
+  let ip = Ipv4Addr::new(192, 168, 1, 88);
+
+  // Predecessor had `host = other.local.` -> NSEC bitmap `{TXT, SRV}`.
+  let mut old_recs = ServiceRecords::new(stype.clone(), desk.clone(), old_host, 631, 120);
+  old_recs.add_a(ip);
+  let mut buf = std::vec![0u8; 4096];
+  let (n_old, wrote_old) = crate::service::respond::write_announce(&old_recs, &mut buf).unwrap();
+  assert!(wrote_old);
+  let _ = peer
+    .handle(now, Received::new(peer_src, &buf[..n_old], Provenance::NotFromUs))
+    .unwrap();
+  assert_eq!(
+    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    1
+  );
+
+  // Predecessor renames away, leaving a reclaimable detached goodbye.
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      old_recs,
+      on_both(
+        EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          false,
+          true,
+        ),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    now,
+    false,
+  );
+
+  // Replacement rapidly reclaims `desk` with `host = desk` (bitmap `{A, TXT, SRV}`).
+  let mut repl_recs = ServiceRecords::new(stype, desk.clone(), desk.clone(), 631, 120);
+  repl_recs.add_a(ip);
+  let repl = e
+    .try_register_service(ServiceSpec::new(repl_recs.clone()), now)
+    .unwrap();
+
+  // Replacement announces within 1 second of `old`'s announcement so RFC 6762
+  // §10.2's grace window preserves BOTH NSEC bitmaps in the peer cache.
+  let within_grace = now
+    .checked_add_duration(core::time::Duration::from_millis(200))
+    .unwrap();
+  let (n_repl, wrote_repl) = crate::service::respond::write_announce(&repl_recs, &mut buf).unwrap();
+  assert!(wrote_repl);
+  let _ = peer
+    .handle(
+      within_grace,
+      Received::new(peer_src, &buf[..n_repl], Provenance::NotFromUs),
+    )
+    .unwrap();
+  assert_eq!(
+    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    2,
+    "precondition: RFC 6762 §10.2 1-second grace window preserves both NSEC bitmaps"
+  );
+
+  // Confirm replacement announcement on both families: live PTR/SRV/TXT are
+  // superseded, but the changed `{TXT, SRV}` NSEC MUST remain owed!
+  e.reclaim_detached_goodbyes(repl, &desk, [true, true], [true, true]);
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&desk),
+    Some([super::super::WITHDRAWAL_SENDS, super::super::WITHDRAWAL_SENDS]),
+    "changed NSEC bitmap must NOT cancel the predecessor's old NSEC withdrawal"
+  );
+
+  // Poll the detached goodbye: must carry 0 answers and 1 TTL=0 NSEC with
+  // `cache_flush == false` (so it retires `{TXT, SRV}` without flushing
+  // `{A, TXT, SRV}`).
+  now = within_grace;
+  let tx = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(tx.debt().v4_owed() && tx.debt().v6_owed());
+  let bytes = &buf[..tx.len()];
+  let r = MessageReader::try_parse(bytes).unwrap();
+  assert_eq!(
+    r.answers().count(),
+    0,
+    "live PTR/SRV/TXT were superseded; only the changed NSEC remains"
+  );
+  let nsecs: std::vec::Vec<_> = r
+    .additional()
+    .filter(|rr| rr.rtype() == ResourceType::Nsec)
+    .collect();
+  assert_eq!(nsecs.len(), 1);
+  assert_eq!(nsecs[0].ttl(), 0);
   assert!(
-    r_both
-      .answers()
-      .any(|rr| rr.rtype() == ResourceType::Ptr
-        && Name::from_wire_labels(rr.name().labels())
-          .is_some_and(|n| n.same_owner(&old_sub))),
-    "dropped subtype PTR remains owed until drained"
+    !nsecs[0].mdns_class().high_bit(),
+    "TTL=0 NSEC must clear cache-flush when a live replacement owns the name"
+  );
+
+  // Feed the TTL=0 NSEC goodbye into `peer`, then advance past the 1 s clamp:
+  // only the stale `{TXT, SRV}` NSEC is evicted; the replacement's live
+  // `{A, TXT, SRV}` NSEC survives untouched.
+  let _ = peer
+    .handle(now, Received::new(peer_src, bytes, Provenance::NotFromUs))
+    .unwrap();
+  let after_clamp = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  peer.cache.sweep_expired(after_clamp);
+  assert_eq!(
+    peer.cache.count_matching(&desk, ResourceType::Nsec, ResourceClass::In),
+    1,
+    "stale old-bitmap NSEC is evicted while the replacement's new-bitmap NSEC survives"
   );
 }
 

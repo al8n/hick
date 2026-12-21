@@ -799,6 +799,7 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
     aaaa.iter().copied(),
     true,
     true,
+    true,
   )
   .unwrap();
   assert_truncation_safe_at_every_boundary(n_full, |buf| {
@@ -812,6 +813,7 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
       true,
       a.iter().copied(),
       aaaa.iter().copied(),
+      true,
       true,
       true,
     )
@@ -1581,6 +1583,7 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     false,
     core::iter::empty(),
     core::iter::empty(),
+    true,
     true,
     true,
   )

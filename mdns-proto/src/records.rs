@@ -230,8 +230,7 @@ impl ServiceRecords {
   /// `Endpoint` method that re-runs the owner-set check — never a
   /// `ServiceRecords` method reachable after registration**, which would let a
   /// caller add a browse name equal to a sibling's instance name and put a PTR
-  /// under an NSEC that denies it. `retain_subtypes` below is not that door: it
-  /// only NARROWS, and only on a detached goodbye.
+  /// under an NSEC that denies it.
   pub fn add_subtype(&mut self, subtype: &str) -> Result<&mut Self, crate::name::NameError> {
     let browse = std::format!(
       "{}._sub.{}",
@@ -241,27 +240,6 @@ impl ServiceRecords {
     let name = Name::try_from_str(&browse)?;
     self.subtypes = arc_push(&self.subtypes, name);
     Ok(self)
-  }
-
-  /// Drop every RFC 6763 §7.1 subtype browse name `keep` rejects.
-  ///
-  /// Crate-internal, and for ONE caller: a detached rename goodbye that a
-  /// same-name replacement has PARTLY superseded keeps draining for the subtype
-  /// PTRs the replacement does not publish, so its record set must stop naming
-  /// the ones it does. See
-  /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome).
-  ///
-  /// This narrows what a set ADVERTISES and nothing else. A subtype PTR is a
-  /// shared record at its own browse name, so dropping one drops a record this
-  /// set answers for and retracts — never one another set holds. The common case
-  /// rebuilds nothing: `keep` accepting every name leaves the sealed slice
-  /// untouched, so a set with no subtypes, or one whose subtypes all survive,
-  /// pays no allocation.
-  pub(crate) fn retain_subtypes(&mut self, keep: impl Fn(&Name) -> bool) {
-    if self.subtypes.iter().all(&keep) {
-      return;
-    }
-    self.subtypes = self.subtypes.iter().filter(|n| keep(n)).cloned().collect();
   }
 
   /// Set SRV priority.

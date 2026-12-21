@@ -586,6 +586,7 @@ fn wire_owner_types(records: &ServiceRecords) -> std::vec::Vec<(Name, ResourceTy
     records.aaaa_addrs_slice().iter().copied(),
     true,
     true,
+    true,
   )
   .unwrap();
   absorb(buf.get(..n).unwrap(), &mut out);

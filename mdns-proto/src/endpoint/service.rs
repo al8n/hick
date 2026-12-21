@@ -1296,31 +1296,25 @@ where
           }
         }
       }
-      // Confirmed multicast NSEC supersession applies per family even on
-      // partial delivery (before `has_fully_announced` flips true), so an old
-      // detached goodbye never retracts a replacement's fresh NSEC on a family
-      // that already received it while preserving NSEC debt on missed families.
-      let announced = route.proto.has_fully_announced();
+      // Reclaim superseded records on detached goodbyes PER FAMILY as soon as
+      // a complete multicast announcement (or multicast NSEC) is confirmed on
+      // that family — even under partial or alternating delivery before
+      // `has_fully_announced` flips true — so the predecessor's detached
+      // goodbye cannot withdraw the live replacement's PTR/SRV/TXT/NSEC on a
+      // delivered family while missed families keep draining intact.
+      let announced_on = route.proto.announced_on();
       let multicast_nsec = route.proto.multicast_nsec_emitted_on();
-      let reclaim_work = if announced.get() {
-        Some((
-          Some(announced.handle()),
-          route.name().clone(),
-          multicast_nsec,
-        ))
-      } else if multicast_nsec != [false, false] && !withdrawals.is_empty() {
-        Some((None, route.name().clone(), multicast_nsec))
+      let reclaim_work = if (announced_on != [false, false] || multicast_nsec != [false, false])
+        && !withdrawals.is_empty()
+      {
+        Some((route.name().clone(), announced_on, multicast_nsec))
       } else {
         None
       };
       (confirm, reclaim_work)
     };
-    if let Some((full_handle, name, nsec_emitted)) = reclaim_work {
-      if let Some(announced_handle) = full_handle {
-        self.reclaim_detached_goodbyes(announced_handle, &name, nsec_emitted);
-      } else {
-        self.supersede_detached_nsec(&name, nsec_emitted);
-      }
+    if let Some((name, announced_on, nsec_emitted)) = reclaim_work {
+      self.reclaim_detached_goodbyes(handle, &name, announced_on, nsec_emitted);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

@@ -490,6 +490,14 @@ pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<Reso
   instance_rrset_types(records)
 }
 
+/// Whether `a` and `b` assert the exact same RFC 6762 §6.1 instance NSEC type
+/// bitmap (zero-allocation comparison for same-name replacement supersession).
+pub(crate) fn same_nsec_bitmap(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  let (ta, la) = instance_rrset_types_array(a);
+  let (tb, lb) = instance_rrset_types_array(b);
+  la == lb && ta.get(..la) == tb.get(..lb)
+}
+
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the
 /// identity form [`CanonicalRdataForm::MDNS_FOLDED`](crate::wire::CanonicalRdataForm::MDNS_FOLDED) yields
 /// for a peer's record: `next_name` — the owner name itself (§6.1) — in
@@ -1103,6 +1111,7 @@ pub(crate) fn write_goodbye(
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
+  flush_nsec: bool,
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
@@ -1122,6 +1131,7 @@ pub(crate) fn write_goodbye(
     aaaa_addrs,
     flush_a,
     flush_aaaa,
+    flush_nsec,
   )?;
   b.finish()
 }
@@ -1144,6 +1154,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
+  flush_nsec: bool,
 ) -> Result<(), EncodeError> {
   // the instance-owned PTR/SRV/TXT are withdrawn INDEPENDENTLY — §7.1
   // known-answer suppression can put only a subset of them on the wire, and a
@@ -1197,7 +1208,7 @@ fn push_goodbye_records<const COMP_N: usize>(
   if include_nsec {
     let (types, len) = instance_rrset_types_array(records);
     let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
-    b.push_nsec_additional(records.instance(), 0, types, true)?;
+    b.push_nsec_additional(records.instance(), 0, types, flush_nsec)?;
   }
   Ok(())
 }
@@ -1245,13 +1256,23 @@ impl EmittedSubtypes {
     }
   }
 
-  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) {
+  pub(crate) fn keep_excluding(&mut self, configured: &[crate::Name], superseded: &[crate::Name]) {
     match self {
       Self::None => {}
       Self::All => {
-        if !all_survives {
-          *self = Self::None;
+        let mut remaining: std::vec::Vec<crate::Name> = std::vec::Vec::new();
+        for sub in configured {
+          if !superseded.iter().any(|kept| kept.same_owner(sub))
+            && !remaining.iter().any(|seen| seen.same_owner(sub))
+          {
+            remaining.push(sub.clone());
+          }
         }
+        *self = if remaining.is_empty() {
+          Self::None
+        } else {
+          Self::Subset(remaining)
+        };
       }
       Self::Subset(names) => {
         names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
@@ -1427,12 +1448,12 @@ impl EmittedRecords {
   pub(crate) fn keep_only_shared_ptrs(
     &mut self,
     type_ptr: bool,
-    subtypes_left: bool,
+    configured_subtypes: &[crate::Name],
     superseded_subtypes: &[crate::Name],
     keep_nsec: bool,
   ) {
     let mut kept_subtypes = core::mem::take(&mut self.subtypes);
-    kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
+    kept_subtypes.keep_excluding(configured_subtypes, superseded_subtypes);
     *self = Self {
       ptr: self.ptr && type_ptr,
       subtypes: kept_subtypes,
