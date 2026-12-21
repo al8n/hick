@@ -4,64 +4,6 @@
 //! support multiple storage strategies — `slab::Slab` on alloc-capable targets,
 //! or caller-defined types — without baking any one choice into the API.
 
-/// Opaque resumption cursor for [`Pool::next_entry`] and
-/// [`Pool::next_entry_mut`].
-///
-/// Lets a caller step through live entries in [`Pool::iter`] order without
-/// holding a borrow of the pool across pauses and without re-walking earlier
-/// entries. A cursor is valid only while the pool is not mutated structurally
-/// (no inserts or removals) between steps.
-///
-/// External [`Pool`] implementations can use [`PoolCursor::new`],
-/// [`PoolCursor::pos`], [`PoolCursor::remaining`], [`PoolCursor::set_pos`],
-/// [`PoolCursor::advance_remaining`], and [`PoolCursor::finish`] to implement
-/// `O(1)` amortized overrides of [`Pool::cursor`], [`Pool::next_entry`], and
-/// [`Pool::next_entry_mut`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolCursor {
-  pos: usize,
-  remaining: usize,
-}
-
-impl PoolCursor {
-  /// Create a cursor positioned at `pos` with `remaining` live entries left to
-  /// visit.
-  #[inline]
-  pub const fn new(pos: usize, remaining: usize) -> Self {
-    Self { pos, remaining }
-  }
-
-  /// Current backend-defined cursor position (slot index, list head, or offset).
-  #[inline]
-  pub const fn pos(self) -> usize {
-    self.pos
-  }
-
-  /// Number of live entries remaining to be visited.
-  #[inline]
-  pub const fn remaining(self) -> usize {
-    self.remaining
-  }
-
-  /// Update the backend-defined cursor position.
-  #[inline]
-  pub const fn set_pos(&mut self, pos: usize) {
-    self.pos = pos;
-  }
-
-  /// Decrement the remaining live-entry count by one (saturating at zero).
-  #[inline]
-  pub const fn advance_remaining(&mut self) {
-    self.remaining = self.remaining.saturating_sub(1);
-  }
-
-  /// Mark this cursor exhausted (`remaining == 0`).
-  #[inline]
-  pub const fn finish(&mut self) {
-    self.remaining = 0;
-  }
-}
-
 /// Pre-allocated storage for a uniform data type.
 pub trait Pool<V> {
   /// The error type raised when capacity is exhausted or invariants are violated.
@@ -138,48 +80,20 @@ pub trait Pool<V> {
     false
   }
 
-  /// Returns a fresh [`PoolCursor`] positioned at the start of [`Pool::iter`]
-  /// order.
-  #[inline]
-  fn cursor(&self) -> PoolCursor {
-    PoolCursor {
-      pos: 0,
-      remaining: self.len(),
-    }
-  }
-
-  /// Advances `cursor` by one live entry in [`Pool::iter`] order and returns
-  /// its `(key, &value)` pair.
+  /// Visit every live `(key, &mut value)` entry in a single linear pass.
   ///
-  /// The default implementation delegates to [`Pool::iter`]; pools such as
-  /// [`ArrayPool`] and `slab::Slab` override this for `O(1)` amortized
-  /// per-entry resumption without re-walking earlier entries.
+  /// The default delegates to [`Pool::iter_mut`]. Pools whose [`Pool::iter`]
+  /// order differs from [`Pool::iter_mut`] (such as [`ArrayPool`], which tracks
+  /// intrusive FIFO linkage without `unsafe`) override this to visit entries in
+  /// [`Pool::iter`] order in `O(len)` time.
   #[inline]
-  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
-    if cursor.remaining == 0 {
-      return None;
+  fn for_each_mut<F>(&mut self, mut visit: F)
+  where
+    F: FnMut(usize, &mut V),
+  {
+    for (key, value) in self.iter_mut() {
+      visit(key, value);
     }
-    let item = self.iter().nth(cursor.pos)?;
-    cursor.pos = cursor.pos.saturating_add(1);
-    cursor.remaining = cursor.remaining.saturating_sub(1);
-    Some(item)
-  }
-
-  /// Advances `cursor` by one live entry in [`Pool::iter`] order and returns
-  /// its `(key, &mut value)` pair.
-  ///
-  /// Unlike [`Pool::iter_mut`], this yields one mutable reference at a time,
-  /// allowing fixed-capacity pools such as [`ArrayPool`] to follow their
-  /// intrusive FIFO linkage in `O(1)` per step without `unsafe`.
-  #[inline]
-  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
-    if cursor.remaining == 0 {
-      return None;
-    }
-    let key = self.iter().nth(cursor.pos)?.0;
-    cursor.pos = cursor.pos.saturating_add(1);
-    cursor.remaining = cursor.remaining.saturating_sub(1);
-    self.get_mut(key).map(|value| (key, value))
   }
 }
 
@@ -416,38 +330,24 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
   }
 
   #[inline]
-  fn cursor(&self) -> PoolCursor {
-    PoolCursor {
-      pos: self.head,
-      remaining: self.len,
+  fn for_each_mut<F>(&mut self, mut visit: F)
+  where
+    F: FnMut(usize, &mut V),
+  {
+    let mut idx = self.head;
+    let mut remaining = self.len;
+    while remaining > 0 {
+      let Some(slot) = self.slots.get_mut(idx) else {
+        break;
+      };
+      let next = slot.next;
+      let Some(value) = slot.value.as_mut() else {
+        break;
+      };
+      visit(idx, value);
+      idx = next;
+      remaining = remaining.saturating_sub(1);
     }
-  }
-
-  #[inline]
-  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
-    if cursor.remaining == 0 {
-      return None;
-    }
-    let idx = cursor.pos;
-    let slot = self.slots.get(idx)?;
-    let value = slot.value.as_ref()?;
-    cursor.pos = slot.next;
-    cursor.remaining = cursor.remaining.saturating_sub(1);
-    Some((idx, value))
-  }
-
-  #[inline]
-  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
-    if cursor.remaining == 0 {
-      return None;
-    }
-    let idx = cursor.pos;
-    let slot = self.slots.get_mut(idx)?;
-    let next = slot.next;
-    let value = slot.value.as_mut()?;
-    cursor.pos = next;
-    cursor.remaining = cursor.remaining.saturating_sub(1);
-    Some((idx, value))
   }
 }
 
@@ -617,42 +517,6 @@ impl<T> Pool<T> for slab::Slab<T> {
   fn iter_mut(&mut self) -> Self::IterMut<'_> {
     slab::Slab::iter_mut(self)
   }
-
-  #[inline]
-  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &T)> {
-    if cursor.remaining == 0 {
-      return None;
-    }
-    let cap = slab::Slab::capacity(self);
-    while cursor.pos < cap {
-      let key = cursor.pos;
-      cursor.pos = cursor.pos.saturating_add(1);
-      if let Some(value) = slab::Slab::get(self, key) {
-        cursor.remaining = cursor.remaining.saturating_sub(1);
-        return Some((key, value));
-      }
-    }
-    cursor.remaining = 0;
-    None
-  }
-
-  #[inline]
-  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut T)> {
-    if cursor.remaining == 0 {
-      return None;
-    }
-    let cap = slab::Slab::capacity(self);
-    while cursor.pos < cap {
-      let key = cursor.pos;
-      cursor.pos = cursor.pos.saturating_add(1);
-      if slab::Slab::contains(self, key) {
-        cursor.remaining = cursor.remaining.saturating_sub(1);
-        return slab::Slab::get_mut(self, key).map(|value| (key, value));
-      }
-    }
-    cursor.remaining = 0;
-    None
-  }
 }
 
 /// Test-only fixed-capacity, FALLIBLE [`Pool`] — a [`slab::Slab`] capped at `N`.
@@ -744,14 +608,6 @@ impl<V, const N: usize> Pool<V> for FixedPool<V, N> {
 
   fn iter_mut(&mut self) -> Self::IterMut<'_> {
     slab::Slab::iter_mut(&mut self.0)
-  }
-
-  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
-    <slab::Slab<V> as Pool<V>>::next_entry(&self.0, cursor)
-  }
-
-  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
-    <slab::Slab<V> as Pool<V>>::next_entry_mut(&mut self.0, cursor)
   }
 }
 

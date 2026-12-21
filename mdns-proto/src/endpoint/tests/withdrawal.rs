@@ -5155,7 +5155,7 @@ fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
   );
   assert!(
     steady_delta.is_empty(),
-    "steady-state announcement after catching up with goodbye_seq must emit an empty delta"
+    "steady-state announcement after reconfirming pending goodbye identities must emit an empty delta"
   );
 }
 
@@ -5374,6 +5374,540 @@ fn probes_and_single_stack_refreshes_with_subtypes_emit_empty_delta() {
   assert!(
     refresh_delta.expect("second announce").is_empty(),
     "steady-state single-stack refresh with subtypes must emit an empty delta"
+  );
+}
+
+#[test]
+fn unrelated_goodbye_keeps_non_reannouncing_responses_empty_delta() {
+  use core::net::SocketAddr;
+
+  use rand::SeedableRng;
+
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  // Re-announce disabled: an established service never runs periodic
+  // announcements, only answering queries via multicast responses.
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new()
+      .with_probe_unique_names(false)
+      .with_re_announce(false),
+    rand::rngs::StdRng::seed_from_u64(1175),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let live_inst = Name::try_from_str("Live._ipp._tcp.local.").unwrap();
+  let live_host = Name::try_from_str("live-host.local.").unwrap();
+  let other_inst = Name::try_from_str("Other._ipp._tcp.local.").unwrap();
+  let other_host = Name::try_from_str("other-host.local.").unwrap();
+
+  let mut live_recs = ServiceRecords::new(stype.clone(), live_inst.clone(), live_host, 631, 120);
+  live_recs.add_a(Ipv4Addr::new(10, 0, 1, 1));
+  let s_live = e
+    .try_register_service(ServiceSpec::new(live_recs), t)
+    .unwrap();
+
+  let mut other_recs = ServiceRecords::new(stype.clone(), other_inst, other_host, 632, 120);
+  other_recs.add_a(Ipv4Addr::new(10, 0, 1, 2));
+  let s_other = e
+    .try_register_service(ServiceSpec::new(other_recs), t)
+    .unwrap();
+
+  let mut buf = [0u8; 1500];
+  // Drive both services to Established on IPv4.
+  for _ in 0..16 {
+    for h in [s_live, s_other] {
+      if let Some(due) = e.poll_service_timeout(h) {
+        t = t.max(due);
+      }
+      e.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, t, &mut buf) {
+        let _ = e.note_service_transmit_outcome_with_delta(
+          h,
+          t,
+          FamilyAttempt::Accepted { at: t },
+          FamilyAttempt::NoSocket,
+        );
+      }
+    }
+    if e.service(s_live).unwrap().state() == crate::ServiceState::Established
+      && e.service(s_other).unwrap().state() == crate::ServiceState::Established
+    {
+      break;
+    }
+  }
+  assert_eq!(
+    e.service(s_live).unwrap().state(),
+    crate::ServiceState::Established
+  );
+
+  // Withdraw the UNRELATED service and confirm its goodbye on IPv4.
+  e.unregister_service(s_other, t);
+  let wtx = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("unrelated goodbye due");
+  e.note_withdrawal_result(
+    wtx.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Repeated multicast queries for `s_live` must each produce an empty delta.
+  let peer: SocketAddr = "10.0.1.99:5353".parse().unwrap();
+  let mut qbuf = [0u8; 256];
+  let qlen = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&live_inst, ResourceType::Any, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  for round in 0..3 {
+    t = t
+      .checked_add_duration(core::time::Duration::from_secs(2))
+      .unwrap();
+    for ev in e
+      .handle(t, Received::new(peer, &qbuf[..qlen], Provenance::NotFromUs))
+      .unwrap()
+    {
+      let _ = ev.unwrap();
+    }
+    let due = e.poll_service_timeout(s_live).expect("response scheduled");
+    t = t.max(due);
+    e.handle_service_timeout(s_live, t).unwrap();
+    let tx = e
+      .poll_service_transmit(s_live, t, &mut buf)
+      .unwrap()
+      .expect("response transmit");
+    assert_eq!(tx.dst(), crate::service::multicast_dst());
+    let (_, delta) = e.note_service_transmit_outcome_with_delta(
+      s_live,
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::NoSocket,
+    );
+    assert!(
+      delta.is_empty(),
+      "round {round}: unrelated goodbye must NOT force non-empty delta on established non-reannouncing multicast responses"
+    );
+  }
+}
+
+#[test]
+fn kas_filtered_response_retires_only_reconfirmed_goodbye_identities() {
+  use core::net::SocketAddr;
+
+  use rand::SeedableRng;
+
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new()
+      .with_probe_unique_names(false)
+      .with_re_announce(false),
+    rand::rngs::StdRng::seed_from_u64(1176),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("KasPartial._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("kas-host.local.").unwrap();
+
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_txt_segment(b"k=v".to_vec());
+  let h = e
+    .try_register_service(ServiceSpec::new(recs.clone()), t)
+    .unwrap();
+  let mut buf = [0u8; 1500];
+  for _ in 0..8 {
+    if let Some(due) = e.poll_service_timeout(h) {
+      t = t.max(due);
+    }
+    e.handle_service_timeout(h, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(h, t, &mut buf) {
+      let _ = e.note_service_transmit_outcome_with_delta(
+        h,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+    }
+    if e.service(h).unwrap().state() == crate::ServiceState::Established {
+      break;
+    }
+  }
+
+  // Enqueue and accept a detached goodbye carrying PTR + SRV + TXT on IPv4.
+  let full_inst = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: recs,
+      owned: [full_inst.clone(), EmittedRecords::default()],
+      multicast: [full_inst, EmittedRecords::default()],
+    },
+    t,
+    false,
+  );
+  let wtx = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("detached goodbye due");
+  e.note_withdrawal_result(
+    wtx.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Build individual PTR / SRV / TXT TTL=0 goodbye test packets.
+  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let gb_ptr = {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_ptr_answer(&stype, 0, &inst).unwrap();
+    let n = b.finish().unwrap();
+    bbuf.truncate(n);
+    bbuf
+  };
+  let gb_srv = {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_srv_answer(&inst, 0, 0, 0, 631, &host, true).unwrap();
+    let n = b.finish().unwrap();
+    bbuf.truncate(n);
+    bbuf
+  };
+  let gb_txt = {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_txt_answer(&inst, 0, core::iter::once(&b"k=v"[..]), true)
+      .unwrap();
+    let n = b.finish().unwrap();
+    bbuf.truncate(n);
+    bbuf
+  };
+
+  // Query 1: asks for `inst` ANY with KAS hints suppressing PTR and TXT
+  // (leaving only SRV emitted in the response).
+  let peer: SocketAddr = "10.0.1.99:5353".parse().unwrap();
+  t = t
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  let mut q_kas = [0u8; 512];
+  let q_kas_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut q_kas, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&inst, ResourceType::Any, ResourceClass::In, false)
+      .unwrap();
+    b.push_ptr_answer(&stype, 120, &inst).unwrap();
+    b.push_txt_answer(&inst, 120, core::iter::once(&b"k=v"[..]), false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+  for ev in e
+    .handle(t, Received::new(peer, &q_kas[..q_kas_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  t = t.max(e.poll_service_timeout(h).expect("response 1 due"));
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, delta1) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    delta1.invalidates_goodbye_v4(&gb_srv),
+    "emitted SRV must retire and invalidate pending SRV goodbye"
+  );
+  assert!(
+    !delta1.invalidates_goodbye_v4(&gb_ptr) && !delta1.invalidates_goodbye_v4(&gb_txt),
+    "KAS-suppressed PTR and TXT were NOT emitted and must remain pending"
+  );
+
+  // Query 2 (after KAS hints expire): asks without KAS hints -> emits PTR + SRV + TXT.
+  // Only the remaining pending PTR and TXT should be emitted in delta2.
+  t = t
+    .checked_add_duration(core::time::Duration::from_secs(5))
+    .unwrap();
+  let mut q_plain = [0u8; 256];
+  let q_plain_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut q_plain, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&inst, ResourceType::Any, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+  for ev in e
+    .handle(
+      t,
+      Received::new(peer, &q_plain[..q_plain_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  t = t.max(e.poll_service_timeout(h).expect("response 2 due"));
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, delta2) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    delta2.invalidates_goodbye_v4(&gb_ptr) && delta2.invalidates_goodbye_v4(&gb_txt),
+    "previously KAS-suppressed PTR and TXT must invalidate once actually emitted"
+  );
+  assert!(
+    !delta2.invalidates_goodbye_v4(&gb_srv),
+    "SRV was already retired by response 1 and must not re-emit"
+  );
+
+  // Query 3: all pending identities retired -> empty delta.
+  t = t
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  for ev in e
+    .handle(
+      t,
+      Received::new(peer, &q_plain[..q_plain_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  t = t.max(e.poll_service_timeout(h).expect("response 3 due"));
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, delta3) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    delta3.is_empty(),
+    "steady-state response after all pending goodbye identities are retired must be empty"
+  );
+}
+
+#[test]
+fn pipelined_goodbye_polled_before_sibling_confirm_invalidates_on_next_announce() {
+  use rand::SeedableRng;
+
+  use crate::transmit::FamilyAttempt;
+
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::seed_from_u64(1177),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("pipe-host.local.").unwrap();
+  let shared_ip = Ipv4Addr::new(10, 0, 2, 1);
+
+  // A announces host H/shared_ip on IPv4, then begins withdrawing.
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("A._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(shared_ip);
+  let a = e.try_register_service(ServiceSpec::new(recs_a), t).unwrap();
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(a).unwrap_or(t).max(t);
+  e.handle_service_timeout(a, t).unwrap();
+  assert!(e.poll_service_transmit(a, t, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome_with_delta(
+    a,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  e.unregister_service(a, t);
+
+  // Register sibling B on the same host H/shared_ip (not yet announced, so A's
+  // goodbye still retracts shared_ip).
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("B._ipp._tcp.local.").unwrap(),
+    host,
+    632,
+    120,
+  );
+  recs_b.add_a(shared_ip);
+  let b = e.try_register_service(ServiceSpec::new(recs_b), t).unwrap();
+
+  // Interleaving:
+  // 1. Poll A's goodbye BEFORE B confirms, holding A's token unconfirmed.
+  let wtx = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("A goodbye due");
+  let a_goodbye = buf[..wtx.len()].to_vec();
+
+  // 2. Confirm B's FIRST announcement while A's goodbye has NOT yet been sent.
+  //    Also force-remove A (or let A's withdrawal vanish) to prove the in-flight
+  //    offer survives item removal until `note_withdrawal_result`.
+  t = e.poll_service_timeout(b).unwrap_or(t).max(t);
+  e.handle_service_timeout(b, t).unwrap();
+  assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
+  let (_, b_first_delta) = e.note_service_transmit_outcome_with_delta(
+    b,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(!b_first_delta.is_empty());
+  assert!(e.force_remove_service(a, t));
+
+  // 3. Now A's delayed goodbye actually sends and is reported Accepted.
+  e.note_withdrawal_result(
+    wtx.token(),
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  // 4. B's SECOND announcement MUST emit a non-empty delta invalidating A's
+  //    delayed goodbye credit on IPv4 (even though B's exposure was already
+  //    latched in step 2 and A's withdrawal item was already removed).
+  t = e.poll_service_timeout(b).expect("B second announce due").max(t);
+  e.handle_service_timeout(b, t).unwrap();
+  assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
+  let (_, b_second_delta) = e.note_service_transmit_outcome_with_delta(
+    b,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    b_second_delta.invalidates_goodbye_v4(&a_goodbye),
+    "B's second announcement must invalidate A's delayed pipelined goodbye"
+  );
+
+  // 5. B's subsequent periodic announcement sees no pending goodbye -> empty.
+  t = e.poll_service_timeout(b).expect("B refresh due").max(t);
+  e.handle_service_timeout(b, t).unwrap();
+  assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
+  let (_, b_third_delta) = e.note_service_transmit_outcome_with_delta(
+    b,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    b_third_delta.is_empty(),
+    "once A's delayed goodbye is invalidated, subsequent announces must be empty"
+  );
+}
+
+#[test]
+fn refused_goodbye_offer_records_no_pending_invalidation() {
+  use rand::SeedableRng;
+
+  use crate::transmit::FamilyAttempt;
+
+  let mut e: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::seed_from_u64(1178),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("refused-host.local.").unwrap();
+  let shared_ip = Ipv4Addr::new(10, 0, 3, 1);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("A._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(shared_ip);
+  let a = e.try_register_service(ServiceSpec::new(recs_a), t).unwrap();
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("B._ipp._tcp.local.").unwrap(),
+    host,
+    632,
+    120,
+  );
+  recs_b.add_a(shared_ip);
+  let b = e.try_register_service(ServiceSpec::new(recs_b), t).unwrap();
+
+  // Announce A first, withdraw A, poll A's goodbye, report Refused (never sent).
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(a).unwrap_or(t).max(t);
+  e.handle_service_timeout(a, t).unwrap();
+  assert!(e.poll_service_transmit(a, t, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome_with_delta(
+    a,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  e.unregister_service(a, t);
+
+  let wtx = e
+    .poll_withdrawal_transmit(t, &mut buf)
+    .expect("A goodbye due");
+  // Drive B's first announcement so B is already latched.
+  t = e.poll_service_timeout(b).unwrap_or(t).max(t);
+  e.handle_service_timeout(b, t).unwrap();
+  assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome_with_delta(
+    b,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  // Report A's goodbye offer as Refused (nothing reached the wire).
+  e.note_withdrawal_result(
+    wtx.token(),
+    t,
+    FamilyAttempt::Refused { permanent: false },
+    FamilyAttempt::NoSocket,
+  );
+
+  // B's second announcement must emit an empty delta because A's refused offer
+  // never created a self-send goodbye credit.
+  t = e.poll_service_timeout(b).expect("B second announce due").max(t);
+  e.handle_service_timeout(b, t).unwrap();
+  assert!(e.poll_service_transmit(b, t, &mut buf).unwrap().is_some());
+  let (_, delta) = e.note_service_transmit_outcome_with_delta(
+    b,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(
+    delta.is_empty(),
+    "a refused goodbye offer must not create pending invalidation work"
   );
 }
 

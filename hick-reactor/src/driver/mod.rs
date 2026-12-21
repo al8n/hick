@@ -1267,11 +1267,11 @@ impl<N: Net> DriverState<N> {
           fanout.v4,
           fanout.v6,
         );
-        if !delta.is_empty() {
-          selfsend.supersede_where(|family, body| match family {
-            Family::V4 => delta.invalidates_goodbye_v4(body),
-            Family::V6 => delta.invalidates_goodbye_v6(body),
-          });
+        if delta.has_v4() {
+          selfsend.supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+        }
+        if delta.has_v6() {
+          selfsend.supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
         }
         let retire = confirm.retire_producer();
         budget.charge(fanout.sent_count());

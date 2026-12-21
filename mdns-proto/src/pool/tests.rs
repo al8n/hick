@@ -81,26 +81,22 @@ mod tests_slab {
   }
 
   #[test]
-  fn slab_cursor_matches_iter_and_stops_at_remaining() {
-    // Large pre-allocated capacity with only two sparse live entries: the
-    // cursor must visit both in iter() order and stop as soon as `remaining`
-    // hits zero rather than scanning empty tail capacity.
+  fn slab_for_each_mut_visits_only_live_entries() {
     let mut p: slab::Slab<u32> = Pool::with_capacity(1024).unwrap();
     let k0 = Pool::insert(&mut p, 10).unwrap();
     let k1 = Pool::insert(&mut p, 20).unwrap();
     let k2 = Pool::insert(&mut p, 30).unwrap();
     assert_eq!(Pool::try_remove(&mut p, k1), Some(20));
 
-    let mut cur = Pool::cursor(&p);
-    assert_eq!(Pool::next_entry(&p, &mut cur), Some((k0, &10)));
-    assert_eq!(Pool::next_entry(&p, &mut cur), Some((k2, &30)));
-    assert_eq!(Pool::next_entry(&p, &mut cur), None);
-    assert_eq!(Pool::next_entry(&p, &mut cur), None);
-
-    let mut cur = Pool::cursor(&p);
-    while let Some((_, v)) = Pool::next_entry_mut(&mut p, &mut cur) {
+    let mut visited = [0usize; 2];
+    let mut count = 0usize;
+    Pool::for_each_mut(&mut p, |k, v| {
+      visited[count] = k;
+      count += 1;
       *v += 5;
-    }
+    });
+    assert_eq!(count, 2);
+    assert_eq!(visited, [k0, k2]);
     assert_eq!(Pool::get(&p, k0), Some(&15));
     assert_eq!(Pool::get(&p, k2), Some(&35));
   }
@@ -203,11 +199,11 @@ mod tests_array_pool {
   }
 
   #[test]
-  fn array_pool_cursor_preserves_fifo_order_for_shared_and_mut_walks() {
+  fn array_pool_for_each_mut_preserves_fifo_order_and_handles_zero_cap() {
     let mut zero: ArrayPool<u32, 0> = Pool::new();
-    let mut zcur = zero.cursor();
-    assert_eq!(zero.next_entry(&mut zcur), None);
-    assert_eq!(zero.next_entry_mut(&mut zcur), None);
+    let mut zero_visits = 0usize;
+    zero.for_each_mut(|_, _| zero_visits += 1);
+    assert_eq!(zero_visits, 0);
 
     let mut p: ArrayPool<u32, 3> = Pool::new();
     let k0 = p.insert(10).unwrap();
@@ -217,20 +213,14 @@ mod tests_array_pool {
     let k0_reused = p.insert(40).unwrap();
     assert_eq!(k0_reused, 0);
 
-    let mut cur = p.cursor();
-    assert_eq!(p.next_entry(&mut cur), Some((k1, &20)));
-    assert_eq!(p.next_entry(&mut cur), Some((k2, &30)));
-    assert_eq!(p.next_entry(&mut cur), Some((k0_reused, &40)));
-    assert_eq!(p.next_entry(&mut cur), None);
-
-    let mut cur = p.cursor();
     let mut visited = [0usize; 3];
     let mut n = 0usize;
-    while let Some((k, v)) = p.next_entry_mut(&mut cur) {
+    p.for_each_mut(|k, v| {
       visited[n] = k;
       *v += 1;
       n += 1;
-    }
+    });
+    assert_eq!(n, 3);
     assert_eq!(visited, [k1, k2, k0_reused]);
     assert_eq!(p.get(k1), Some(&21));
     assert_eq!(p.get(k2), Some(&31));
@@ -238,12 +228,14 @@ mod tests_array_pool {
   }
 
   #[test]
-  fn external_pool_can_implement_o1_cursor_using_pool_cursor_ops() {
-    use super::super::PoolCursor;
+  fn external_pool_default_for_each_mut_uses_single_iter_mut_pass() {
+    use core::cell::Cell;
 
     struct CustomPool<V> {
       slots: [Option<V>; 4],
       len: usize,
+      iter_calls: Cell<usize>,
+      iter_mut_calls: usize,
     }
 
     struct CustomIter<'a, V> {
@@ -300,6 +292,8 @@ mod tests_array_pool {
         Self {
           slots: [None, None, None, None],
           len: 0,
+          iter_calls: Cell::new(0),
+          iter_mut_calls: 0,
         }
       }
 
@@ -349,6 +343,7 @@ mod tests_array_pool {
       }
 
       fn iter(&self) -> Self::Iter<'_> {
+        self.iter_calls.set(self.iter_calls.get() + 1);
         CustomIter {
           slots: &self.slots,
           idx: 0,
@@ -356,65 +351,31 @@ mod tests_array_pool {
       }
 
       fn iter_mut(&mut self) -> Self::IterMut<'_> {
+        self.iter_mut_calls += 1;
         CustomIterMut {
           inner: self.slots.iter_mut().enumerate(),
         }
       }
 
-      fn cursor(&self) -> PoolCursor {
-        PoolCursor::new(0, self.len)
-      }
-
-      fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
-        if cursor.remaining() == 0 {
-          return None;
-        }
-        while cursor.pos() < self.slots.len() {
-          let idx = cursor.pos();
-          cursor.set_pos(idx + 1);
-          if let Some(v) = self.slots[idx].as_ref() {
-            cursor.advance_remaining();
-            return Some((idx, v));
-          }
-        }
-        cursor.finish();
-        None
-      }
-
-      fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
-        if cursor.remaining() == 0 {
-          return None;
-        }
-        while cursor.pos() < self.slots.len() {
-          let idx = cursor.pos();
-          cursor.set_pos(idx + 1);
-          if self.slots[idx].is_some() {
-            cursor.advance_remaining();
-            return self.slots[idx].as_mut().map(|v| (idx, v));
-          }
-        }
-        cursor.finish();
-        None
+      fn preserves_insertion_order(&self) -> bool {
+        true
       }
     }
 
     let mut p: CustomPool<u32> = Pool::new();
     let k0 = p.insert(10).unwrap();
     let k1 = p.insert(20).unwrap();
-    let k2 = p.insert(30).unwrap();
-    assert_eq!(p.try_remove(k1), Some(20));
+    assert_eq!(p.try_remove(k0), Some(10));
 
-    let mut cur = p.cursor();
-    assert_eq!(p.next_entry(&mut cur), Some((k0, &10)));
-    assert_eq!(p.next_entry(&mut cur), Some((k2, &30)));
-    assert_eq!(cur.remaining(), 0);
-    assert_eq!(p.next_entry(&mut cur), None);
-
-    let mut cur = p.cursor();
-    while let Some((_, v)) = p.next_entry_mut(&mut cur) {
+    let mut visited = 0usize;
+    p.for_each_mut(|k, v| {
+      assert_eq!(k, k1);
       *v += 5;
-    }
-    assert_eq!(p.get(k0), Some(&15));
-    assert_eq!(p.get(k2), Some(&35));
+      visited += 1;
+    });
+    assert_eq!(visited, 1);
+    assert_eq!(p.get(k1), Some(&25));
+    assert_eq!(p.iter_calls.get(), 0);
+    assert_eq!(p.iter_mut_calls, 1);
   }
 }

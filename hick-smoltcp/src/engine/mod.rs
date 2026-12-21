@@ -170,6 +170,29 @@ impl SendClass {
   }
 }
 
+/// Classify at record time whether `data` is a candidate TTL=0 goodbye response
+/// (`QR = 1` with at least one TTL=0 class-IN non-OPT record in its Answer or
+/// Additional section). Malformed `QR = 1` responses declaring Answer or
+/// Additional records fail conservatively to `true` so targeted invalidation
+/// never under-supersedes.
+fn is_goodbye_candidate(data: &[u8]) -> bool {
+  let Some(&[_, _, flags_hi, _, _, _, an_hi, an_lo, _, _, ar_hi, ar_lo]) = data.first_chunk::<12>()
+  else {
+    return false;
+  };
+  if flags_hi & 0x80 == 0 || (an_hi | an_lo | ar_hi | ar_lo) == 0 {
+    return false;
+  }
+  let Ok(reader) = mdns_proto::wire::MessageReader::try_parse(data) else {
+    return true;
+  };
+  reader.answers().chain(reader.additional()).any(|r| {
+    r.ttl() == 0
+      && r.rtype() != mdns_proto::wire::ResourceType::Opt
+      && r.mdns_class().class() == mdns_proto::wire::ResourceClass::In
+  })
+}
+
 /// A recent multicast datagram we handed to the transport, kept (exact bytes +
 /// send time) for self-loopback detection.
 struct SelfSend<I> {
@@ -185,9 +208,10 @@ struct SelfSend<I> {
   /// retire it. Derived from the bytes at record time; see [`SendClass`].
   class: SendClass,
   /// Per-family targeted invalidation mask (`[0]` = v4, `[1]` = v6), set by
-  /// [`Multicaster::supersede_where`] when a sibling confirms publication of
-  /// records that an earlier TTL=0 goodbye on that family attempted to
-  /// withdraw, without advancing [`Multicaster::generation`] globally.
+  /// [`Multicaster::supersede_goodbyes_where`] when a sibling confirms
+  /// publication of records that an earlier TTL=0 goodbye on that family
+  /// attempted to withdraw, without advancing [`Multicaster::generation`]
+  /// globally.
   superseded_on: [bool; 2],
   /// Which families (`[0]` = v4, `[1]` = v6) this datagram was actually TRANSMITTED
   /// on — every family whose socket ACCEPTED it — and IMMUTABLE for the entry's
@@ -824,11 +848,13 @@ fn family_order<I: Instant>(failing_since: &[Option<I>; 2]) -> [(usize, SocketAd
 fn record_into<I: Instant>(
   recent: &mut VecDeque<SelfSend<I>>,
   recent_bytes: &mut usize,
+  goodbye_slots: &mut [Vec<usize>; 2],
   data: &[u8],
   now: I,
   generation: u64,
   accepted_by: [bool; 2],
 ) {
+  let mut popped = 0usize;
   while let Some(front) = recent.front() {
     if now
       .checked_duration_since(front.at)
@@ -836,6 +862,7 @@ fn record_into<I: Instant>(
     {
       if let Some(old) = recent.pop_front() {
         *recent_bytes -= old.data.len();
+        popped = popped.saturating_add(1);
       }
     } else {
       break;
@@ -844,8 +871,26 @@ fn record_into<I: Instant>(
   while !recent.is_empty() && recent_bytes.saturating_add(data.len()) > RECENT_SEND_BYTES {
     if let Some(old) = recent.pop_front() {
       *recent_bytes -= old.data.len();
+      popped = popped.saturating_add(1);
     }
   }
+  if popped > 0 {
+    for slots in goodbye_slots.iter_mut() {
+      if slots.is_empty() {
+        continue;
+      }
+      slots.retain_mut(|idx| {
+        if *idx < popped {
+          false
+        } else {
+          *idx = idx.saturating_sub(popped);
+          true
+        }
+      });
+    }
+  }
+  let is_goodbye = is_goodbye_candidate(data);
+  let pos = recent.len();
   *recent_bytes = recent_bytes.saturating_add(data.len());
   recent.push_back(SelfSend {
     // Classified from the bytes being stored, so the class and the body a claim
@@ -858,6 +903,16 @@ fn record_into<I: Instant>(
     sent_on: accepted_by,
     owed: accepted_by,
   });
+  if is_goodbye {
+    let [acc4, acc6] = accepted_by;
+    let [g4, g6] = goodbye_slots;
+    if acc4 {
+      g4.push(pos);
+    }
+    if acc6 {
+      g6.push(pos);
+    }
+  }
 }
 
 /// The multicast transmit path: a SYNCHRONOUS per-family fan-out that honors the
@@ -876,6 +931,11 @@ struct Multicaster<I> {
   recent: VecDeque<SelfSend<I>>,
   /// Total bytes buffered in `recent` (for the byte budget).
   recent_bytes: usize,
+  /// Indices into `recent` of currently-unsuperseded candidate TTL=0 goodbye
+  /// entries per family `[v4, v6]`, so [`Self::supersede_goodbyes_where`] runs
+  /// in `O(1)` when no goodbye candidate is outstanding and never reparses
+  /// positive announcements.
+  goodbye_slots: [Vec<usize>; 2],
   /// Which generation of this engine's own records new entries are recorded
   /// under. Advanced by [`Multicaster::supersede`] and nothing else.
   generation: u64,
@@ -887,6 +947,7 @@ impl<I: Instant> Multicaster<I> {
       failing_since: [None; 2],
       recent: VecDeque::new(),
       recent_bytes: 0,
+      goodbye_slots: [Vec::new(), Vec::new()],
       generation: 0,
     }
   }
@@ -1032,23 +1093,29 @@ impl<I: Instant> Multicaster<I> {
   /// ceiling as the backstop. Maintains `failing_since` so the prioritisation
   /// favours whichever family is behind. Accepted sends are recorded in
   /// `self.recent` per accepted family so loopback echoes are recognised and
-  /// targeted [`Self::supersede_where`] invalidation can demote stale goodbye
-  /// credits if a live service later confirms an affected record.
+  /// targeted [`Self::supersede_goodbyes_where`] invalidation can demote stale
+  /// goodbye credits if a live service later confirms an affected record.
   ///
   /// Returns a [`Fanout`] with the per-family outcome so the caller can derive
   /// EXACT stats: `packets_tx`/`bytes_tx` for `Sent`, `send_errors` for `Failed`,
   /// and nothing for `Unsupported`/`Busy`/`NotOwed`. The same outcome is restated
   /// as a [`FamilyAttempt`] pair for [`Endpoint::note_withdrawal_result`].
   ///
-  /// `now` is the pass instant, and stamps every acceptance. It precedes every
-  /// send this round makes, which is the required direction for an anchor —
-  /// unlike the normal fan-out there is no gate here (a goodbye burst is
-  /// deliberately ungated), so nothing in this path reads an instant back as an
-  /// egress measurement and the §10.1 resend schedule is re-armed from the
-  /// caller's own post-burst reading instead.
-  fn burst<T: UdpIo>(&mut self, io: &mut T, data: &[u8], debt: FamilyDebt, now: I) -> Fanout<I> {
+  /// `clock` is read immediately before each offered family's `try_send`, and
+  /// the self-send credit is stamped with the earliest accepted family's offer
+  /// timestamp — matching [`Self::send_multicast`] so a slow receive drain or
+  /// earlier send burst before this withdrawal cannot expire a freshly accepted
+  /// goodbye credit on arrival.
+  fn burst<T: UdpIo, C: FnMut() -> I>(
+    &mut self,
+    io: &mut T,
+    data: &[u8],
+    debt: FamilyDebt,
+    clock: &mut C,
+  ) -> Fanout<I> {
     let owed = [debt.v4_owed(), debt.v6_owed()];
     let mut results = [FamilySend::NotOwed; 2];
+    let mut earliest_accepted: Option<I> = None;
     let mut accepted_by = [false; 2];
     for (idx, group) in family_order(&self.failing_since) {
       if !owed.get(idx).copied().unwrap_or(false) {
@@ -1057,15 +1124,18 @@ impl<I: Instant> Multicaster<I> {
         // core's (already-zero) debt is left exactly as it is.
         continue;
       }
+      let offered_at = clock();
       let outcome = match io.try_send(data, group) {
         Ok(()) => {
           self.failing_since[idx] = None;
           if let Some(slot) = accepted_by.get_mut(idx) {
             *slot = true;
           }
+          earliest_accepted =
+            Some(earliest_accepted.map_or(offered_at, |first| first.min(offered_at)));
           FamilySend::Sent {
             bytes: data.len(),
-            at: now,
+            at: offered_at,
           }
         }
         // No socket for this family: write it off (no withdrawal possible, no
@@ -1078,15 +1148,14 @@ impl<I: Instant> Multicaster<I> {
         Err(SendError::TooLarge) => FamilySend::Failed,
         // Busy (transiently or persistently): keep the debt and retry next round.
         Err(SendError::Busy) => {
-          self.failing_since[idx].get_or_insert(now);
+          self.failing_since[idx].get_or_insert(offered_at);
           FamilySend::Busy
         }
       };
       results[idx] = outcome;
     }
-    let [accepted_v4, accepted_v6] = accepted_by;
-    if accepted_v4 || accepted_v6 {
-      self.record(data, now, accepted_by);
+    if let Some(at) = earliest_accepted {
+      self.record(data, at, accepted_by);
     }
     Fanout {
       v4: results[0],
@@ -1268,11 +1337,25 @@ impl<I: Instant> Multicaster<I> {
         // nothing on a receive path here may panic.
         if let Some(entry) = self.recent.get_mut(pos) {
           entry.owed[idx] = false;
-          if !entry.owed[0]
-            && !entry.owed[1]
-            && let Some(spent) = self.recent.remove(pos)
-          {
-            self.recent_bytes = self.recent_bytes.saturating_sub(spent.data.len());
+          if !entry.owed[0] && !entry.owed[1] {
+            if let Some(spent) = self.recent.remove(pos) {
+              self.recent_bytes = self.recent_bytes.saturating_sub(spent.data.len());
+              for slots in &mut self.goodbye_slots {
+                if slots.is_empty() {
+                  continue;
+                }
+                slots.retain_mut(|spos| match (*spos).cmp(&pos) {
+                  core::cmp::Ordering::Less => true,
+                  core::cmp::Ordering::Equal => false,
+                  core::cmp::Ordering::Greater => {
+                    *spos = spos.saturating_sub(1);
+                    true
+                  }
+                });
+              }
+            }
+          } else {
+            self.goodbye_slots[idx].retain(|&spos| spos != pos);
           }
         }
         SelfLog::Current
@@ -1293,6 +1376,7 @@ impl<I: Instant> Multicaster<I> {
     record_into(
       &mut self.recent,
       &mut self.recent_bytes,
+      &mut self.goodbye_slots,
       data,
       now,
       self.generation,
@@ -1352,27 +1436,48 @@ impl<I: Instant> Multicaster<I> {
   /// direction. See `SelfSendTracker::supersede`, which states the same residual.
   fn supersede(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+    let [g4, g6] = &mut self.goodbye_slots;
+    g4.clear();
+    g6.clear();
   }
 
-  /// Demote ONLY those outstanding asserting entries (per transport family) for
-  /// which `predicate(family, data)` returns `true` into standing tombstones
-  /// ([`SelfLog::Superseded`]), leaving unrelated entries, the other family's
-  /// unaffected copy, and all questions untouched.
-  fn supersede_where(&mut self, mut predicate: impl FnMut(Family, &[u8]) -> bool) {
-    for s in &mut self.recent {
-      if s.class == SendClass::Question {
-        continue;
-      }
-      let [sent4, sent6] = s.sent_on;
-      let [owed4, owed6] = s.owed;
-      let [sup4, sup6] = &mut s.superseded_on;
-      if sent4 && owed4 && !*sup4 && predicate(Family::V4, &s.data) {
-        *sup4 = true;
-      }
-      if sent6 && owed6 && !*sup6 && predicate(Family::V6, &s.data) {
-        *sup6 = true;
-      }
+  /// Demote ONLY those outstanding, unsuperseded TTL=0 goodbye entries on
+  /// `family` for which `predicate(data)` returns `true` into standing
+  /// tombstones ([`SelfLog::Superseded`]), leaving unrelated entries, the other
+  /// family's unaffected copy, positive-TTL announcements, and all questions
+  /// untouched.
+  ///
+  /// Returns in `O(1)` without invoking `predicate` whenever no unsuperseded
+  /// goodbye candidate is outstanding on `family`.
+  fn supersede_goodbyes_where(&mut self, family: Family, mut predicate: impl FnMut(&[u8]) -> bool) {
+    let idx = family.index();
+    let slots = &mut self.goodbye_slots[idx];
+    if slots.is_empty() {
+      return;
     }
+    let recent = &mut self.recent;
+    let current_gen = self.generation;
+    slots.retain(|&pos| {
+      let Some(s) = recent.get_mut(pos) else {
+        return false;
+      };
+      if s.class == SendClass::Question
+        || s.generation != current_gen
+        || !s.sent_on.get(idx).copied().unwrap_or(false)
+        || !s.owed.get(idx).copied().unwrap_or(false)
+        || s.superseded_on.get(idx).copied().unwrap_or(false)
+      {
+        return false;
+      }
+      if predicate(&s.data) {
+        if let Some(slot) = s.superseded_on.get_mut(idx) {
+          *slot = true;
+        }
+        false
+      } else {
+        true
+      }
+    });
   }
 }
 
@@ -1921,7 +2026,7 @@ where
       );
       // Split borrow: `tx` and `endpoint` are disjoint fields. Re-borrow `scratch`
       // immutably here (the `poll_withdrawal_transmit` borrow ended on return).
-      let fanout = self.tx.burst(io, &scratch[..len], debt, now);
+      let fanout = self.tx.burst(io, &scratch[..len], debt, &mut clock);
       #[cfg(feature = "stats")]
       {
         // packets_tx / bytes_tx: one per family that returned Sent.
@@ -1977,12 +2082,11 @@ where
       // egress measurement. The two are wrong in opposite directions and are not
       // interchangeable.
       //
-      // `burst` stamps each acceptance at the pass instant, which precedes every
-      // send this round made: an acceptance anchor can only understate how fresh
-      // a family's peers are, and can never fall after the confirm instant that
-      // must not precede it. A goodbye burst is ungated, so unlike the normal
-      // fan-out it reads no instant back as an egress measurement and needs no
-      // per-family stamp of its own.
+      // `burst` stamps each accepted offer from `clock()` immediately before
+      // its `try_send` and records the earliest accepted instant in `self.tx`
+      // (matching `send_multicast`), so a slow RX drain or earlier send burst
+      // before this withdrawal cannot expire the freshly accepted goodbye
+      // credit before its loopback arrives on the next pump.
       let (v4, v6) = fanout.into_attempts();
       let fanned_out_at = clock();
       self
@@ -2378,11 +2482,15 @@ where
           self
             .endpoint
             .note_service_transmit_outcome_with_delta(handle, fallback_at, v4, v6);
-        if !delta.is_empty() {
-          self.tx.supersede_where(|family, body| match family {
-            Family::V4 => delta.invalidates_goodbye_v4(body),
-            Family::V6 => delta.invalidates_goodbye_v6(body),
-          });
+        if delta.has_v4() {
+          self
+            .tx
+            .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+        }
+        if delta.has_v6() {
+          self
+            .tx
+            .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
         }
         confirm
       }

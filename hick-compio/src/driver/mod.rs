@@ -995,11 +995,15 @@ impl State {
       self
         .endpoint
         .note_service_transmit_outcome_with_delta(h, fallback_at, v4, v6);
-    if !delta.is_empty() {
-      self.selfsend.supersede_where(|family, body| match family {
-        Family::V4 => delta.invalidates_goodbye_v4(body),
-        Family::V6 => delta.invalidates_goodbye_v6(body),
-      });
+    if delta.has_v4() {
+      self
+        .selfsend
+        .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+    }
+    if delta.has_v6() {
+      self
+        .selfsend
+        .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
     }
     confirm
   }

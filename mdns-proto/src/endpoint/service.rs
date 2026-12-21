@@ -47,11 +47,38 @@ struct InstancePublicationDelta {
 }
 
 impl PublicationDelta {
-  /// Returns `true` when this confirm newly published no host address and no
-  /// instance record on either transport family.
+  /// Returns `true` when this confirm newly published or reconfirmed no host
+  /// address and no instance record on either transport family.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.host.is_none() && self.instance.is_none()
+    !self.has_v4() && !self.has_v6()
+  }
+
+  /// Returns `true` when this delta newly published or reconfirmed at least one
+  /// host address or instance record on **IPv4**.
+  #[inline]
+  pub fn has_v4(&self) -> bool {
+    self.has_on(0)
+  }
+
+  /// Returns `true` when this delta newly published or reconfirmed at least one
+  /// host address or instance record on **IPv6**.
+  #[inline]
+  pub fn has_v6(&self) -> bool {
+    self.has_on(1)
+  }
+
+  fn has_on(&self, family_idx: usize) -> bool {
+    let has_host = self.host.is_some()
+      && (self.a.get(family_idx).is_some_and(|v| !v.is_empty())
+        || self.aaaa.get(family_idx).is_some_and(|v| !v.is_empty()));
+    let has_inst = self.instance.as_ref().is_some_and(|d| {
+      d.ptr.get(family_idx).copied().unwrap_or(false)
+        || d.srv.get(family_idx).copied().unwrap_or(false)
+        || d.txt.get(family_idx).copied().unwrap_or(false)
+        || d.subtypes.get(family_idx).is_some_and(|s| !s.is_empty())
+    });
+    has_host || has_inst
   }
 
   /// Returns `true` when `body` is an mDNS response (`QR = 1`) carrying at
@@ -248,6 +275,126 @@ impl PublicationDelta {
           subtypes: confirmed.subtypes,
         });
       }
+    }
+  }
+  /// Merge one concrete reconfirmed goodbye identity into this delta on
+  /// `family_idx` (`0` = IPv4, `1` = IPv6).
+  pub(crate) fn merge_pending_identity(
+    &mut self,
+    family_idx: usize,
+    records: &crate::records::ServiceRecords,
+    identity: PendingGoodbyeIdentity,
+  ) {
+    let ensure_instance = |slot: &mut Option<InstancePublicationDelta>| {
+      slot.get_or_insert_with(|| InstancePublicationDelta {
+        instance: records.instance().clone(),
+        service_type: records.service_type().clone(),
+        ptr: [false, false],
+        srv: [false, false],
+        txt: [false, false],
+        srv_rdata: None,
+        txt_rdata: None,
+        subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
+      })
+    };
+    match identity {
+      PendingGoodbyeIdentity::HostA { addr, .. } => {
+        self.host.get_or_insert_with(|| records.host().clone());
+        if let Some(addrs) = self.a.get_mut(family_idx)
+          && !addrs.contains(&addr)
+        {
+          addrs.push(addr);
+        }
+      }
+      PendingGoodbyeIdentity::HostAaaa { addr, .. } => {
+        self.host.get_or_insert_with(|| records.host().clone());
+        if let Some(addrs) = self.aaaa.get_mut(family_idx)
+          && !addrs.contains(&addr)
+        {
+          addrs.push(addr);
+        }
+      }
+      PendingGoodbyeIdentity::InstancePtr { .. } => {
+        let inst = ensure_instance(&mut self.instance);
+        if let Some(flag) = inst.ptr.get_mut(family_idx) {
+          *flag = true;
+        }
+      }
+      PendingGoodbyeIdentity::SubtypePtr { subtype, .. } => {
+        let inst = ensure_instance(&mut self.instance);
+        if let Some(subs) = inst.subtypes.get_mut(family_idx)
+          && !subs.iter().any(|existing| existing.same_owner(&subtype))
+        {
+          subs.push(subtype);
+        }
+      }
+      PendingGoodbyeIdentity::InstanceSrv { rdata, .. } => {
+        let inst = ensure_instance(&mut self.instance);
+        if let Some(flag) = inst.srv.get_mut(family_idx) {
+          *flag = true;
+        }
+        inst.srv_rdata.get_or_insert(rdata);
+      }
+      PendingGoodbyeIdentity::InstanceTxt { rdata, .. } => {
+        let inst = ensure_instance(&mut self.instance);
+        if let Some(flag) = inst.txt.get_mut(family_idx) {
+          *flag = true;
+        }
+        inst.txt_rdata.get_or_insert(rdata);
+      }
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+fn pending_identity_reconfirmed(
+  id: &PendingGoodbyeIdentity,
+  records: &crate::records::ServiceRecords,
+  emitted: &crate::service::EmittedRecords,
+  include_instance: bool,
+) -> bool {
+  match id {
+    PendingGoodbyeIdentity::HostA { host, addr } => {
+      host.same_owner(records.host()) && emitted.a_slice().contains(addr)
+    }
+    PendingGoodbyeIdentity::HostAaaa { host, addr } => {
+      host.same_owner(records.host()) && emitted.aaaa_slice().contains(addr)
+    }
+    PendingGoodbyeIdentity::InstancePtr {
+      service_type,
+      instance,
+    } => {
+      include_instance
+        && emitted.ptr()
+        && instance.same_owner(records.instance())
+        && service_type.same_owner(records.service_type())
+    }
+    PendingGoodbyeIdentity::SubtypePtr { subtype, instance } => {
+      if !include_instance || !instance.same_owner(records.instance()) {
+        return false;
+      }
+      match emitted.emitted_subtypes() {
+        crate::service::EmittedSubtypes::None => false,
+        crate::service::EmittedSubtypes::All => records
+          .subtype_names()
+          .iter()
+          .any(|s| s.same_owner(subtype)),
+        crate::service::EmittedSubtypes::Subset(names) => {
+          names.iter().any(|s| s.same_owner(subtype))
+        }
+      }
+    }
+    PendingGoodbyeIdentity::InstanceSrv { instance, rdata } => {
+      include_instance
+        && emitted.srv()
+        && instance.same_owner(records.instance())
+        && crate::service::matches_transmitted_rdata_form(records, ResourceType::Srv, rdata)
+    }
+    PendingGoodbyeIdentity::InstanceTxt { instance, rdata } => {
+      include_instance
+        && emitted.txt()
+        && instance.same_owner(records.instance())
+        && crate::service::matches_transmitted_rdata_form(records, ResourceType::Txt, rdata)
     }
   }
 }
@@ -586,9 +733,6 @@ where
       s
     };
 
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let goodbye_seq = self.goodbye_seq;
-
     self
       .services
       .insert(ServiceRoute {
@@ -608,8 +752,6 @@ where
         advertised_a: [std::vec::Vec::new(), std::vec::Vec::new()],
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         advertised_aaaa: [std::vec::Vec::new(), std::vec::Vec::new()],
-        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        last_delta_goodbye_seq: goodbye_seq,
         probe_cache_datagram: None,
         probe_cache: [None, None],
         withdrawing: false,
@@ -1074,25 +1216,29 @@ where
     let Some(key) = self.service_key(handle) else {
       return (TransmitConfirm::NOTHING, PublicationDelta::default());
     };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let [g4, g6] = self.goodbye_seq;
     let (confirm, mut delta, announced_name) = {
-      let Some(route) = self.services.get_mut(key) else {
+      let Self {
+        services,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_reconfirm,
+        ..
+      } = self;
+      let Some(route) = services.get_mut(key) else {
         return (TransmitConfirm::NOTHING, PublicationDelta::default());
       };
       let is_live = !route.withdrawing;
       let collect_delta = want_delta && is_live;
       let (confirm, transition) = if collect_delta {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        let force_families = {
-          let [last4, last6] = route.last_delta_goodbye_seq;
-          [last4 != g4, last6 != g6]
+        let capture_emitted = {
+          let [ref p4, ref p6] = *pending_goodbye_reconfirm;
+          [!p4.is_empty(), !p6.is_empty()]
         };
         #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
-        let force_families = [false, false];
+        let capture_emitted = [false, false];
         route
           .proto
-          .note_transmit_outcome_with_transition(now, v4, v6, force_families)
+          .note_transmit_outcome_with_transition(now, v4, v6, capture_emitted)
       } else {
         (
           route.proto.note_transmit_outcome(now, v4, v6),
@@ -1133,17 +1279,6 @@ where
 
       let mut delta = PublicationDelta::default();
       if collect_delta {
-        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        {
-          let [ann4, ann6] = transition.multicast_announcement_on;
-          let [last4, last6] = &mut route.last_delta_goodbye_seq;
-          if ann4 {
-            *last4 = g4;
-          }
-          if ann6 {
-            *last6 = g6;
-          }
-        }
         {
           let [ref na4, ref na6] = transition.a;
           let [ref naaaa4, ref naaaa6] = transition.aaaa;
@@ -1183,6 +1318,28 @@ where
               txt_rdata,
               subtypes: transition.subtypes,
             });
+          }
+        }
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        if let Some((ref emitted, [on4, on6], include_instance)) = transition.reconfirm_emitted {
+          let records = route.proto.records();
+          let [p4, p6] = pending_goodbye_reconfirm;
+          for (family_idx, (delivered, pending)) in [(on4, p4), (on6, p6)].into_iter().enumerate() {
+            if !delivered || pending.is_empty() {
+              continue;
+            }
+            let mut i = 0usize;
+            while let Some(reconfirmed) = pending
+              .get(i)
+              .map(|id| pending_identity_reconfirmed(id, records, emitted, include_instance))
+            {
+              if reconfirmed {
+                let matched = pending.remove(i);
+                delta.merge_pending_identity(family_idx, records, matched);
+              } else {
+                i = i.saturating_add(1);
+              }
+            }
           }
         }
       }

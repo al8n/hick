@@ -1207,10 +1207,14 @@ impl Mdns {
             }
             let (confirm, delta) =
               endpoint.note_service_transmit_outcome_with_delta(handle, StdInstant::now(), v4, v6);
-            if !delta.is_empty() {
-              selfsend.supersede_where(|family, body| match family {
-                hick_udp::Family::V4 => delta.invalidates_goodbye_v4(body),
-                hick_udp::Family::V6 => delta.invalidates_goodbye_v6(body),
+            if delta.has_v4() {
+              selfsend.supersede_goodbyes_where(hick_udp::Family::V4, |body| {
+                delta.invalidates_goodbye_v4(body)
+              });
+            }
+            if delta.has_v6() {
+              selfsend.supersede_goodbyes_where(hick_udp::Family::V6, |body| {
+                delta.invalidates_goodbye_v6(body)
               });
             }
             spent = spent.saturating_add(datagram_cost(summary.sent));

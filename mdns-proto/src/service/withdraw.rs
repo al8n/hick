@@ -87,28 +87,31 @@ pub(super) struct RecordExposure {
   pub(super) nsec: [bool; 2],
 }
 
-/// Newly confirmed (or forced by an intervening goodbye) multicast exposure
-/// transition produced in-place by [`Service::note_transmit_outcome_with_transition`].
+/// Newly confirmed multicast exposure transition produced in-place by
+/// [`Service::note_transmit_outcome_with_transition`].
 ///
 /// Allocates nothing when no multicast exposure transitions (probes,
 /// meta-responses, failed sends, unicast replies, and steady-state refreshes).
 #[derive(Debug, Default)]
 pub(crate) struct ExposureTransition {
-  /// Newly confirmed (or forced) multicast host A addresses per family `[v4, v6]`.
+  /// Newly confirmed multicast host A addresses per family `[v4, v6]`.
   pub(crate) a: [std::vec::Vec<core::net::Ipv4Addr>; 2],
-  /// Newly confirmed (or forced) multicast host AAAA addresses per family `[v4, v6]`.
+  /// Newly confirmed multicast host AAAA addresses per family `[v4, v6]`.
   pub(crate) aaaa: [std::vec::Vec<core::net::Ipv6Addr>; 2],
-  /// Newly confirmed (or forced) multicast instance PTR per family `[v4, v6]`.
+  /// Newly confirmed multicast instance PTR per family `[v4, v6]`.
   pub(crate) ptr: [bool; 2],
-  /// Newly confirmed (or forced) multicast instance SRV per family `[v4, v6]`.
+  /// Newly confirmed multicast instance SRV per family `[v4, v6]`.
   pub(crate) srv: [bool; 2],
-  /// Newly confirmed (or forced) multicast instance TXT per family `[v4, v6]`.
+  /// Newly confirmed multicast instance TXT per family `[v4, v6]`.
   pub(crate) txt: [bool; 2],
-  /// Newly confirmed (or forced) multicast subtype PTR owners per family `[v4, v6]`.
+  /// Newly confirmed multicast subtype PTR owners per family `[v4, v6]`.
   pub(crate) subtypes: [std::vec::Vec<crate::Name>; 2],
-  /// Families on which a complete unsolicited multicast announcement was
-  /// confirmed in this outcome (advances per-route `last_delta_goodbye_seq`).
-  pub(crate) multicast_announcement_on: [bool; 2],
+  /// When the caller requested emitted-record capture for a family that
+  /// accepted a multicast transmit, holds `(emitted, delivered_on,
+  /// include_instance)` moved directly from the resolved commit token so the
+  /// endpoint can retire only concrete pending goodbye identities actually
+  /// reconfirmed by this transmit.
+  pub(crate) reconfirm_emitted: Option<(respond::EmittedRecords, [bool; 2], bool)>,
 }
 
 /// Snapshot of a service's actual confirmed multicast instance exposure across
@@ -182,27 +185,25 @@ impl RecordExposure {
   }
   /// Latch the concrete records a confirmed send actually emitted, on the
   /// families that actually accepted it, recording into `out` any record that
-  /// transitioned from unconfirmed to confirmed (or was emitted on a family
-  /// listed in `force_families`). Allocates nothing when `out` receives no
-  /// new entries.
+  /// transitioned from unconfirmed to confirmed. Allocates nothing when `out`
+  /// receives no new entries.
   pub(super) fn record_emitted_with_transition(
     &mut self,
     e: &respond::EmittedRecords,
     on: [bool; 2],
     configured_subtypes: &[crate::Name],
-    force_families: [bool; 2],
     out: &mut ExposureTransition,
   ) {
     if !any_family(on) {
       return;
     }
-    latch_flag_with_transition(&mut self.ptr, e.ptr(), on, force_families, &mut out.ptr);
-    latch_flag_with_transition(&mut self.srv, e.srv(), on, force_families, &mut out.srv);
-    latch_flag_with_transition(&mut self.txt, e.txt(), on, force_families, &mut out.txt);
+    latch_flag_with_transition(&mut self.ptr, e.ptr(), on, &mut out.ptr);
+    latch_flag_with_transition(&mut self.srv, e.srv(), on, &mut out.srv);
+    latch_flag_with_transition(&mut self.txt, e.txt(), on, &mut out.txt);
     match e.emitted_subtypes() {
       respond::EmittedSubtypes::None => {}
       respond::EmittedSubtypes::All => {
-        for (family_idx, (&delivered, &forced)) in on.iter().zip(force_families.iter()).enumerate() {
+        for (family_idx, &delivered) in on.iter().enumerate() {
           if !delivered {
             continue;
           }
@@ -211,18 +212,17 @@ impl RecordExposure {
           };
           let was_all = *slot;
           *slot = true;
-          if (!was_all || forced)
+          if !was_all
             && let Some(out_subs) = out.subtypes.get_mut(family_idx)
           {
             for sub in configured_subtypes {
-              let was_each = !forced
-                && self
-                  .subtypes_each
-                  .iter()
-                  .zip(self.subtypes_each_on.iter())
-                  .any(|(n, mask)| {
-                    n.same_owner(sub) && mask.get(family_idx).copied().unwrap_or(false)
-                  });
+              let was_each = self
+                .subtypes_each
+                .iter()
+                .zip(self.subtypes_each_on.iter())
+                .any(|(n, mask)| {
+                  n.same_owner(sub) && mask.get(family_idx).copied().unwrap_or(false)
+                });
               if !was_each && !out_subs.iter().any(|existing| existing.same_owner(sub)) {
                 out_subs.push(sub.clone());
               }
@@ -238,15 +238,13 @@ impl RecordExposure {
             name,
             on,
           );
-          for (family_idx, (&delivered, &forced)) in
-            on.iter().zip(force_families.iter()).enumerate()
-          {
+          for (family_idx, &delivered) in on.iter().enumerate() {
             if !delivered {
               continue;
             }
             let was = self.subtypes_all.get(family_idx).copied().unwrap_or(false)
               || prev.get(family_idx).copied().unwrap_or(false);
-            if (!was || forced)
+            if !was
               && let Some(out_subs) = out.subtypes.get_mut(family_idx)
               && !out_subs.iter().any(|existing| existing.same_owner(name))
             {
@@ -257,29 +255,27 @@ impl RecordExposure {
       }
     }
     or_on(&mut self.nsec, e.nsec(), on);
-    self.record_host_emitted_with_transition(e, on, force_families, out);
+    self.record_host_emitted_with_transition(e, on, out);
   }
   /// Latch ONLY the host-owned addresses of a confirmed send, recording any
-  /// newly confirmed (or forced) per-family addresses into `out`.
+  /// newly confirmed per-family addresses into `out`.
   fn record_host_emitted_with_transition(
     &mut self,
     e: &respond::EmittedRecords,
     on: [bool; 2],
-    force_families: [bool; 2],
     out: &mut ExposureTransition,
   ) {
     if !any_family(on) {
       return;
     }
     let [on4, on6] = on;
-    let [force4, force6] = force_families;
     for &ip in e.a_slice() {
       let [prev4, prev6] = Self::latch_addr_returning_prev(&mut self.a, &mut self.a_on, ip, on);
       let [out4, out6] = &mut out.a;
-      if on4 && (!prev4 || force4) && !out4.contains(&ip) {
+      if on4 && !prev4 && !out4.contains(&ip) {
         out4.push(ip);
       }
-      if on6 && (!prev6 || force6) && !out6.contains(&ip) {
+      if on6 && !prev6 && !out6.contains(&ip) {
         out6.push(ip);
       }
     }
@@ -287,10 +283,10 @@ impl RecordExposure {
       let [prev4, prev6] =
         Self::latch_addr_returning_prev(&mut self.aaaa, &mut self.aaaa_on, ip, on);
       let [out4, out6] = &mut out.aaaa;
-      if on4 && (!prev4 || force4) && !out4.contains(&ip) {
+      if on4 && !prev4 && !out4.contains(&ip) {
         out4.push(ip);
       }
-      if on6 && (!prev6 || force6) && !out6.contains(&ip) {
+      if on6 && !prev6 && !out6.contains(&ip) {
         out6.push(ip);
       }
     }
@@ -540,26 +536,21 @@ impl GoodbyeOwnership {
     }
   }
   /// Latch what a confirmed send emitted into `all`, and into `multicast` only
-  /// when the datagram was actually multicast, recording any multicast
-  /// transition (or forced family) into `out`.
+  /// when the datagram was actually multicast, recording any newly confirmed
+  /// multicast transition into `out`.
   pub(super) fn record_emitted_with_transition(
     &mut self,
     e: &respond::EmittedRecords,
     on: [bool; 2],
     class: SendClass,
     configured_subtypes: &[crate::Name],
-    force_families: [bool; 2],
     out: &mut ExposureTransition,
   ) {
     self.all.record_emitted(e, on);
     if matches!(class, SendClass::Multicast) {
-      self.multicast.record_emitted_with_transition(
-        e,
-        on,
-        configured_subtypes,
-        force_families,
-        out,
-      );
+      self
+        .multicast
+        .record_emitted_with_transition(e, on, configured_subtypes, out);
     }
   }
   /// The host-only counterpart of [`Self::record_emitted_with_transition`], for
@@ -570,14 +561,13 @@ impl GoodbyeOwnership {
     e: &respond::EmittedRecords,
     on: [bool; 2],
     class: SendClass,
-    force_families: [bool; 2],
     out: &mut ExposureTransition,
   ) {
     self.all.record_host_emitted(e, on);
     if matches!(class, SendClass::Multicast) {
       self
         .multicast
-        .record_host_emitted_with_transition(e, on, force_families, out);
+        .record_host_emitted_with_transition(e, on, out);
     }
   }
   /// Snapshot the instance records confirmed via multicast per family `[v4, v6]`.
@@ -618,13 +608,12 @@ impl GoodbyeOwnership {
 }
 
 /// OR `on` into `mask` when `emitted`, recording into `out` any family that
-/// transitioned `false -> true` or was forced via `force_families`.
+/// transitioned `false -> true`.
 #[inline]
 fn latch_flag_with_transition(
   mask: &mut [bool; 2],
   emitted: bool,
   on: [bool; 2],
-  force_families: [bool; 2],
   out: &mut [bool; 2],
 ) {
   if !emitted {
@@ -632,16 +621,15 @@ fn latch_flag_with_transition(
   }
   let [m4, m6] = mask;
   let [on4, on6] = on;
-  let [f4, f6] = force_families;
   let [o4, o6] = out;
   if on4 {
-    if !*m4 || f4 {
+    if !*m4 {
       *o4 = true;
     }
     *m4 = true;
   }
   if on6 {
-    if !*m6 || f6 {
+    if !*m6 {
       *o6 = true;
     }
     *m6 = true;

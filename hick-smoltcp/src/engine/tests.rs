@@ -5062,44 +5062,90 @@ fn a_datagram_from_another_source_port_is_offered_no_credit() {
 }
 
 #[test]
-fn multicaster_supersede_where_is_per_family_and_preserves_unrelated_and_questions() {
+fn multicaster_supersede_goodbyes_where_is_per_family_and_skips_positive_sends() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let host = Name::try_from_str("smol-gb.local.").unwrap();
+  let encode_a = |ttl: u32, last_octet: u8| {
+    let mut buf = alloc::vec![0u8; 128];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, Ipv4Addr::new(10, 0, 0, last_octet), true)
+      .unwrap();
+    let len = b.finish().unwrap();
+    buf.truncate(len);
+    buf
+  };
+
   let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
-  let goodbye_xy: &[u8] = &[0, 0, 0x84, 0x00, 0, 0, 0, 2, 0, 0, 0, 0, 0xaa, 0xbb];
-  let goodbye_y: &[u8] = &[0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0, 0xcc, 0xdd];
+  let positive_a = encode_a(120, 1);
+  let goodbye_xy = encode_a(0, 10);
+  let goodbye_y = encode_a(0, 20);
 
-  tx.record(goodbye_xy, at(0), [true, true]);
-  tx.record(goodbye_y, at(0), [true, false]);
+  // Positive announcements and queries never enter the goodbye index.
+  tx.record(&positive_a, at(0), [true, true]);
   tx.record(QUERY_HTTP_PTR, at(0), [true, false]);
-
-  tx.supersede_where(|fam, data| {
-    fam == Family::V4 && (data == goodbye_xy || data == QUERY_HTTP_PTR)
+  let mut positive_calls = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |_| {
+    positive_calls += 1;
+    true
   });
+  assert_eq!(
+    positive_calls, 0,
+    "positive announcements and queries must be bypassed in O(1)"
+  );
+
+  tx.record(&goodbye_xy, at(0), [true, true]);
+  tx.record(&goodbye_y, at(0), [true, false]);
+
+  // Claim positive_a on both families so it is removed at index 0, exercising
+  // goodbye_slots index shifting before targeted superseding.
+  assert_eq!(tx.claim(Family::V4, &positive_a, at(100)), SelfLog::Current);
+  assert_eq!(tx.claim(Family::V6, &positive_a, at(200)), SelfLog::Current);
+
+  let mut visited = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |data| {
+    visited += 1;
+    data == goodbye_xy.as_slice()
+  });
+  assert_eq!(
+    visited, 2,
+    "only the two IPv4 goodbye candidates should be visited (never the query)"
+  );
 
   // IPv4 goodbye_xy is a standing tombstone across multiple delayed copies.
   assert_eq!(
-    tx.claim(Family::V4, goodbye_xy, at(1_000)),
+    tx.claim(Family::V4, &goodbye_xy, at(1_000)),
     SelfLog::Superseded
   );
   assert_eq!(
-    tx.claim(Family::V4, goodbye_xy, at(2_000)),
+    tx.claim(Family::V4, &goodbye_xy, at(2_000)),
     SelfLog::Superseded
   );
 
   // IPv6 copy of the same entry stays take-once current (and does not drop the
   // still-standing IPv4 tombstone).
   assert_eq!(
-    tx.claim(Family::V6, goodbye_xy, at(3_000)),
+    tx.claim(Family::V6, &goodbye_xy, at(3_000)),
     SelfLog::Current
   );
-  assert_eq!(tx.claim(Family::V6, goodbye_xy, at(4_000)), SelfLog::None);
+  assert_eq!(tx.claim(Family::V6, &goodbye_xy, at(4_000)), SelfLog::None);
   assert_eq!(
-    tx.claim(Family::V4, goodbye_xy, at(5_000)),
+    tx.claim(Family::V4, &goodbye_xy, at(5_000)),
     SelfLog::Superseded
   );
 
   // Unrelated goodbye_y stays take-once current.
-  assert_eq!(tx.claim(Family::V4, goodbye_y, at(6_000)), SelfLog::Current);
-  assert_eq!(tx.claim(Family::V4, goodbye_y, at(7_000)), SelfLog::None);
+  assert_eq!(
+    tx.claim(Family::V4, &goodbye_y, at(6_000)),
+    SelfLog::Current
+  );
+  assert_eq!(tx.claim(Family::V4, &goodbye_y, at(7_000)), SelfLog::None);
 
   // Questions are never superseded.
   assert_eq!(
@@ -5110,6 +5156,18 @@ fn multicaster_supersede_where_is_per_family_and_preserves_unrelated_and_questio
     tx.claim(Family::V4, QUERY_HTTP_PTR, at(9_000)),
     SelfLog::None
   );
+
+  // All goodbye candidates are now either superseded or claimed -> 0 visits.
+  let mut tail_calls = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |_| {
+    tail_calls += 1;
+    true
+  });
+  tx.supersede_goodbyes_where(Family::V6, |_| {
+    tail_calls += 1;
+    true
+  });
+  assert_eq!(tail_calls, 0);
 }
 
 #[test]
@@ -5150,6 +5208,60 @@ fn multicaster_burst_records_goodbye_on_accepted_families_only() {
   assert_eq!(
     engine.tx.claim(Family::V6, &goodbye, at(t + 3_000)),
     SelfLog::None
+  );
+}
+
+#[test]
+fn multicaster_burst_uses_live_clock_not_stale_pump_entry() {
+  use mdns_proto::wire::MessageReader;
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(1222));
+  let handle = engine.register_service(sample_spec(), at(0)).unwrap();
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, handle, 0, 40);
+  assert!(established, "service must establish before withdrawal");
+
+  io.sent.clear();
+  t += 10_000;
+  engine.unregister_service(handle, at(t));
+
+  // Simulate a 6-second stall (> RECENT_SEND_TTL = 5 s) between the pump's
+  // entry reading (`clock()` call #1) and the withdrawal `burst` (`clock()`
+  // calls #2+).
+  let pump_entry = t;
+  let burst_time = t + 6_000_000;
+  let mut tick_calls = 0usize;
+  engine.pump(
+    || {
+      tick_calls += 1;
+      if tick_calls == 1 {
+        at(pump_entry)
+      } else {
+        at(burst_time)
+      }
+    },
+    &mut io,
+    &mut scratch,
+  );
+
+  let goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("withdrawal burst must emit a TTL=0 goodbye");
+
+  // On the immediate next pump (+1 ms after `burst_time`), the freshly sent
+  // goodbye credit MUST still be live (not already expired by pump_entry).
+  assert_eq!(
+    engine
+      .tx
+      .claim(Family::V4, &goodbye, at(burst_time + 1_000)),
+    SelfLog::Current,
+    "burst must stamp self-send credit from live clock, not stale pump-entry instant"
   );
 }
 

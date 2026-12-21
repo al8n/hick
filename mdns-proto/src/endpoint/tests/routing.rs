@@ -3697,7 +3697,7 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
         .unwrap(),
     );
   }
-  // Remove a few middle queries to exercise sparse slab holes under PoolCursor.
+  // Remove a few middle queries to exercise sparse slab holes during fan-out.
   if qhandles.len() >= 4 {
     let removed = qhandles.remove(1);
     ep.cancel_query(removed).unwrap();
@@ -3750,50 +3750,77 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
 }
 
 #[test]
-fn external_default_cursor_pool_uses_single_pass_service_scan() {
+fn external_counting_pools_route_services_and_queries_in_linear_passes() {
   use core::cell::Cell;
 
   use rand::SeedableRng;
 
   use crate::{
-    Pool,
+    ArrayPool, Pool,
+    config::QuerySpec,
     wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
   };
 
-  struct DefaultCursorPool<V> {
-    inner: slab::Slab<V>,
-    iter_calls: Cell<usize>,
+  /// Counting iterator wrapper that increments `next_calls` on every step so we
+  /// can prove strictly `O(Q)` visits across all queries per matched record.
+  struct CountingIter<'a, I> {
+    inner: I,
+    next_calls: &'a Cell<usize>,
   }
 
-  impl<V> Pool<V> for DefaultCursorPool<V> {
-    type Error = core::convert::Infallible;
+  impl<'a, I: Iterator> Iterator for CountingIter<'a, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      self.next_calls.set(self.next_calls.get() + 1);
+      self.inner.next()
+    }
+  }
+
+  /// External `Pool` wrapper backed by `ArrayPool` (so `preserves_insertion_order`
+  /// is `true` and removing slot 0 leaves `head = 1`), deliberately inheriting
+  /// the default `Pool::for_each_mut` to prove live services are never skipped
+  /// and queries never restart iteration quadratically.
+  struct ExternalFifoPool<V, const N: usize> {
+    inner: ArrayPool<V, N>,
+    iter_calls: Cell<usize>,
+    iter_next_calls: Cell<usize>,
+    iter_mut_calls: Cell<usize>,
+  }
+
+  impl<V, const N: usize> Pool<V> for ExternalFifoPool<V, N> {
+    type Error = crate::ArrayPoolFull;
     type Iter<'a>
-      = slab::Iter<'a, V>
+      = CountingIter<'a, crate::pool::ArrayPoolIter<'a, V>>
     where
       Self: 'a,
       V: 'a;
     type IterMut<'a>
-      = slab::IterMut<'a, V>
+      = crate::pool::ArrayPoolIterMut<'a, V>
     where
       Self: 'a,
       V: 'a;
 
     fn new() -> Self {
       Self {
-        inner: slab::Slab::new(),
+        inner: ArrayPool::new(),
         iter_calls: Cell::new(0),
+        iter_next_calls: Cell::new(0),
+        iter_mut_calls: Cell::new(0),
       }
     }
 
     fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
       Ok(Self {
-        inner: slab::Slab::with_capacity(capacity),
+        inner: ArrayPool::with_capacity(capacity)?,
         iter_calls: Cell::new(0),
+        iter_next_calls: Cell::new(0),
+        iter_mut_calls: Cell::new(0),
       })
     }
 
     fn vacant_key(&self) -> Result<usize, Self::Error> {
-      Ok(self.inner.vacant_key())
+      self.inner.vacant_key()
     }
 
     fn is_empty(&self) -> bool {
@@ -3813,7 +3840,7 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
     }
 
     fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
-      Ok(self.inner.insert(value))
+      self.inner.insert(value)
     }
 
     fn try_remove(&mut self, key: usize) -> Option<V> {
@@ -3822,14 +3849,20 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
 
     fn iter(&self) -> Self::Iter<'_> {
       self.iter_calls.set(self.iter_calls.get() + 1);
-      self.inner.iter()
+      CountingIter {
+        inner: self.inner.iter(),
+        next_calls: &self.iter_next_calls,
+      }
     }
 
     fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.iter_mut_calls.set(self.iter_mut_calls.get() + 1);
       self.inner.iter_mut()
     }
-    // Deliberately inherits default `preserves_insertion_order() == false` and
-    // default `next_entry_mut` (which would call `self.iter().nth(...)` O(N) times).
+
+    fn preserves_insertion_order(&self) -> bool {
+      self.inner.preserves_insertion_order()
+    }
   }
 
   struct ExternalPools;
@@ -3841,8 +3874,9 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
     type Transmits = slab::Slab<crate::transmit::Transmit>;
     type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
     type Services =
-      DefaultCursorPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>>;
-    type Queries = slab::Slab<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>>;
+      ExternalFifoPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>, 32>;
+    type Queries =
+      ExternalFifoPool<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>, 32>;
     type EndpointEvents = slab::Slab<EndpointEventEntry>;
   }
 
@@ -3852,31 +3886,51 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
   let peer: SocketAddr = "192.0.2.92:5353".parse().unwrap();
   let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
   let host = Name::try_from_str("ext-pool.local.").unwrap();
-  for i in 0..16 {
-    let inst = Name::try_from_str(&std::format!("Ext{i}._ipp._tcp.local.")).unwrap();
-    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
-    recs.add_a(Ipv4Addr::new(192, 0, 2, 50));
-    ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
-  }
 
-  // Query with Question + KnownAnswer + Authority proposal + Authority host A.
+  // Register two services and force-remove slot 0 so `ArrayPool` has head=1, len=1:
+  // the remaining live service MUST still receive questions and conflicts.
+  let inst0 = Name::try_from_str("Ext0._ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("Ext1._ipp._tcp.local.").unwrap();
+  let mut recs0 = ServiceRecords::new(stype.clone(), inst0, host.clone(), 631, 120);
+  recs0.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let h0 = ep
+    .try_register_service(ServiceSpec::new(recs0), now)
+    .unwrap();
+  let mut recs1 = ServiceRecords::new(stype.clone(), inst1.clone(), host.clone(), 632, 120);
+  recs1.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let h1 = ep
+    .try_register_service(ServiceSpec::new(recs1), now)
+    .unwrap();
+  assert!(ep.force_remove_service(h0, now));
+
+  // Register 20 queries: 18 unmatched + 2 matching `other-target.local.` A.
+  let target_q = Name::try_from_str("other-target.local.").unwrap();
+  for i in 0..18 {
+    let qname = Name::try_from_str(&std::format!("unmatched-{i}.local.")).unwrap();
+    ep.try_start_query(QuerySpec::new(qname, ResourceType::A), now)
+      .unwrap();
+  }
+  let q_match_a = ep
+    .try_start_query(QuerySpec::new(target_q.clone(), ResourceType::A), now)
+    .unwrap();
+  let q_match_b = ep
+    .try_start_query(QuerySpec::new(target_q.clone(), ResourceType::A), now)
+    .unwrap();
+
+  // Query packet targeting surviving service h1 (`Ext1`).
   let mut qbuf = [0u8; 512];
   let q_len = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
       MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
-    let inst0 = Name::try_from_str("Ext0._ipp._tcp.local.").unwrap();
-    b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    b.push_question(&inst1, ResourceType::Any, ResourceClass::In, true)
       .unwrap();
-    b.push_question(&inst0, ResourceType::Any, ResourceClass::In, true)
-      .unwrap();
-    b.push_ptr_answer(&stype, 120, &inst0).unwrap();
-    b.push_srv_authority(&inst0, 120, 0, 0, 631, &host).unwrap();
-    b.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 99))
-      .unwrap();
+    b.push_srv_authority(&inst1, 120, 0, 0, 632, &host).unwrap();
     b.finish().unwrap()
   };
 
-  // Response with Answer A + Additional A (tests conflict fan-out).
+  // Response packet carrying:
+  // - 1 Answer A for `other-target.local.` (matches 2 of 20 queries)
+  // - 1 Additional A for `ext-pool.local.` (host conflict for h1, matches 0 of 20 queries)
   let mut rbuf = [0u8; 256];
   let r_len = {
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
@@ -3884,29 +3938,70 @@ fn external_default_cursor_pool_uses_single_pass_service_scan() {
       Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
     )
     .unwrap();
-    b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 100), true)
+    b.push_a_answer(&target_q, 120, Ipv4Addr::new(192, 0, 2, 77), true)
+      .unwrap();
+    b.push_a_additional(&host, 120, Ipv4Addr::new(192, 0, 2, 100), true)
       .unwrap();
     b.finish().unwrap()
   };
 
+  ep.dispatched.clear();
   ep.services.iter_calls.set(0);
+  ep.services.iter_mut_calls.set(0);
   for ev in ep
     .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
     .unwrap()
   {
     let _ = ev.unwrap();
   }
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::Question),
+    "surviving service at slot 1 after removing slot 0 must receive Question"
+  );
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::ProbeProposal),
+    "surviving service at slot 1 after removing slot 0 must receive ProbeProposal"
+  );
+
+  ep.dispatched.clear();
+  ep.services.iter_calls.set(0);
+  ep.queries.iter_calls.set(0);
+  ep.queries.iter_next_calls.set(0);
+  let mut matched_handles = std::vec::Vec::new();
   for ev in ep
     .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
     .unwrap()
   {
-    let _ = ev.unwrap();
+    if let RouteEvent::ToQuery(tq) = ev.unwrap() {
+      matched_handles.push(tq.handle());
+    }
   }
+  assert_eq!(matched_handles, std::vec![q_match_a, q_match_b]);
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::HostConflict),
+    "surviving service at slot 1 must receive HostConflict"
+  );
   assert_eq!(
     ep.services.iter_calls.get(),
     0,
-    "external Pool with default cursor methods must be walked via iter_mut(), \
-     never via default next_entry_mut() -> iter().nth()"
+    "external Pool inheriting default for_each_mut must walk services via iter_mut(), never iter()"
+  );
+  assert_eq!(
+    ep.queries.iter_calls.get(),
+    2,
+    "RouteEvents must call queries.iter() exactly ONCE per Answer/Additional record (2 records)"
+  );
+  // 20 queries × 2 records = 40 items + 2 terminating `None` calls = 42 (vs 420+ if quadratic).
+  assert_eq!(
+    ep.queries.iter_next_calls.get(),
+    42,
+    "retained query iterator must perform strictly linear O(Q) visits per record"
   );
 }
 

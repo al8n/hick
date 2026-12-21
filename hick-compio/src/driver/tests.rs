@@ -6012,7 +6012,7 @@ fn sibling_confirm_invalidates_stale_goodbye_credit_for_two_delayed_copies() {
   s.note_park_entry();
 
   // Sibling registers host H with {X, Z} and confirms publication on IPv4 via
-  // `State::note_service_transmit_outcome` (which drives `supersede_where`).
+  // `State::note_service_transmit_outcome` (which drives `supersede_goodbyes_where`).
   let mut recs = ServiceRecords::new(
     stype,
     Name::try_from_str("Sib._ipp._tcp.local.").unwrap(),

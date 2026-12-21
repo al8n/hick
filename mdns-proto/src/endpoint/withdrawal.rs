@@ -443,7 +443,7 @@ where
           offer.get(1).copied().unwrap_or(false) && due_v6 == Some(true),
         ];
 
-        let (debt, encoded) = {
+        let (debt, encoded, identities) = {
           let (_, w) = self.withdrawals.get(idx)?;
           let [o4, o6] = w.owed;
           let [off4, off6] = offer;
@@ -479,7 +479,12 @@ where
             flush_a,
             flush_aaaa,
           );
-          (debt, encoded)
+          let identities = if encoded.is_ok() {
+            collect_offered_goodbye_identities(&w.records, target, retained_for_target)
+          } else {
+            std::vec::Vec::new()
+          };
+          (debt, encoded, identities)
         };
         match encoded {
           Ok(len) => {
@@ -490,14 +495,13 @@ where
               *wf4 |= fin4;
               *wf6 |= fin6;
             }
-            let [off4, off6] = offer;
-            let [seq4, seq6] = &mut self.goodbye_seq;
-            if off4 {
-              *seq4 = seq4.wrapping_add(1);
-            }
-            if off6 {
-              *seq6 = seq6.wrapping_add(1);
-            }
+            self.record_in_flight_goodbye_offer(
+              token,
+              PendingGoodbyeOffer {
+                offered: offer,
+                identities,
+              },
+            );
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
               len,
@@ -819,6 +823,45 @@ where
     /// the TTL=0 goodbye.
     ///
     /// No-op for an unknown token.
+    /// Record the concrete identities encoded for `token` until
+    /// [`Self::note_withdrawal_result`] resolves which families accepted it.
+    fn record_in_flight_goodbye_offer(
+      &mut self,
+      token: WithdrawalToken,
+      offer: PendingGoodbyeOffer,
+    ) {
+      if let Some((_, existing)) = self
+        .in_flight_goodbye_offers
+        .iter_mut()
+        .find(|(t, _)| *t == token)
+      {
+        *existing = offer;
+        return;
+      }
+      if self.in_flight_goodbye_offers.len() >= MAX_IN_FLIGHT_GOODBYE_OFFERS {
+        let _ = self.in_flight_goodbye_offers.remove(0);
+      }
+      self.in_flight_goodbye_offers.push((token, offer));
+    }
+
+    /// Record an accepted goodbye identity for `family_idx` (deduplicated, MRU
+    /// order, bounded by [`MAX_PENDING_GOODBYE_IDENTITIES`]).
+    fn record_pending_goodbye_identity(
+      &mut self,
+      family_idx: usize,
+      identity: PendingGoodbyeIdentity,
+    ) {
+      let Some(list) = self.pending_goodbye_reconfirm.get_mut(family_idx) else {
+        return;
+      };
+      if let Some(pos) = list.iter().position(|existing| existing.same_identity(&identity)) {
+        let _ = list.remove(pos);
+      } else if list.len() >= MAX_PENDING_GOODBYE_IDENTITIES {
+        let _ = list.remove(0);
+      }
+      list.push(identity);
+    }
+
     pub fn note_withdrawal_result(
       &mut self,
       token: WithdrawalToken,
@@ -826,6 +869,35 @@ where
       v4: FamilyAttempt<I>,
       v6: FamilyAttempt<I>,
     ) {
+      // Resolve any in-flight goodbye offer BEFORE looking up `self.withdrawals`.
+      // A pipelined driver may poll a goodbye, confirm a sibling or replacement
+      // (which can reclaim or remove the item from `withdrawals`), and only then
+      // report the goodbye's send result; promoting accepted identities here
+      // guarantees the delayed goodbye credit is still invalidated when a live
+      // service subsequently confirms the affected records.
+      if let Some(pos) = self
+        .in_flight_goodbye_offers
+        .iter()
+        .position(|(t, _)| *t == token)
+      {
+        let (_, offer) = self.in_flight_goodbye_offers.remove(pos);
+        let [off4, off6] = offer.offered;
+        let acc4 = off4 && matches!(v4, FamilyAttempt::Accepted { .. });
+        let acc6 = off6 && matches!(v6, FamilyAttempt::Accepted { .. });
+        if acc4 || acc6 {
+          for identity in offer.identities {
+            if acc4 && acc6 {
+              self.record_pending_goodbye_identity(0, identity.clone());
+              self.record_pending_goodbye_identity(1, identity);
+            } else if acc4 {
+              self.record_pending_goodbye_identity(0, identity);
+            } else {
+              self.record_pending_goodbye_identity(1, identity);
+            }
+          }
+        }
+      }
+
       let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
         return;
       };
@@ -1158,6 +1230,83 @@ cfg_heap! {
       crate::service::EmittedSubtypes::All => records.subtype_names(),
       crate::service::EmittedSubtypes::Subset(names) => names.as_slice(),
     }
+  }
+
+  fn collect_offered_goodbye_identities(
+    records: &crate::records::ServiceRecords,
+    target: &crate::service::EmittedRecords,
+    retained: &[core::net::IpAddr],
+  ) -> std::vec::Vec<PendingGoodbyeIdentity> {
+    let mut out = std::vec::Vec::new();
+    if target.ptr() {
+      out.push(PendingGoodbyeIdentity::InstancePtr {
+        service_type: records.service_type().clone(),
+        instance: records.instance().clone(),
+      });
+    }
+    if target.srv()
+      && let Some(rdata) = crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
+        .into_iter()
+        .next()
+    {
+      out.push(PendingGoodbyeIdentity::InstanceSrv {
+        instance: records.instance().clone(),
+        rdata,
+      });
+    }
+    if target.txt()
+      && let Some(rdata) = crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
+        .into_iter()
+        .next()
+    {
+      out.push(PendingGoodbyeIdentity::InstanceTxt {
+        instance: records.instance().clone(),
+        rdata,
+      });
+    }
+    let subs = resolved_subtypes(records, target.emitted_subtypes());
+    for (idx, sub) in subs.iter().enumerate() {
+      let dup = subs
+        .get(..idx)
+        .is_some_and(|prior| prior.iter().any(|prev| prev.same_owner(sub)));
+      if !dup {
+        out.push(PendingGoodbyeIdentity::SubtypePtr {
+          subtype: sub.clone(),
+          instance: records.instance().clone(),
+        });
+      }
+    }
+    for (idx, ip) in target.a_slice().iter().enumerate() {
+      if retained.contains(&core::net::IpAddr::V4(*ip)) {
+        continue;
+      }
+      let dup = target
+        .a_slice()
+        .get(..idx)
+        .is_some_and(|prior| prior.contains(ip));
+      if !dup {
+        out.push(PendingGoodbyeIdentity::HostA {
+          host: records.host().clone(),
+          addr: *ip,
+        });
+      }
+    }
+    for (idx, ip) in target.aaaa_slice().iter().enumerate() {
+      if retained.contains(&core::net::IpAddr::V6(*ip)) {
+        continue;
+      }
+      let dup = target
+        .aaaa_slice()
+        .get(..idx)
+        .is_some_and(|prior| prior.contains(ip));
+      if !dup {
+        out.push(PendingGoodbyeIdentity::HostAaaa {
+          host: records.host().clone(),
+          addr: *ip,
+        });
+      }
+    }
+    out
   }
 
   fn same_goodbye_payload(
