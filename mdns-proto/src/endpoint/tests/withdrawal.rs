@@ -9328,6 +9328,31 @@ fn later_goodbye_preserves_earlier_rescue_deadline_per_rrset_and_family() {
       "initial A rescue must anchor at 900 ms (inherited sibling floor)"
     );
 
+    // In Variant B (`both_families_reassert_aaaa`), poll W2's IPv4 goodbye
+    // BEFORE `h_live` answers on IPv4 at `t_kas` so the already-encoded
+    // goodbye still retracts `ip6` when it lands on the wire at `t240`.
+    let w2_v4 = EmittedRecords::new(
+      true,
+      true,
+      true,
+      std::vec::Vec::new(),
+      std::vec![ip6],
+      false,
+      false,
+    );
+    let mut gb2_buf = std::vec![0u8; 1500];
+    let pre_polled_gb2 = if both_families_reassert_aaaa {
+      e.begin_withdrawal(
+        h_w2,
+        WithdrawalSnapshot::announced(recs_w2.clone(), [w2_v4.clone(), EmittedRecords::default()]),
+        t0,
+      );
+      let tx = e.poll_withdrawal_transmit(t0, &mut gb2_buf).unwrap();
+      Some((tx.token(), tx.len()))
+    } else {
+      None
+    };
+
     // Send a KAS-filtered query at `t0` so `h_live` reasserts AAAA (suppressing
     // A!) on IPv6 (or both families in Variant B) at its jittered response
     // deadline `t_kas` (20..=120 ms after `t0`).
@@ -9367,38 +9392,44 @@ fn later_goodbye_preserves_earlier_rescue_deadline_per_rrset_and_family() {
       FamilyAttempt::Accepted { at: t_kas },
     );
 
-    // t = 240 ms (before W1's 250 ms resend): W2 sends IPv4 goodbye for AAAA ->
-    // merges AAAA into `pending_rescue`.
+    // t = 240 ms (before W1's 250 ms resend): W2's IPv4 goodbye for AAAA lands
+    // and merges AAAA into `pending_rescue`.
     let t240 = t0
       .checked_add_duration(core::time::Duration::from_millis(240))
       .unwrap();
-    let w2_v4 = EmittedRecords::new(
-      true,
-      true,
-      true,
-      std::vec::Vec::new(),
-      std::vec![ip6],
-      false,
-      false,
-    );
-    e.begin_withdrawal(
-      h_w2,
-      WithdrawalSnapshot::announced(recs_w2, [w2_v4, EmittedRecords::default()]),
-      t240,
-    );
-    let tx_gb2 = e.poll_withdrawal_transmit(t240, &mut buf).unwrap();
-    let _ = peer
-      .handle(
+    if let Some((gb2_token, gb2_len)) = pre_polled_gb2 {
+      let _ = peer
+        .handle(
+          t240,
+          Received::new(peer_src_v4, &gb2_buf[..gb2_len], Provenance::NotFromUs),
+        )
+        .unwrap();
+      e.note_withdrawal_result(
+        gb2_token,
         t240,
-        Received::new(peer_src_v4, &buf[..tx_gb2.len()], Provenance::NotFromUs),
-      )
-      .unwrap();
-    e.note_withdrawal_result(
-      tx_gb2.token(),
-      t240,
-      FamilyAttempt::Accepted { at: t240 },
-      FamilyAttempt::NoSocket,
-    );
+        FamilyAttempt::Accepted { at: t240 },
+        FamilyAttempt::NoSocket,
+      );
+    } else {
+      e.begin_withdrawal(
+        h_w2,
+        WithdrawalSnapshot::announced(recs_w2, [w2_v4, EmittedRecords::default()]),
+        t240,
+      );
+      let tx_gb2 = e.poll_withdrawal_transmit(t240, &mut buf).unwrap();
+      let _ = peer
+        .handle(
+          t240,
+          Received::new(peer_src_v4, &buf[..tx_gb2.len()], Provenance::NotFromUs),
+        )
+        .unwrap();
+      e.note_withdrawal_result(
+        tx_gb2.token(),
+        t240,
+        FamilyAttempt::Accepted { at: t240 },
+        FamilyAttempt::NoSocket,
+      );
+    }
 
     // Merged deadline MUST stay == 900 ms (NEVER pushed to `t_kas + 1000 ms`!).
     let due_after_merge = e.poll_service_timeout(h_live).unwrap();
@@ -9540,13 +9571,15 @@ fn deferred_announcement_coalesces_queued_response_and_preserves_uncovered() {
     let host = Name::try_from_str("coalesce.local.").unwrap();
     let ip = Ipv4Addr::new(10, 0, 3, 10);
 
-    // TTL = 2 s -> periodic re-announce fires at ~1.6 s (1000 ms floored).
+    // TTL = 3 s -> periodic re-announce fires at 2 s (0.8 * 3 truncated to 2 s),
+    // leaving a full 1.5 s gap past startup announcements so a goodbye at
+    // +1500 ms rescues immediately (~+1550 ms), 450 ms before `periodic_dl`.
     let mut recs_s = ServiceRecords::new(
       stype.clone(),
       Name::try_from_str("CoalesceS._ipp._tcp.local.").unwrap(),
       host.clone(),
       631,
-      2,
+      3,
     );
     recs_s.add_a(ip);
     let mut recs_w = ServiceRecords::new(
@@ -9580,11 +9613,12 @@ fn deferred_announcement_coalesces_queued_response_and_preserves_uncovered() {
       }
     }
     let periodic_dl = e.poll_service_timeout(hs).unwrap();
-    // Trigger W's IPv4 withdrawal 500 ms before the periodic re-announce so
-    // `hs` rescues A at ~`periodic_dl - 450 ms`, deferring BOTH the periodic
-    // announcement AND a concurrent query response onto `t_rescue + 1000 ms`.
+    // Trigger W's IPv4 withdrawal 1500 ms after Established (500 ms before the
+    // periodic re-announce) so `hs` rescues A at ~`periodic_dl - 450 ms`,
+    // deferring BOTH the periodic announcement AND a concurrent query response
+    // onto `t_rescue + 1000 ms`.
     let t_gb = now
-      .checked_add_duration(core::time::Duration::from_millis(500))
+      .checked_add_duration(core::time::Duration::from_millis(1500))
       .unwrap();
     let v4_exp = EmittedRecords::new(
       true,
