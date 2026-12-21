@@ -2076,6 +2076,10 @@ fn the_relinquished_ceiling_spills_to_identities_rather_than_disabling_the_endpo
 /// evicting to make room would let a peer choose the victim: filling the table
 /// is exactly how it would aim.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "capacity sweep filling both relinquished tiers spends >1600s under Miri Tree Borrows; covered natively"
+)]
 fn the_compact_relinquished_ceiling_costs_only_what_did_not_fit() {
   let mut e = build_endpoint();
   let base = StdInstant::now();

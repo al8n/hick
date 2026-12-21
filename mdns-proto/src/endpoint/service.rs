@@ -2,6 +2,424 @@
 
 use super::*;
 
+/// Record-set delta newly confirmed by
+/// [`Endpoint::note_service_transmit_outcome_with_delta`].
+///
+/// Captures only the identities whose publication status transitioned from
+/// unconfirmed to confirmed (or whose reclaimed detached old-name goodbye was
+/// narrowed/cancelled) on a given transport family. When nothing changed — the
+/// common steady-state case for probes and periodic refreshes —
+/// [`Self::is_empty`] is `true` and constructing this value allocates nothing.
+///
+/// Drivers pass a non-empty delta to their self-send tracker's targeted
+/// invalidation hook so earlier TTL=0 goodbye credits asserting an affected
+/// `(owner, type, rdata)` identity on that transport family are demoted from
+/// take-once to standing tombstones, while leaving unrelated goodbye credits
+/// (such as still-withdrawn addresses or other services) and all positive-TTL
+/// credits intact.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[must_use]
+pub struct PublicationDelta {
+  /// Host owner name when at least one host A or AAAA address newly transitioned
+  /// to confirmed-advertised on either family.
+  host: Option<Name>,
+  /// Newly confirmed IPv4 host addresses per transport family `[v4, v6]`.
+  a: [std::vec::Vec<Ipv4Addr>; 2],
+  /// Newly confirmed IPv6 host addresses per transport family `[v4, v6]`.
+  aaaa: [std::vec::Vec<Ipv6Addr>; 2],
+  /// Newly confirmed or reclaimed instance records, if any.
+  instance: Option<InstancePublicationDelta>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InstancePublicationDelta {
+  instance: Name,
+  service_type: Name,
+  ptr: [bool; 2],
+  srv: [bool; 2],
+  txt: [bool; 2],
+  /// Canonical `MDNS_FOLDED` SRV rdata bytes when `srv` is set on either family.
+  srv_rdata: Option<std::vec::Vec<u8>>,
+  /// Canonical `MDNS_FOLDED` TXT rdata bytes when `txt` is set on either family.
+  txt_rdata: Option<std::vec::Vec<u8>>,
+  /// Newly confirmed or reclaimed subtype browse names per family `[v4, v6]`.
+  subtypes: [std::vec::Vec<Name>; 2],
+}
+
+impl PublicationDelta {
+  /// Returns `true` when this confirm newly published or reconfirmed no host
+  /// address and no instance record on either transport family.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    !self.has_v4() && !self.has_v6()
+  }
+
+  /// Returns `true` when this delta newly published or reconfirmed at least one
+  /// host address or instance record on **IPv4**.
+  #[inline]
+  pub fn has_v4(&self) -> bool {
+    self.has_on(0)
+  }
+
+  /// Returns `true` when this delta newly published or reconfirmed at least one
+  /// host address or instance record on **IPv6**.
+  #[inline]
+  pub fn has_v6(&self) -> bool {
+    self.has_on(1)
+  }
+
+  fn has_on(&self, family_idx: usize) -> bool {
+    let has_host = self.host.is_some()
+      && (self.a.get(family_idx).is_some_and(|v| !v.is_empty())
+        || self.aaaa.get(family_idx).is_some_and(|v| !v.is_empty()));
+    let has_inst = self.instance.as_ref().is_some_and(|d| {
+      d.ptr.get(family_idx).copied().unwrap_or(false)
+        || d.srv.get(family_idx).copied().unwrap_or(false)
+        || d.txt.get(family_idx).copied().unwrap_or(false)
+        || d.subtypes.get(family_idx).is_some_and(|s| !s.is_empty())
+    });
+    has_host || has_inst
+  }
+
+  /// Returns `true` when `body` is an mDNS response (`QR = 1`) carrying at
+  /// least one TTL=0 class-IN goodbye record whose `(owner, type, rdata)` is
+  /// superseded by what this delta newly confirmed on **IPv4**.
+  ///
+  /// Positive-TTL records, queries (`QR = 0`), malformed datagrams, and
+  /// goodbyes carrying only unaffected records (or identities confirmed only on
+  /// IPv6) return `false`.
+  #[inline]
+  pub fn invalidates_goodbye_v4(&self, body: &[u8]) -> bool {
+    self.invalidates_goodbye_on(0, body)
+  }
+
+  /// Returns `true` when `body` is an mDNS response (`QR = 1`) carrying at
+  /// least one TTL=0 class-IN goodbye record whose `(owner, type, rdata)` is
+  /// superseded by what this delta newly confirmed on **IPv6**.
+  ///
+  /// Positive-TTL records, queries (`QR = 0`), malformed datagrams, and
+  /// goodbyes carrying only unaffected records (or identities confirmed only on
+  /// IPv4) return `false`.
+  #[inline]
+  pub fn invalidates_goodbye_v6(&self, body: &[u8]) -> bool {
+    self.invalidates_goodbye_on(1, body)
+  }
+
+  fn invalidates_goodbye_on(&self, family_idx: usize, body: &[u8]) -> bool {
+    let a_addrs = self.a.get(family_idx).map_or(&[][..], |v| v.as_slice());
+    let aaaa_addrs = self.aaaa.get(family_idx).map_or(&[][..], |v| v.as_slice());
+    let has_host = self.host.is_some() && (!a_addrs.is_empty() || !aaaa_addrs.is_empty());
+    let inst = self.instance.as_ref().filter(|d| {
+      d.ptr.get(family_idx).copied().unwrap_or(false)
+        || d.srv.get(family_idx).copied().unwrap_or(false)
+        || d.txt.get(family_idx).copied().unwrap_or(false)
+        || d.subtypes.get(family_idx).is_some_and(|s| !s.is_empty())
+    });
+    if !has_host && inst.is_none() {
+      return false;
+    }
+
+    let Ok(reader) = MessageReader::try_parse(body) else {
+      return false;
+    };
+    if !reader.header().flags().is_response() {
+      return false;
+    }
+
+    // Check both Answer and Additional sections, matching Endpoint::handle's
+    // observation pass (RFC 6762 §10.1 goodbyes in either section feed the
+    // passive cache).
+    for r in reader.answers().chain(reader.additional()) {
+      if r.ttl() != 0 || r.mdns_class().class() != ResourceClass::In {
+        continue;
+      }
+      if let Some(host) = self.host.as_ref()
+        && names_match_record(host, &r)
+      {
+        match r.rdata_view() {
+          Ok(crate::wire::Rdata::A(a)) if a_addrs.contains(&a.addr()) => return true,
+          Ok(crate::wire::Rdata::Aaaa(aaaa)) if aaaa_addrs.contains(&aaaa.addr()) => return true,
+          _ => {}
+        }
+      }
+      if let Some(d) = inst {
+        match r.rtype() {
+          ResourceType::Srv
+            if d.srv.get(family_idx).copied().unwrap_or(false)
+              && names_match_record(&d.instance, &r) =>
+          {
+            if let Some(expected) = d.srv_rdata.as_deref()
+              && matches!(
+                crate::wire::with_canonical_rdata(
+                  &r,
+                  crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+                  |rdata| rdata == expected,
+                ),
+                Ok(true)
+              )
+            {
+              return true;
+            }
+          }
+          ResourceType::Txt
+            if d.txt.get(family_idx).copied().unwrap_or(false)
+              && names_match_record(&d.instance, &r) =>
+          {
+            if let Some(expected) = d.txt_rdata.as_deref()
+              && matches!(
+                crate::wire::with_canonical_rdata(
+                  &r,
+                  crate::wire::CanonicalRdataForm::MDNS_FOLDED,
+                  |rdata| rdata == expected,
+                ),
+                Ok(true)
+              )
+            {
+              return true;
+            }
+          }
+          ResourceType::Ptr => {
+            let owner_matches = (d.ptr.get(family_idx).copied().unwrap_or(false)
+              && names_match_record(&d.service_type, &r))
+              || d
+                .subtypes
+                .get(family_idx)
+                .is_some_and(|subs| subs.iter().any(|sub| names_match_record(sub, &r)));
+            if owner_matches
+              && let Ok(crate::wire::Rdata::Ptr(ptr)) = r.rdata_view()
+              && names_match(&d.instance, &ptr.target())
+            {
+              return true;
+            }
+          }
+          _ => {}
+        }
+      }
+    }
+    false
+  }
+
+  fn ensure_instance_mut(
+    &mut self,
+    records: &crate::records::ServiceRecords,
+  ) -> &mut InstancePublicationDelta {
+    self.instance.get_or_insert_with(|| InstancePublicationDelta {
+      instance: records.instance().clone(),
+      service_type: records.service_type().clone(),
+      ptr: [false, false],
+      srv: [false, false],
+      txt: [false, false],
+      srv_rdata: None,
+      txt_rdata: None,
+      subtypes: [std::vec::Vec::new(), std::vec::Vec::new()],
+    })
+  }
+
+  /// Merge one concrete reconfirmed goodbye identity into this delta on
+  /// `family_idx` (`0` = IPv4, `1` = IPv6).
+  pub(crate) fn merge_pending_identity(
+    &mut self,
+    family_idx: usize,
+    records: &crate::records::ServiceRecords,
+    identity: PendingGoodbyeIdentity,
+  ) {
+    match identity {
+      PendingGoodbyeIdentity::HostA { addr, .. } => {
+        self.host.get_or_insert_with(|| records.host().clone());
+        if let Some(addrs) = self.a.get_mut(family_idx)
+          && !addrs.contains(&addr)
+        {
+          addrs.push(addr);
+        }
+      }
+      PendingGoodbyeIdentity::HostAaaa { addr, .. } => {
+        self.host.get_or_insert_with(|| records.host().clone());
+        if let Some(addrs) = self.aaaa.get_mut(family_idx)
+          && !addrs.contains(&addr)
+        {
+          addrs.push(addr);
+        }
+      }
+      PendingGoodbyeIdentity::InstancePtr { .. } => {
+        let inst = self.ensure_instance_mut(records);
+        if let Some(flag) = inst.ptr.get_mut(family_idx) {
+          *flag = true;
+        }
+      }
+      PendingGoodbyeIdentity::SubtypePtr { subtype, .. } => {
+        let inst = self.ensure_instance_mut(records);
+        if let Some(subs) = inst.subtypes.get_mut(family_idx)
+          && !subs.iter().any(|existing| existing.same_owner(&subtype))
+        {
+          subs.push(subtype);
+        }
+      }
+      PendingGoodbyeIdentity::InstanceSrv { rdata, .. } => {
+        let inst = self.ensure_instance_mut(records);
+        if let Some(flag) = inst.srv.get_mut(family_idx) {
+          *flag = true;
+        }
+        inst.srv_rdata.get_or_insert(rdata);
+      }
+      PendingGoodbyeIdentity::InstanceTxt { rdata, .. } => {
+        let inst = self.ensure_instance_mut(records);
+        if let Some(flag) = inst.txt.get_mut(family_idx) {
+          *flag = true;
+        }
+        inst.txt_rdata.get_or_insert(rdata);
+      }
+    }
+  }
+
+  /// Merge every concrete record emitted in one confirmed multicast
+  /// transmission on `family_idx` (`0` = IPv4, `1` = IPv6) into this delta.
+  ///
+  /// Invoked only while per-family pending-goodbye tracking is in bounded
+  /// overflow fallback, ensuring no evicted goodbye credit can escape targeted
+  /// invalidation on the affected family while keeping matching exact to
+  /// `(owner, type, rdata)` and scoped strictly to `family_idx`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pub(crate) fn merge_emitted(
+    &mut self,
+    family_idx: usize,
+    records: &crate::records::ServiceRecords,
+    emitted: &crate::service::EmittedRecords,
+    include_instance: bool,
+  ) {
+    if !emitted.a_slice().is_empty() {
+      self.host.get_or_insert_with(|| records.host().clone());
+      if let Some(addrs) = self.a.get_mut(family_idx) {
+        for &addr in emitted.a_slice() {
+          if !addrs.contains(&addr) {
+            addrs.push(addr);
+          }
+        }
+      }
+    }
+    if !emitted.aaaa_slice().is_empty() {
+      self.host.get_or_insert_with(|| records.host().clone());
+      if let Some(addrs) = self.aaaa.get_mut(family_idx) {
+        for &addr in emitted.aaaa_slice() {
+          if !addrs.contains(&addr) {
+            addrs.push(addr);
+          }
+        }
+      }
+    }
+    if !include_instance {
+      return;
+    }
+    let has_subtypes = match emitted.emitted_subtypes() {
+      crate::service::EmittedSubtypes::None => false,
+      crate::service::EmittedSubtypes::All => !records.subtype_names().is_empty(),
+      crate::service::EmittedSubtypes::Subset(names) => !names.is_empty(),
+    };
+    if !emitted.ptr() && !emitted.srv() && !emitted.txt() && !has_subtypes {
+      return;
+    }
+    let inst = self.ensure_instance_mut(records);
+    if emitted.ptr()
+      && let Some(flag) = inst.ptr.get_mut(family_idx)
+    {
+      *flag = true;
+    }
+    if emitted.srv() {
+      if let Some(flag) = inst.srv.get_mut(family_idx) {
+        *flag = true;
+      }
+      if inst.srv_rdata.is_none() {
+        inst.srv_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
+          .into_iter()
+          .next();
+      }
+    }
+    if emitted.txt() {
+      if let Some(flag) = inst.txt.get_mut(family_idx) {
+        *flag = true;
+      }
+      if inst.txt_rdata.is_none() {
+        inst.txt_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
+          .into_iter()
+          .next();
+      }
+    }
+    if has_subtypes
+      && let Some(subs) = inst.subtypes.get_mut(family_idx)
+    {
+      match emitted.emitted_subtypes() {
+        crate::service::EmittedSubtypes::None => {}
+        crate::service::EmittedSubtypes::All => {
+          for sub in records.subtype_names() {
+            if !subs.iter().any(|existing| existing.same_owner(sub)) {
+              subs.push(sub.clone());
+            }
+          }
+        }
+        crate::service::EmittedSubtypes::Subset(names) => {
+          for sub in names {
+            if !subs.iter().any(|existing| existing.same_owner(sub)) {
+              subs.push(sub.clone());
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+#[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+fn pending_identity_reconfirmed(
+  id: &PendingGoodbyeIdentity,
+  records: &crate::records::ServiceRecords,
+  emitted: &crate::service::EmittedRecords,
+  include_instance: bool,
+) -> bool {
+  match id {
+    PendingGoodbyeIdentity::HostA { host, addr } => {
+      host.same_owner(records.host()) && emitted.a_slice().contains(addr)
+    }
+    PendingGoodbyeIdentity::HostAaaa { host, addr } => {
+      host.same_owner(records.host()) && emitted.aaaa_slice().contains(addr)
+    }
+    PendingGoodbyeIdentity::InstancePtr {
+      service_type,
+      instance,
+    } => {
+      include_instance
+        && emitted.ptr()
+        && instance.same_owner(records.instance())
+        && service_type.same_owner(records.service_type())
+    }
+    PendingGoodbyeIdentity::SubtypePtr { subtype, instance } => {
+      if !include_instance || !instance.same_owner(records.instance()) {
+        return false;
+      }
+      match emitted.emitted_subtypes() {
+        crate::service::EmittedSubtypes::None => false,
+        crate::service::EmittedSubtypes::All => records
+          .subtype_names()
+          .iter()
+          .any(|s| s.same_owner(subtype)),
+        crate::service::EmittedSubtypes::Subset(names) => {
+          names.iter().any(|s| s.same_owner(subtype))
+        }
+      }
+    }
+    PendingGoodbyeIdentity::InstanceSrv { instance, rdata } => {
+      include_instance
+        && emitted.srv()
+        && instance.same_owner(records.instance())
+        && crate::service::matches_transmitted_rdata_form(records, ResourceType::Srv, rdata)
+    }
+    PendingGoodbyeIdentity::InstanceTxt { instance, rdata } => {
+      include_instance
+        && emitted.txt()
+        && instance.same_owner(records.instance())
+        && crate::service::matches_transmitted_rdata_form(records, ResourceType::Txt, rdata)
+    }
+  }
+}
+
 impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
@@ -67,7 +485,7 @@ where
   /// # Withdrawing routes are skipped
   ///
   /// A withdrawing route is skipped by every conflict fan-out in
-  /// [`RouteEvents`](super::RouteEvents), so it can neither raise nor receive the
+  /// [`RouteEvents`], so it can neither raise nor receive the
   /// event this guards against, and `withdrawing` is set once and never cleared.
   /// Counting one would block a replacement service from taking over a host name
   /// with a new address set until the outgoing goodbye drained.
@@ -355,6 +773,8 @@ where
         advertised_a: [std::vec::Vec::new(), std::vec::Vec::new()],
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         advertised_aaaa: [std::vec::Vec::new(), std::vec::Vec::new()],
+        probe_cache_datagram: None,
+        probe_cache: [None, None],
         withdrawing: false,
       })
       .map_err(|_| RegisterServiceError::StorageFull(StorageFullError))?;
@@ -783,58 +1203,253 @@ where
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
   ) -> TransmitConfirm {
+    self
+      .note_service_transmit_outcome_inner(handle, now, v4, v6, false)
+      .0
+  }
+
+  /// Like [`Self::note_service_transmit_outcome`], and additionally returns the
+  /// [`PublicationDelta`] of host addresses and instance records newly
+  /// confirmed (or reclaimed from a detached old-name goodbye) by this outcome.
+  ///
+  /// Drivers pass a non-empty delta to their self-send tracker so earlier
+  /// TTL=0 goodbye credits asserting an affected identity on that family are
+  /// demoted from take-once to standing tombstones without disturbing unrelated
+  /// credits.
+  pub fn note_service_transmit_outcome_with_delta(
+    &mut self,
+    handle: ServiceHandle,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+  ) -> (TransmitConfirm, PublicationDelta) {
+    self.note_service_transmit_outcome_inner(handle, now, v4, v6, true)
+  }
+
+  fn note_service_transmit_outcome_inner(
+    &mut self,
+    handle: ServiceHandle,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+    want_delta: bool,
+  ) -> (TransmitConfirm, PublicationDelta) {
     let Some(key) = self.service_key(handle) else {
-      return TransmitConfirm::NOTHING;
+      return (TransmitConfirm::NOTHING, PublicationDelta::default());
     };
-    let (confirm, announced_name) = {
-      let Some(route) = self.services.get_mut(key) else {
-        return TransmitConfirm::NOTHING;
+    let (confirm, delta, announced_name) = {
+      let Self {
+        services,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        in_flight_goodbye_offers,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        evicted_in_flight_goodbye_offers,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        sticky_in_flight_goodbye_overflow,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_reconfirm,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_bytes,
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        pending_goodbye_overflow,
+        ..
+      } = self;
+      let Some(route) = services.get_mut(key) else {
+        return (TransmitConfirm::NOTHING, PublicationDelta::default());
       };
-      let confirm = route.proto.note_transmit_outcome(now, v4, v6);
+      let is_live = !route.withdrawing;
+      let collect_delta = want_delta && is_live;
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      let (in_flight_fam, evicted_in_flight_fam) = if collect_delta {
+        let mut inf = [false, false];
+        for (_, offer) in in_flight_goodbye_offers.iter() {
+          let [o4, o6] = offer.offered;
+          let [i4, i6] = &mut inf;
+          *i4 |= o4;
+          *i6 |= o6;
+        }
+        let mut evf = *sticky_in_flight_goodbye_overflow;
+        for (_, [o4, o6]) in evicted_in_flight_goodbye_offers.iter().copied() {
+          let [e4, e6] = &mut evf;
+          *e4 |= o4;
+          *e6 |= o6;
+        }
+        (inf, evf)
+      } else {
+        ([false, false], [false, false])
+      };
+      let (confirm, transition) = if collect_delta {
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        let capture_emitted = {
+          let [ref p4, ref p6] = *pending_goodbye_reconfirm;
+          let [ov4, ov6] = *pending_goodbye_overflow;
+          let [if4, if6] = in_flight_fam;
+          let [ef4, ef6] = evicted_in_flight_fam;
+          [
+            ov4 || ef4 || if4 || !p4.is_empty(),
+            ov6 || ef6 || if6 || !p6.is_empty(),
+          ]
+        };
+        #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
+        let capture_emitted = [false, false];
+        route
+          .proto
+          .note_transmit_outcome_with_transition(now, v4, v6, capture_emitted)
+      } else {
+        (
+          route.proto.note_transmit_outcome(now, v4, v6),
+          crate::service::ExposureTransition::default(),
+        )
+      };
+
       // The CONFIRMED-ADVERTISED host addresses, mirrored into the route so
       // sibling retention reads what peers actually hold rather than what was
-      // configured. Disjoint fields of one route, so no clone is needed.
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      {
-        let [a4, a6] = &mut route.advertised_a;
-        a4.clear();
-        a6.clear();
-        for (ip, [on4, on6]) in route.proto.advertised_a_by_family() {
-          if on4 {
-            a4.push(ip);
+      // configured.
+      if confirm.any_delivered() {
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        {
+          let [a4, a6] = &mut route.advertised_a;
+          a4.clear();
+          a6.clear();
+          for (ip, [on4, on6]) in route.proto.advertised_a_by_family() {
+            if on4 {
+              a4.push(ip);
+            }
+            if on6 {
+              a6.push(ip);
+            }
           }
-          if on6 {
-            a6.push(ip);
-          }
-        }
-        let [aaaa4, aaaa6] = &mut route.advertised_aaaa;
-        aaaa4.clear();
-        aaaa6.clear();
-        for (ip, [on4, on6]) in route.proto.advertised_aaaa_by_family() {
-          if on4 {
-            aaaa4.push(ip);
-          }
-          if on6 {
-            aaaa6.push(ip);
+          let [aaaa4, aaaa6] = &mut route.advertised_aaaa;
+          aaaa4.clear();
+          aaaa6.clear();
+          for (ip, [on4, on6]) in route.proto.advertised_aaaa_by_family() {
+            if on4 {
+              aaaa4.push(ip);
+            }
+            if on6 {
+              aaaa6.push(ip);
+            }
           }
         }
       }
-      // Cloned only when a reclaim is actually owed, which is the rare case: the
-      // gate is the ALL-delivered fact, and this hook runs after every confirm.
-      let announced = route.proto.has_fully_announced();
-      let announced_name = announced
-        .get()
-        .then(|| (announced.handle(), route.name().clone()));
-      (confirm, announced_name)
+
+      let mut delta = PublicationDelta::default();
+      if collect_delta {
+        {
+          let [ref na4, ref na6] = transition.a;
+          let [ref naaaa4, ref naaaa6] = transition.aaaa;
+          if !na4.is_empty() || !na6.is_empty() || !naaaa4.is_empty() || !naaaa6.is_empty() {
+            delta.host = Some(route.host().clone());
+            delta.a = transition.a;
+            delta.aaaa = transition.aaaa;
+          }
+        }
+        {
+          let [p4, p6] = transition.ptr;
+          let [s4, s6] = transition.srv;
+          let [t4, t6] = transition.txt;
+          let [ref sub4, ref sub6] = transition.subtypes;
+          if p4 || p6 || s4 || s6 || t4 || t6 || !sub4.is_empty() || !sub6.is_empty() {
+            let srv_rdata = (s4 || s6)
+              .then(|| {
+                crate::service::transmitted_rdata_forms(route.proto.records(), ResourceType::Srv)
+                  .into_iter()
+                  .next()
+              })
+              .flatten();
+            let txt_rdata = (t4 || t6)
+              .then(|| {
+                crate::service::transmitted_rdata_forms(route.proto.records(), ResourceType::Txt)
+                  .into_iter()
+                  .next()
+              })
+              .flatten();
+            delta.instance = Some(InstancePublicationDelta {
+              instance: route.name().clone(),
+              service_type: route.service_type().clone(),
+              ptr: transition.ptr,
+              srv: transition.srv,
+              txt: transition.txt,
+              srv_rdata,
+              txt_rdata,
+              subtypes: transition.subtypes,
+            });
+          }
+        }
+        #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+        if let Some((ref emitted, [on4, on6], include_instance)) = transition.reconfirm_emitted {
+          let records = route.proto.records();
+          let [p4, p6] = pending_goodbye_reconfirm;
+          let [b4, b6] = pending_goodbye_bytes;
+          let [ov4, ov6] = *pending_goodbye_overflow;
+          let [if4, if6] = in_flight_fam;
+          let [ef4, ef6] = evicted_in_flight_fam;
+          for (family_idx, (delivered, pending, bytes, has_in_flight, overflow_active)) in [
+            (on4, p4, b4, if4, ov4 || ef4),
+            (on6, p6, b6, if6, ov6 || ef6),
+          ]
+          .into_iter()
+          .enumerate()
+          {
+            if !delivered {
+              continue;
+            }
+            if !pending.is_empty() {
+              let mut i = 0usize;
+              while let Some(reconfirmed) = pending.get(i).map(|id| {
+                pending_identity_reconfirmed(id, records, emitted, include_instance)
+              }) {
+                if reconfirmed {
+                  let matched = pending.remove(i);
+                  *bytes = bytes.saturating_sub(matched.approx_bytes());
+                  delta.merge_pending_identity(family_idx, records, matched);
+                } else {
+                  i = i.saturating_add(1);
+                }
+              }
+            }
+            if has_in_flight {
+              for (_, offer) in in_flight_goodbye_offers.iter() {
+                if offer.offered.get(family_idx).copied().unwrap_or(false) {
+                  for id in &offer.identities {
+                    if pending_identity_reconfirmed(id, records, emitted, include_instance) {
+                      delta.merge_pending_identity(family_idx, records, id.clone());
+                    }
+                  }
+                }
+              }
+            }
+            if overflow_active {
+              delta.merge_emitted(family_idx, records, emitted, include_instance);
+            }
+          }
+        }
+      }
+
+      // Cloned only when a reclaim is actually owed: narrow detached goodbyes
+      // per family as soon as a complete multicast announcement reaches that
+      // family, or across all obligated links once `has_fully_announced` holds.
+      let announced_reclaim = if is_live {
+        let announced = route.proto.has_fully_announced();
+        let families = if announced.get() {
+          [true, true]
+        } else {
+          route.proto.announced_families()
+        };
+        (families != [false, false]).then(|| (announced.handle(), route.name().clone(), families))
+      } else {
+        None
+      };
+      (confirm, delta, announced_reclaim)
     };
-    if let Some((announced_handle, name)) = announced_name {
-      self.reclaim_detached_goodbyes(announced_handle, &name);
+    if let Some((announced_handle, name, families)) = announced_name {
+      let _ = self.reclaim_detached_goodbyes(announced_handle, &name, families);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's
     // goodbye is enqueued here rather than at the next service timeout.
     self.drain_rename_goodbye(key, now);
-    confirm
+    (confirm, delta)
   }
 
   /// Test-only: RFC 6762 §8.1's conflict history, for the tests that are about

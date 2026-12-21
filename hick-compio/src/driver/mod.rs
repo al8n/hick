@@ -991,9 +991,41 @@ impl State {
     v4: FamilyAttempt<StdInstant>,
     v6: FamilyAttempt<StdInstant>,
   ) -> TransmitConfirm {
-    self
-      .endpoint
-      .note_service_transmit_outcome(h, fallback_at, v4, v6)
+    let has_v4_gb = self.selfsend.has_goodbye_candidates(Family::V4);
+    let has_v6_gb = self.selfsend.has_goodbye_candidates(Family::V6);
+    if !has_v4_gb || !has_v6_gb {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
+    }
+    if has_v4_gb || has_v6_gb {
+      let (confirm, delta) =
+        self
+          .endpoint
+          .note_service_transmit_outcome_with_delta(h, fallback_at, v4, v6);
+      if has_v4_gb && delta.has_v4() {
+        self
+          .selfsend
+          .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+      }
+      if has_v6_gb && delta.has_v6() {
+        self
+          .selfsend
+          .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+      }
+      let clear_v4 = has_v4_gb && !self.selfsend.has_goodbye_candidates(Family::V4);
+      let clear_v6 = has_v6_gb && !self.selfsend.has_goodbye_candidates(Family::V6);
+      if clear_v4 || clear_v6 {
+        self
+          .endpoint
+          .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+      }
+      confirm
+    } else {
+      self
+        .endpoint
+        .note_service_transmit_outcome(h, fallback_at, v4, v6)
+    }
   }
 
   /// Confirm a previously polled query transmit so the proto layer advances its
@@ -1825,7 +1857,16 @@ pub(crate) async fn run(
     //
     // It takes no instant: the anchor is read inside the call, after the expiry
     // sweep it performs first.
-    inner.state.borrow_mut().selfsend.seal();
+    {
+      let mut s = inner.state.borrow_mut();
+      s.selfsend.seal();
+      let clear_v4 = !s.selfsend.has_goodbye_candidates(Family::V4);
+      let clear_v6 = !s.selfsend.has_goodbye_candidates(Family::V6);
+      if clear_v4 || clear_v6 {
+        s.endpoint
+          .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+      }
+    }
 
     // 1b'. fire one-shot wakes for queries that just transitioned to `errored`
     //      (un-encodable question, see `QueryCtx::errored`). Such a query has no

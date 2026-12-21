@@ -5060,3 +5060,619 @@ fn a_datagram_from_another_source_port_is_offered_no_credit() {
      the gate has to refuse before the claim, not decide inside it"
   );
 }
+
+#[test]
+fn multicaster_supersede_goodbyes_where_is_per_family_and_skips_positive_sends() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let host = Name::try_from_str("smol-gb.local.").unwrap();
+  let encode_a = |ttl: u32, last_octet: u8| {
+    let mut buf = alloc::vec![0u8; 128];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, Ipv4Addr::new(10, 0, 0, last_octet), true)
+      .unwrap();
+    let len = b.finish().unwrap();
+    buf.truncate(len);
+    buf
+  };
+
+  let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+  let positive_a = encode_a(120, 1);
+  let goodbye_xy = encode_a(0, 10);
+  let goodbye_y = encode_a(0, 20);
+
+  // Positive announcements and queries never enter the goodbye index.
+  tx.record(&positive_a, at(0), [true, true]);
+  tx.record(QUERY_HTTP_PTR, at(0), [true, false]);
+  let mut positive_calls = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |_| {
+    positive_calls += 1;
+    true
+  });
+  assert_eq!(
+    positive_calls, 0,
+    "positive announcements and queries must be bypassed in O(1)"
+  );
+
+  tx.record(&goodbye_xy, at(0), [true, true]);
+  tx.record(&goodbye_y, at(0), [true, false]);
+
+  // Claim positive_a on both families so it is removed at index 0, exercising
+  // goodbye_slots index shifting before targeted superseding.
+  assert_eq!(tx.claim(Family::V4, &positive_a, at(100)), SelfLog::Current);
+  assert_eq!(tx.claim(Family::V6, &positive_a, at(200)), SelfLog::Current);
+
+  let mut visited = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |data| {
+    visited += 1;
+    data == goodbye_xy.as_slice()
+  });
+  assert_eq!(
+    visited, 2,
+    "only the two IPv4 goodbye candidates should be visited (never the query)"
+  );
+
+  // IPv4 goodbye_xy is a standing tombstone across multiple delayed copies.
+  assert_eq!(
+    tx.claim(Family::V4, &goodbye_xy, at(1_000)),
+    SelfLog::Superseded
+  );
+  assert_eq!(
+    tx.claim(Family::V4, &goodbye_xy, at(2_000)),
+    SelfLog::Superseded
+  );
+
+  // IPv6 copy of the same entry stays take-once current (and does not drop the
+  // still-standing IPv4 tombstone).
+  assert_eq!(
+    tx.claim(Family::V6, &goodbye_xy, at(3_000)),
+    SelfLog::Current
+  );
+  assert_eq!(tx.claim(Family::V6, &goodbye_xy, at(4_000)), SelfLog::None);
+  assert_eq!(
+    tx.claim(Family::V4, &goodbye_xy, at(5_000)),
+    SelfLog::Superseded
+  );
+
+  // Unrelated goodbye_y stays take-once current.
+  assert_eq!(
+    tx.claim(Family::V4, &goodbye_y, at(6_000)),
+    SelfLog::Current
+  );
+  assert_eq!(tx.claim(Family::V4, &goodbye_y, at(7_000)), SelfLog::None);
+
+  // Questions are never superseded.
+  assert_eq!(
+    tx.claim(Family::V4, QUERY_HTTP_PTR, at(8_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    tx.claim(Family::V4, QUERY_HTTP_PTR, at(9_000)),
+    SelfLog::None
+  );
+
+  // All goodbye candidates are now either superseded or claimed -> 0 visits.
+  let mut tail_calls = 0usize;
+  tx.supersede_goodbyes_where(Family::V4, |_| {
+    tail_calls += 1;
+    true
+  });
+  tx.supersede_goodbyes_where(Family::V6, |_| {
+    tail_calls += 1;
+    true
+  });
+  assert_eq!(tail_calls, 0);
+}
+
+#[test]
+fn multicaster_burst_records_goodbye_on_accepted_families_only() {
+  use mdns_proto::wire::MessageReader;
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(122));
+  let handle = engine.register_service(sample_spec(), at(0)).unwrap();
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, handle, 0, 40);
+  assert!(established, "service must establish before withdrawal");
+
+  // IPv4 accepts, IPv6 unsupported -> burst must record the goodbye on IPv4 only.
+  io.sent.clear();
+  io.v6_fail = Some(SendError::Unsupported);
+  t += 10_000;
+  engine.unregister_service(handle, at(t));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+
+  let goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("unregister_service + pump must emit a TTL=0 goodbye via burst");
+
+  assert_eq!(
+    engine.tx.claim(Family::V4, &goodbye, at(t + 1_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V4, &goodbye, at(t + 2_000)),
+    SelfLog::None
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V6, &goodbye, at(t + 3_000)),
+    SelfLog::None
+  );
+}
+
+#[test]
+fn multicaster_burst_uses_live_clock_not_stale_pump_entry() {
+  use mdns_proto::wire::MessageReader;
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(1222));
+  let handle = engine.register_service(sample_spec(), at(0)).unwrap();
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, handle, 0, 40);
+  assert!(established, "service must establish before withdrawal");
+
+  io.sent.clear();
+  t += 10_000;
+  engine.unregister_service(handle, at(t));
+
+  // Simulate a 6-second stall (> RECENT_SEND_TTL = 5 s) between the pump's
+  // entry reading (`clock()` call #1) and the withdrawal `burst` (`clock()`
+  // calls #2+).
+  let pump_entry = t;
+  let burst_time = t + 6_000_000;
+  let mut tick_calls = 0usize;
+  engine.pump(
+    || {
+      tick_calls += 1;
+      if tick_calls == 1 {
+        at(pump_entry)
+      } else {
+        at(burst_time)
+      }
+    },
+    &mut io,
+    &mut scratch,
+  );
+
+  let goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("withdrawal burst must emit a TTL=0 goodbye");
+
+  // On the immediate next pump (+1 ms after `burst_time`), the freshly sent
+  // goodbye credit MUST still be live (not already expired by pump_entry).
+  assert_eq!(
+    engine
+      .tx
+      .claim(Family::V4, &goodbye, at(burst_time + 1_000)),
+    SelfLog::Current,
+    "burst must stamp self-send credit from live clock, not stale pump-entry instant"
+  );
+}
+
+#[test]
+fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
+  use mdns_proto::{
+    EndpointEvent, Name, ServiceRecords, ServiceSpec,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder, MessageReader},
+  };
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(117));
+  let host = Name::try_from_str("smol-117.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let x = Ipv4Addr::new(10, 0, 0, 1);
+  let y = Ipv4Addr::new(10, 0, 0, 2);
+  let z = Ipv4Addr::new(10, 0, 0, 3);
+  let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 5353));
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |records: &[(Ipv4Addr, u32)]| {
+    let mut buf = alloc::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    for &(ip, ttl) in records {
+      b.push_a_answer(&host, ttl, ip, false).unwrap();
+    }
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+
+  // Register S1 on host H with {X, Y} and drive it to Established on [v4, v6].
+  let mut recs1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S1._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs1.add_a(x);
+  recs1.add_a(y);
+  let s1 = engine
+    .register_service(ServiceSpec::new(recs1), at(0))
+    .unwrap();
+
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, s1, 0, 40);
+  assert!(established, "S1 must establish on both families");
+
+  // Populate passive cache with positive-TTL H/X (120s) from a peer so any
+  // observed TTL=0 goodbye for H/X would clamp it to 1s and emit CacheExpired.
+  let pos_x = encode_a(&[(x, 120)]);
+  t += 10_000;
+  io.inbound.push_back(inbound_from(peer, pos_x));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  while engine.poll_endpoint_event().is_some() {}
+
+  // Unregister S1 and pump so Multicaster::burst transmits and records S1's
+  // real TTL=0 goodbye for {H/X, H/Y} on both IPv4 and IPv6.
+  io.sent.clear();
+  t += 10_000;
+  engine.unregister_service(s1, at(t));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  let real_goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("unregister_service + pump must emit S1's real TTL=0 goodbye via Multicaster::burst");
+  assert!(
+    engine
+      .tx
+      .recent
+      .iter()
+      .any(|entry| entry.data.as_slice() == real_goodbye.as_slice()),
+    "Multicaster::burst must record S1's real goodbye in self-send log"
+  );
+
+  // Also record an unrelated IPv4 goodbye for {H/Y} alone (unaffected by S2).
+  let g_y = encode_a(&[(y, 0)]);
+  engine.tx.record(&g_y, at(t), [true, false]);
+
+  // Register sibling S2 on host H with {X, Z} and drive it to announce on IPv4
+  // only (v6 Unsupported). Note: S2 probes (~750ms) and announces well inside
+  // the 5s self-send recency window.
+  let mut recs2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host,
+    632,
+    120,
+  );
+  recs2.add_a(x);
+  recs2.add_a(z);
+  let s2 = engine
+    .register_service(ServiceSpec::new(recs2), at(t))
+    .unwrap();
+  io.v6_fail = Some(SendError::Unsupported);
+
+  for _ in 0..32 {
+    t += 100_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
+    if engine
+      .endpoint
+      .service(s2)
+      .is_some_and(|svc| svc.advertises_host())
+    {
+      break;
+    }
+  }
+  assert!(
+    engine
+      .endpoint
+      .service(s2)
+      .is_some_and(|svc| svc.advertises_host()),
+    "S2 must confirm IPv4 host publication inside the recency window"
+  );
+  while engine.poll_endpoint_event().is_some() {}
+
+  // Deliver FOUR delayed copies of S1's real goodbye through io.inbound on IPv4
+  // (outrunning S1's 3 withdrawal rounds!). Under take-once credits, copy #4
+  // would be observed and clamp H/X to 1s; with #117 + #122, every copy hits
+  // the standing Superseded tombstone and leaves H/X un-clamped.
+  for _ in 0..4 {
+    t += 10_000;
+    io.inbound
+      .push_back(inbound_from(peer, real_goodbye.clone()));
+    engine.pump(|| at(t), &mut io, &mut scratch);
+  }
+  t += 2_000_000;
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  let mut expired = false;
+  while let Some(ev) = engine.poll_endpoint_event() {
+    if matches!(ev, EndpointEvent::CacheExpired) {
+      expired = true;
+    }
+  }
+  assert!(
+    !expired,
+    "four delayed IPv4 copies of S1's superseded goodbye must NOT clamp H/X to 1s"
+  );
+
+  // Confirm per-family & per-identity isolation on the self-send log:
+  // - IPv4 real_goodbye stays standing Superseded;
+  // - IPv6 real_goodbye (never announced by S2) stays take-once Current;
+  // - IPv4 g_y (unaffected address Y) stays take-once Current.
+  assert_eq!(
+    engine.tx.claim(Family::V4, &real_goodbye, at(t)),
+    SelfLog::Superseded
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V6, &real_goodbye, at(t)),
+    SelfLog::Current
+  );
+  assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::Current);
+  assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::None);
+}
+
+#[test]
+fn pump_clears_goodbye_candidates_after_last_service_exits_without_another_service_transmit() {
+  let mut engine: TestEngine = Engine::new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    StdRng::seed_from_u64(1224),
+  );
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let mut t = 0i64;
+
+  let handle = engine.register_service(sample_spec(), at(t)).unwrap();
+  for _ in 0..8 {
+    t += 200_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
+  }
+  while engine.poll_service_update(handle).is_some() {}
+
+  // Unregister the sole service and drain all 3 withdrawal rounds.
+  engine.unregister_service(handle, at(t));
+  for _ in 0..10 {
+    t += 250_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
+    while engine.poll_service_update(handle).is_some() {}
+  }
+  assert!(engine.services.is_empty(), "sole service must be GC'd");
+  assert!(
+    engine.tx.has_goodbye_candidates(Family::V4, at(t))
+      && engine.tx.has_goodbye_candidates(Family::V6, at(t)),
+    "goodbye credits are still live immediately after draining"
+  );
+
+  // Advance past RECENT_SEND_TTL (5 s) and run one pump with zero services:
+  // pump's end-of-iteration sync must prune expired goodbye candidates and
+  // clear endpoint pending goodbye metadata with zero further service transmits.
+  t += 6_000_000;
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  assert!(!engine.tx.has_goodbye_candidates(Family::V4, at(t)));
+  assert!(!engine.tx.has_goodbye_candidates(Family::V6, at(t)));
+}
+
+#[test]
+fn burst_and_send_multicast_age_family_credits_independently_in_both_orders() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |ttl: u32| {
+    let mut buf = vec![0u8; 256];
+    let host = Name::try_from_str("aged-host.local.").unwrap();
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, core::net::Ipv4Addr::new(10, 9, 0, 1), true)
+      .unwrap();
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+  let goodbye = encode_a(0);
+  let announcement = encode_a(120);
+  let unrelated = encode_a(60);
+
+  // Obtain a real dual-stack FamilyDebt from an endpoint withdrawal.
+  let dual_debt = {
+    let mut engine: TestEngine = Engine::new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      StdRng::seed_from_u64(1225),
+    );
+    let mut io = MockUdp::default();
+    let mut scratch = [0u8; 1500];
+    let h = engine.register_service(sample_spec(), at(0)).unwrap();
+    let mut t = 0i64;
+    for _ in 0..8 {
+      t += 200_000;
+      engine.pump(|| at(t), &mut io, &mut scratch);
+    }
+    engine.unregister_service(h, at(t));
+    engine
+      .endpoint
+      .poll_withdrawal_transmit(at(t), &mut scratch)
+      .expect("dual-stack withdrawal debt")
+      .debt()
+  };
+  assert!(dual_debt.v4_owed() && dual_debt.v6_owed());
+
+  // Test both fan-out orders (v4@0s -> v6@5.1s, and v6@0s -> v4@5.1s) for
+  // both `burst` (TTL=0 goodbye) and `send_multicast` (positive announcement).
+  for v6_first in [false, true] {
+    let (early_fam, late_fam) = if v6_first {
+      (Family::V6, Family::V4)
+    } else {
+      (Family::V4, Family::V6)
+    };
+
+    // --- 1. `burst` (goodbye) ---
+    let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx.failing_since = [None, Some(at(0))];
+    }
+    let mut io = MockUdp::default();
+    let mut calls = 0usize;
+    let mut clock = || {
+      let ts = if calls == 0 { 0i64 } else { 5_100_000i64 };
+      calls += 1;
+      at(ts)
+    };
+    let fanout = tx.burst(&mut io, &goodbye, dual_debt, &mut clock);
+    assert!(fanout.v4.is_sent() && fanout.v6.is_sent());
+
+    // At 5.1 s: the earlier family's credit has expired past 5 s, while the
+    // later family's freshly accepted goodbye credit MUST stay live and match
+    // as Current.
+    assert!(!tx.has_goodbye_candidates(early_fam, at(5_100_000)));
+    assert!(tx.has_goodbye_candidates(late_fam, at(5_100_000)));
+    assert_eq!(tx.claim(early_fam, &goodbye, at(5_100_000)), SelfLog::None);
+
+    // An unrelated send at 5.2 s must NOT retire the shared entry while the
+    // later family's copy is still inside the 5 s window.
+    tx.record(&unrelated, at(5_200_000), [true, true]);
+    assert!(tx.has_goodbye_candidates(late_fam, at(5_200_000)));
+    assert_eq!(
+      tx.claim(late_fam, &goodbye, at(5_200_000)),
+      SelfLog::Current
+    );
+    // Spending the only remaining live copy retires the entry immediately.
+    assert!(!tx.has_goodbye_candidates(late_fam, at(5_200_000)));
+    assert!(
+      !tx
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "spending the last live family copy when the earlier family is expired retires the entry"
+    );
+
+    // Also verify natural TTL retirement: without claiming late_fam, the entry
+    // survives past early_fam's 5 s expiry and retires only after late_fam's
+    // own 5 s window elapses (> 10.1 s).
+    let mut tx_retire: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx_retire.failing_since = [None, Some(at(0))];
+    }
+    let mut calls_r = 0usize;
+    let mut clock_r = || {
+      let ts = if calls_r == 0 { 0i64 } else { 5_100_000i64 };
+      calls_r += 1;
+      at(ts)
+    };
+    let _ = tx_retire.burst(&mut io, &goodbye, dual_debt, &mut clock_r);
+    tx_retire.record(&unrelated, at(10_000_000), [true, false]);
+    assert!(
+      tx_retire
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "entry must remain while late_fam is inside its own 5 s window"
+    );
+    assert!(!tx_retire.has_goodbye_candidates(late_fam, at(10_200_000)));
+    tx_retire.record(&unrelated, at(10_200_000), [true, false]);
+    assert!(
+      !tx_retire
+        .recent
+        .iter()
+        .any(|e| e.data.as_slice() == goodbye.as_slice()),
+      "entry must retire once every outstanding family copy expires"
+    );
+
+    // --- 2. `send_multicast` (positive announcement) ---
+    let mut tx_m: Multicaster<SmoltcpInstant> = Multicaster::new();
+    if v6_first {
+      tx_m.failing_since = [None, Some(at(0))];
+    }
+    let mut gate = FamilyWireGate::new();
+    let mut calls_m = 0usize;
+    let mut clock_m = || {
+      // Each accepted family reads the clock twice (pre-send + gate.record).
+      let ts = if calls_m < 2 { 0i64 } else { 5_100_000i64 };
+      calls_m += 1;
+      at(ts)
+    };
+    let fanout_m = tx_m.send_multicast(
+      &mut io,
+      &announcement,
+      &mut clock_m,
+      &mut gate,
+      Duration::ZERO,
+    );
+    assert!(fanout_m.v4.is_sent() && fanout_m.v6.is_sent());
+    assert_eq!(
+      tx_m.claim(early_fam, &announcement, at(5_100_000)),
+      SelfLog::None
+    );
+    assert_eq!(
+      tx_m.claim(late_fam, &announcement, at(5_100_000)),
+      SelfLog::Current
+    );
+  }
+}
+
+#[test]
+fn unrelated_service_retirement_preserves_goodbye_credit_while_republication_demotes_it() {
+  use mdns_proto::{
+    Name,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |ttl: u32| {
+    let mut buf = vec![0u8; 256];
+    let host = Name::try_from_str("retire-host.local.").unwrap();
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    b.push_a_answer(&host, ttl, core::net::Ipv4Addr::new(10, 9, 1, 1), true)
+      .unwrap();
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+  let goodbye = encode_a(0);
+  let positive = encode_a(120);
+
+  let mut tx: Multicaster<SmoltcpInstant> = Multicaster::new();
+  tx.record(&goodbye, at(0), [true, true]);
+  tx.record(&positive, at(0), [true, true]);
+
+  // Unrelated service retirement bumps the global generation: positive
+  // assertions become Superseded tombstones, while take-once TTL=0 goodbye
+  // credits and their family indices stay intact so a peer's subsequent
+  // identical goodbye burst remains visible after our own echo spends its copy.
+  tx.supersede();
+  assert_eq!(
+    tx.claim(Family::V4, &positive, at(1_000)),
+    SelfLog::Superseded
+  );
+  assert!(tx.has_goodbye_candidates(Family::V4, at(1_000)));
+  assert_eq!(tx.claim(Family::V4, &goodbye, at(1_000)), SelfLog::Current);
+  assert_eq!(tx.claim(Family::V4, &goodbye, at(2_000)), SelfLog::None);
+
+  // Matching republication on IPv6 still demotes the preserved IPv6 goodbye
+  // credit into a standing tombstone across the earlier generation bump.
+  assert!(tx.has_goodbye_candidates(Family::V6, at(2_000)));
+  tx.supersede_goodbyes_where(Family::V6, |bytes| bytes == goodbye.as_slice());
+  assert!(!tx.has_goodbye_candidates(Family::V6, at(2_000)));
+  for copy in 1..=3i64 {
+    assert_eq!(
+      tx.claim(Family::V6, &goodbye, at(2_000 + copy * 100)),
+      SelfLog::Superseded
+    );
+  }
+}

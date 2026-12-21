@@ -79,6 +79,22 @@ pub trait Pool<V> {
   fn preserves_insertion_order(&self) -> bool {
     false
   }
+
+  /// Visit every live `(key, &mut value)` entry in a single linear pass.
+  ///
+  /// The default delegates to [`Pool::iter_mut`]. Pools whose [`Pool::iter`]
+  /// order differs from [`Pool::iter_mut`] (such as [`ArrayPool`], which tracks
+  /// intrusive FIFO linkage without `unsafe`) override this to visit entries in
+  /// [`Pool::iter`] order in `O(len)` time.
+  #[inline]
+  fn for_each_mut<F>(&mut self, mut visit: F)
+  where
+    F: FnMut(usize, &mut V),
+  {
+    for (key, value) in self.iter_mut() {
+      visit(key, value);
+    }
+  }
 }
 
 /// Capacity error returned when an [`ArrayPool`] is full or asked to reserve
@@ -311,6 +327,27 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
   #[inline]
   fn preserves_insertion_order(&self) -> bool {
     true
+  }
+
+  #[inline]
+  fn for_each_mut<F>(&mut self, mut visit: F)
+  where
+    F: FnMut(usize, &mut V),
+  {
+    let mut idx = self.head;
+    let mut remaining = self.len;
+    while remaining > 0 {
+      let Some(slot) = self.slots.get_mut(idx) else {
+        break;
+      };
+      let next = slot.next;
+      let Some(value) = slot.value.as_mut() else {
+        break;
+      };
+      visit(idx, value);
+      idx = next;
+      remaining = remaining.saturating_sub(1);
+    }
   }
 }
 

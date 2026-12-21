@@ -79,6 +79,27 @@ mod tests_slab {
     let _ = Pool::insert(&mut p, 7).unwrap();
     assert!(!Pool::is_empty(&p));
   }
+
+  #[test]
+  fn slab_for_each_mut_visits_only_live_entries() {
+    let mut p: slab::Slab<u32> = Pool::with_capacity(1024).unwrap();
+    let k0 = Pool::insert(&mut p, 10).unwrap();
+    let k1 = Pool::insert(&mut p, 20).unwrap();
+    let k2 = Pool::insert(&mut p, 30).unwrap();
+    assert_eq!(Pool::try_remove(&mut p, k1), Some(20));
+
+    let mut visited = [0usize; 2];
+    let mut count = 0usize;
+    Pool::for_each_mut(&mut p, |k, v| {
+      visited[count] = k;
+      count += 1;
+      *v += 5;
+    });
+    assert_eq!(count, 2);
+    assert_eq!(visited, [k0, k2]);
+    assert_eq!(Pool::get(&p, k0), Some(&15));
+    assert_eq!(Pool::get(&p, k2), Some(&35));
+  }
 }
 
 #[allow(clippy::unwrap_used)]
@@ -175,5 +196,186 @@ mod tests_array_pool {
     assert_eq!(p.try_remove(2), Some(30));
     assert!(p.is_empty());
     assert_eq!(p.iter().next(), None);
+  }
+
+  #[test]
+  fn array_pool_for_each_mut_preserves_fifo_order_and_handles_zero_cap() {
+    let mut zero: ArrayPool<u32, 0> = Pool::new();
+    let mut zero_visits = 0usize;
+    zero.for_each_mut(|_, _| zero_visits += 1);
+    assert_eq!(zero_visits, 0);
+
+    let mut p: ArrayPool<u32, 3> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!(p.try_remove(k0), Some(10));
+    let k0_reused = p.insert(40).unwrap();
+    assert_eq!(k0_reused, 0);
+
+    let mut visited = [0usize; 3];
+    let mut n = 0usize;
+    p.for_each_mut(|k, v| {
+      visited[n] = k;
+      *v += 1;
+      n += 1;
+    });
+    assert_eq!(n, 3);
+    assert_eq!(visited, [k1, k2, k0_reused]);
+    assert_eq!(p.get(k1), Some(&21));
+    assert_eq!(p.get(k2), Some(&31));
+    assert_eq!(p.get(k0_reused), Some(&41));
+  }
+
+  #[test]
+  fn external_pool_default_for_each_mut_uses_single_iter_mut_pass() {
+    use core::cell::Cell;
+
+    struct CustomPool<V> {
+      slots: [Option<V>; 4],
+      len: usize,
+      iter_calls: Cell<usize>,
+      iter_mut_calls: usize,
+    }
+
+    struct CustomIter<'a, V> {
+      slots: &'a [Option<V>; 4],
+      idx: usize,
+    }
+
+    impl<'a, V> Iterator for CustomIter<'a, V> {
+      type Item = (usize, &'a V);
+
+      fn next(&mut self) -> Option<Self::Item> {
+        while self.idx < self.slots.len() {
+          let i = self.idx;
+          self.idx += 1;
+          if let Some(v) = self.slots[i].as_ref() {
+            return Some((i, v));
+          }
+        }
+        None
+      }
+    }
+
+    struct CustomIterMut<'a, V> {
+      inner: core::iter::Enumerate<core::slice::IterMut<'a, Option<V>>>,
+    }
+
+    impl<'a, V> Iterator for CustomIterMut<'a, V> {
+      type Item = (usize, &'a mut V);
+
+      fn next(&mut self) -> Option<Self::Item> {
+        for (i, slot) in self.inner.by_ref() {
+          if let Some(v) = slot.as_mut() {
+            return Some((i, v));
+          }
+        }
+        None
+      }
+    }
+
+    impl<V> Pool<V> for CustomPool<V> {
+      type Error = super::super::ArrayPoolFull;
+      type Iter<'a>
+        = CustomIter<'a, V>
+      where
+        Self: 'a,
+        V: 'a;
+      type IterMut<'a>
+        = CustomIterMut<'a, V>
+      where
+        Self: 'a,
+        V: 'a;
+
+      fn new() -> Self {
+        Self {
+          slots: [None, None, None, None],
+          len: 0,
+          iter_calls: Cell::new(0),
+          iter_mut_calls: 0,
+        }
+      }
+
+      fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+        if capacity > 4 {
+          Err(super::super::ArrayPoolFull)
+        } else {
+          Ok(Self::new())
+        }
+      }
+
+      fn vacant_key(&self) -> Result<usize, Self::Error> {
+        self
+          .slots
+          .iter()
+          .position(Option::is_none)
+          .ok_or(super::super::ArrayPoolFull)
+      }
+
+      fn is_empty(&self) -> bool {
+        self.len == 0
+      }
+
+      fn len(&self) -> usize {
+        self.len
+      }
+
+      fn get(&self, key: usize) -> Option<&V> {
+        self.slots.get(key)?.as_ref()
+      }
+
+      fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+        self.slots.get_mut(key)?.as_mut()
+      }
+
+      fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+        let key = self.vacant_key()?;
+        self.slots[key] = Some(value);
+        self.len += 1;
+        Ok(key)
+      }
+
+      fn try_remove(&mut self, key: usize) -> Option<V> {
+        let removed = self.slots.get_mut(key)?.take()?;
+        self.len -= 1;
+        Some(removed)
+      }
+
+      fn iter(&self) -> Self::Iter<'_> {
+        self.iter_calls.set(self.iter_calls.get() + 1);
+        CustomIter {
+          slots: &self.slots,
+          idx: 0,
+        }
+      }
+
+      fn iter_mut(&mut self) -> Self::IterMut<'_> {
+        self.iter_mut_calls += 1;
+        CustomIterMut {
+          inner: self.slots.iter_mut().enumerate(),
+        }
+      }
+
+      fn preserves_insertion_order(&self) -> bool {
+        true
+      }
+    }
+
+    let mut p: CustomPool<u32> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    assert_eq!(p.try_remove(k0), Some(10));
+
+    let mut visited = 0usize;
+    p.for_each_mut(|k, v| {
+      assert_eq!(k, k1);
+      *v += 5;
+      visited += 1;
+    });
+    assert_eq!(visited, 1);
+    assert_eq!(p.get(k1), Some(&25));
+    assert_eq!(p.iter_calls.get(), 0);
+    assert_eq!(p.iter_mut_calls, 1);
   }
 }

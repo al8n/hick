@@ -171,8 +171,8 @@ cfg_heap! {
   /// Endpoint orchestrator.
   pub mod endpoint;
   pub use endpoint::{
-    Endpoint, EndpointEventEntry, FamilyDebt, Provenance, Received, RouteEvents, ServiceRoute,
-    WithdrawalToken, WithdrawalTransmit,
+    Endpoint, EndpointEventEntry, FamilyDebt, Provenance, PublicationDelta, Received, RouteEvents,
+    ServiceRoute, WithdrawalToken, WithdrawalTransmit,
   };
 
   /// Internal wire canonicalization forwarders for fuzz targets.

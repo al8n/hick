@@ -417,31 +417,14 @@ where
         return Err(HandleError::InvalidResponseCode(header_rcode));
       }
       self.datagram_seq = self.datagram_seq.wrapping_add(1);
-      return Ok(RouteEvents {
+      return Ok(RouteEvents::done(
+        self,
         src,
-        reader: None,
         now,
         is_response,
-        datagram: crate::event::DatagramId::new(self.datagram_seq),
-        proposal_service_cursor: None,
-        question_idx: 0,
-        service_cursor: 0,
-        answer_idx: 0,
-        authority_idx: 0,
-        pending_query: None,
-        answer_query_cursor: None,
-        answer_service_cursor: None,
-        answer_service_done: false,
-        authority_service_cursor: None,
-        additional_idx: 0,
-        additional_service_cursor: None,
-        additional_service_done: false,
-        additional_query_cursor: None,
-        relinquished_screen: None,
+        crate::event::DatagramId::new(self.datagram_seq),
         admits,
-        section: Section::Done,
-        endpoint: self,
-      });
+      ));
     }
 
     // Single-pass parse of all four sections (questions, answers, authority,
@@ -584,26 +567,28 @@ where
           // QR=0 known-answer hints which should not inflate the counter.
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           self.stats.answers_rx(1);
-          for (_, q) in self.queries.iter_mut() {
-            // skip on `is_done` AND `terminal_emitted`, not
-            // just the latter.  `handle_query_timeout` flips
-            // `done = true` BEFORE `poll_query` flips
-            // `terminal_emitted` — without the `is_done` arm, an
-            // answer arriving in that gap would still mutate
-            // `collected_answers`.
-            if q.is_done() || q.terminal_emitted() {
-              continue;
-            }
-            if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-              // `now` is this datagram's processing instant, and every effect it
-              // has is anchored to it — the cache entry inserted below expires
-              // from the same reading. A query whose `QuerySpec::with_timeout`
-              // window has shut as of `now` refuses the answer (see
-              // `Query::handle_event`), which is what keeps the result set from
-              // depending on whether this drain runs before or after the
-              // caller's timer pump.
-              q.handle_event(QueryEvent::Answer(r), now);
-            }
+          if !self.queries.is_empty() {
+            self.queries.for_each_mut(|_, q| {
+              // skip on `is_done` AND `terminal_emitted`, not
+              // just the latter.  `handle_query_timeout` flips
+              // `done = true` BEFORE `poll_query` flips
+              // `terminal_emitted` — without the `is_done` arm, an
+              // answer arriving in that gap would still mutate
+              // `collected_answers`.
+              if q.is_done() || q.terminal_emitted() {
+                return;
+              }
+              if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
+                // `now` is this datagram's processing instant, and every effect it
+                // has is anchored to it — the cache entry inserted below expires
+                // from the same reading. A query whose `QuerySpec::with_timeout`
+                // window has shut as of `now` refuses the answer (see
+                // `Query::handle_event`), which is what keeps the result set from
+                // depending on whether this drain runs before or after the
+                // caller's timer pump.
+                q.handle_event(QueryEvent::Answer(r), now);
+              }
+            });
           }
         }
 
@@ -714,6 +699,7 @@ where
       && src.port() == crate::constants::MDNS_PORT
       && reader.header().answer_count() == 0
       && !reader.header().flags().is_truncated()
+      && !self.queries.is_empty()
     {
       for q in reader.questions() {
         // A QU (unicast-response) question is answered unicast to the asker, so
@@ -723,9 +709,11 @@ where
         if qmc.high_bit() || qmc.class() != ResourceClass::In {
           continue;
         }
-        for (_, query) in self.queries.iter_mut() {
+        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+        let stats = &self.stats;
+        self.queries.for_each_mut(|_, query| {
           if query.is_done() {
-            continue;
+            return;
           }
           // Same question: identical qtype + qclass and a case-insensitive
           // qname match (an ANY query is only a duplicate of another ANY).
@@ -739,10 +727,10 @@ where
             let _suppressed = query.note_duplicate_question(now);
             #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if suppressed {
-              self.stats.duplicate_questions_suppressed(1);
+              stats.duplicate_questions_suppressed(1);
             }
           }
-        }
+        });
       }
     }
 
@@ -750,31 +738,15 @@ where
     // service can tell a peer's retransmission from a second proposal by the
     // same peer; see `DatagramId`.
     self.datagram_seq = self.datagram_seq.wrapping_add(1);
-    Ok(RouteEvents {
+    Ok(RouteEvents::new(
+      self,
       src,
-      reader: Some(reader),
+      reader,
       now,
       is_response,
-      datagram: crate::event::DatagramId::new(self.datagram_seq),
-      proposal_service_cursor: None,
-      question_idx: 0,
-      service_cursor: 0,
-      answer_idx: 0,
-      authority_idx: 0,
-      pending_query: None,
-      answer_query_cursor: None,
-      answer_service_cursor: None,
-      answer_service_done: false,
-      authority_service_cursor: None,
-      additional_idx: 0,
-      additional_service_cursor: None,
-      additional_service_done: false,
-      additional_query_cursor: None,
-      relinquished_screen: None,
+      crate::event::DatagramId::new(self.datagram_seq),
       admits,
-      section: Section::Questions,
-      endpoint: self,
-    })
+    ))
   }
 
   /// Drain endpoint-level transmits. mDNS-side most transmits come from
@@ -817,7 +789,7 @@ where
       self
         .withdrawals
         .iter()
-        .map(|(_, w)| {
+        .filter_map(|(_, w)| {
           let [o4, o6] = w.owed;
           let [n4, n6] = w.next_at;
           let [f4, f6] = w.final_attempt;
@@ -826,7 +798,17 @@ where
             // fully paid): expose an immediate deadline so a deadline-driven
             // caller drains and releases the route without waiting for the
             // anti-pin ceiling.
-            return n4.min(n6).min(w.ceiling_at);
+            return Some(n4.min(n6).min(w.ceiling_at));
+          }
+          if w.offered != [false, false] {
+            // An offer for this item is currently awaiting
+            // `note_withdrawal_result`, so `poll_withdrawal_transmit` will not
+            // select it again until confirmed. Only expose `ceiling_at` when
+            // every owed family has already emitted its final attempt (so
+            // `drain_completed_withdrawals` can free the item at `ceiling_at`);
+            // otherwise wait for confirmation rather than returning a stale
+            // deadline that would busy-spin.
+            return ((o4 == 0 || f4) && (o6 == 0 || f6)).then_some(w.ceiling_at);
           }
           let mut earliest: Option<I> = None;
           for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
@@ -838,7 +820,7 @@ where
               });
             }
           }
-          earliest.unwrap_or(w.ceiling_at)
+          Some(earliest.unwrap_or(w.ceiling_at))
         })
         .min()
     }

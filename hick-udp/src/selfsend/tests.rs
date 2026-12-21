@@ -843,8 +843,10 @@ fn full_tracker(sent: ClockPair, aged_from: Option<StdInstant>) -> SelfSendTrack
           // Derived here as `record` derives it, so a fixture cannot seed a
           // class its own bytes disagree with. See `SendClass`.
           class: SendClass::of(&body),
+          is_goodbye: super::is_goodbye_candidate(&body),
           body,
           generation: 0,
+          superseded: false,
           sent,
           aged_from,
         }
@@ -1576,4 +1578,194 @@ fn a_datagram_larger_than_the_budget_is_refused_and_takes_nothing_with_it() {
     )),
     "and a refusal leaves the tracker exactly as it found it"
   );
+}
+
+/// Build a minimal valid DNS A response (`QR=1`, `ANCOUNT=1`) for `a.local.`
+/// with the given TTL and final IPv4 octet.
+fn dns_a_response(ttl: u32, last_octet: u8) -> Vec<u8> {
+  let mut msg = Vec::new();
+  msg.extend_from_slice(&[0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0]);
+  msg.extend_from_slice(&[1, b'a', 5, b'l', b'o', b'c', b'a', b'l', 0]);
+  msg.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+  msg.extend_from_slice(&0x8001u16.to_be_bytes()); // CLASS IN + cache-flush
+  msg.extend_from_slice(&ttl.to_be_bytes());
+  msg.extend_from_slice(&4u16.to_be_bytes());
+  msg.extend_from_slice(&[10, 0, 0, last_octet]);
+  msg
+}
+
+#[test]
+fn supersede_goodbyes_where_demotes_only_targeted_goodbye_credits_and_skips_positive_sends() {
+  let mut t = SelfSendTracker::new();
+  let sent = send_stamps();
+  let positive_a = dns_a_response(120, 1);
+  let positive_b = dns_a_response(120, 2);
+  let goodbye_xy = dns_a_response(0, 10);
+  let goodbye_y = dns_a_response(0, 20);
+
+  // When only positive-TTL announcements and questions exist, targeted
+  // invalidation bypasses in O(1) without calling the predicate at all.
+  t.record(Family::V4, &positive_a, sent);
+  t.record(Family::V4, &positive_b, sent);
+  t.record(Family::V4, QUERY_HTTP_PTR, sent);
+  t.seal_at(sent.mono);
+
+  let mut calls = 0usize;
+  t.supersede_goodbyes_where(Family::V4, |_| {
+    calls += 1;
+    true
+  });
+  assert_eq!(
+    calls, 0,
+    "positive announcements and queries must never be passed to supersede_goodbyes_where"
+  );
+
+  // Record goodbye_xy on both families and goodbye_y on IPv4 alongside the
+  // existing positive announcements, then claim positive_a first to verify
+  // goodbye slot indices stay aligned when an earlier entry is removed.
+  t.record(Family::V4, &goodbye_xy, sent);
+  t.record(Family::V6, &goodbye_xy, sent);
+  t.record(Family::V4, &goodbye_y, sent);
+  t.seal_at(sent.mono);
+
+  let g0 = Duration::from_millis(1);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, positive_a.as_slice(), sent.wall + g0),
+      claim(sent, g0)
+    ),
+    SelfSendMatch::Ordered
+  );
+
+  // Only the 2 IPv4 goodbye candidates are inspected (positive_b and
+  // QUERY_HTTP_PTR are never visited).
+  let mut visited = 0usize;
+  t.supersede_goodbyes_where(Family::V4, |body| {
+    visited += 1;
+    body == goodbye_xy.as_slice()
+  });
+  assert_eq!(
+    visited, 2,
+    "only the two IPv4 goodbye candidates should be visited"
+  );
+
+  // Re-running visits ONLY the 1 remaining unsuperseded IPv4 goodbye (goodbye_y).
+  let mut revisited = 0usize;
+  t.supersede_goodbyes_where(Family::V4, |_| {
+    revisited += 1;
+    false
+  });
+  assert_eq!(
+    revisited, 1,
+    "already-superseded goodbyes must be removed from the candidate index"
+  );
+
+  // Delayed copies of IPv4 goodbye_xy stay Superseded as a standing tombstone.
+  for round in 2..=4u64 {
+    let gap = Duration::from_millis(round);
+    assert_eq!(
+      t.claim_at(
+        &RxDatagram::from_stamp_for_test(Family::V4, goodbye_xy.as_slice(), sent.wall + gap),
+        claim(sent, gap)
+      ),
+      SelfSendMatch::Superseded,
+      "IPv4 goodbye_xy copy {round} must stay Superseded"
+    );
+  }
+
+  // IPv6 goodbye_xy was NOT targeted — stays take-once current.
+  let g5 = Duration::from_millis(5);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V6, goodbye_xy.as_slice(), sent.wall + g5),
+      claim(sent, g5)
+    ),
+    SelfSendMatch::Ordered
+  );
+  let g6 = Duration::from_millis(6);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V6, goodbye_xy.as_slice(), sent.wall + g6),
+      claim(sent, g6)
+    ),
+    SelfSendMatch::NoCredit
+  );
+
+  // IPv4 goodbye_y was NOT targeted — stays take-once current.
+  let g7 = Duration::from_millis(7);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_y.as_slice(), sent.wall + g7),
+      claim(sent, g7)
+    ),
+    SelfSendMatch::Ordered
+  );
+  let g8 = Duration::from_millis(8);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_y.as_slice(), sent.wall + g8),
+      claim(sent, g8)
+    ),
+    SelfSendMatch::NoCredit
+  );
+
+  // Now no IPv4 or IPv6 unsuperseded goodbyes remain -> O(1) zero calls.
+  let mut after_claims = 0usize;
+  t.supersede_goodbyes_where(Family::V4, |_| {
+    after_claims += 1;
+    true
+  });
+  t.supersede_goodbyes_where(Family::V6, |_| {
+    after_claims += 1;
+    true
+  });
+  assert_eq!(after_claims, 0);
+
+  // Questions and positive announcements stayed untouched and take-once current.
+  let g9 = Duration::from_millis(9);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, QUERY_HTTP_PTR, sent.wall + g9),
+      claim(sent, g9)
+    ),
+    SelfSendMatch::Ordered
+  );
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, positive_b.as_slice(), sent.wall + g9),
+      claim(sent, g9)
+    ),
+    SelfSendMatch::Ordered
+  );
+
+  // A newer current send of goodbye_xy still beats the older tombstone.
+  let later = ClockPair::new(
+    sent.wall + Duration::from_millis(10),
+    sent.mono + Duration::from_millis(10),
+  );
+  t.record(Family::V4, &goodbye_xy, later);
+  t.seal_at(later.mono);
+  let g11 = Duration::from_millis(11);
+  assert_eq!(
+    t.claim_at(
+      &RxDatagram::from_stamp_for_test(Family::V4, goodbye_xy.as_slice(), sent.wall + g11),
+      claim(sent, g11)
+    ),
+    SelfSendMatch::Ordered,
+    "newer current credit must take precedence over older targeted tombstone"
+  );
+  assert!(!t.has_goodbye_candidates(Family::V4));
+  assert!(!t.has_goodbye_candidates(Family::V6));
+
+  // Verify `has_goodbye_candidates` tracks per-family presence across record,
+  // targeted supersede, and global supersede (including unsealed credits).
+  t.record(Family::V4, &goodbye_xy, later);
+  t.record(Family::V6, &goodbye_xy, later);
+  assert!(t.has_goodbye_candidates(Family::V4));
+  assert!(t.has_goodbye_candidates(Family::V6));
+  t.supersede_goodbyes_where(Family::V4, |_| true);
+  assert!(!t.has_goodbye_candidates(Family::V4));
+  assert!(t.has_goodbye_candidates(Family::V6));
+  t.supersede();
+  assert!(!t.has_goodbye_candidates(Family::V6));
 }

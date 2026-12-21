@@ -5929,3 +5929,165 @@ fn a_legacy_query_from_an_ephemeral_port_is_never_offered_a_credit() {
      refused"
   );
 }
+
+/// Regression for #117: once a sibling confirms address X on host H, an earlier
+/// goodbye credit carrying `{H/X, H/Y}` must be demoted to a standing tombstone
+/// so TWO delayed copies of it do not clamp a cached `H/X` entry to 1 s under
+/// RFC 6762 §10.1, while a separate goodbye credit for `{H/Y}` alone remains
+/// current (take-once) and observable.
+#[test]
+fn sibling_confirm_invalidates_stale_goodbye_credit_for_two_delayed_copies() {
+  use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+  use mdns_proto::{
+    Name, ServiceRecords, ServiceSpec,
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  use crate::socket::RecvMeta;
+
+  let mut s = State::new(mdns_proto::EndpointConfig::default(), 1500, 9000);
+  s.local_subnets = vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24)];
+  s.bound_interface = 1;
+
+  let host = Name::try_from_str("shared-117.local.").unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let x = Ipv4Addr::new(192, 0, 2, 10);
+  let y = Ipv4Addr::new(192, 0, 2, 11);
+  let z = Ipv4Addr::new(192, 0, 2, 12);
+
+  let resp_hdr =
+    Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_a = |records: &[(Ipv4Addr, u32)]| {
+    let mut buf = vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut buf, resp_hdr).unwrap();
+    for &(ip, ttl) in records {
+      b.push_a_answer(&host, ttl, ip, false).unwrap();
+    }
+    let n = b.finish().unwrap();
+    buf.truncate(n);
+    buf
+  };
+
+  let peer_pos = encode_a(&[(x, 120), (y, 120)]);
+  let g_xy = encode_a(&[(x, 0), (y, 0)]);
+  let g_y = encode_a(&[(y, 0)]);
+
+  let meta_of = |len: usize| {
+    RecvMeta::new(
+      SocketAddr::from(([192, 0, 2, 99], 5353)),
+      IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+      Some(IpAddr::V4(hick_udp::constants::MDNS_IPV4_GROUP)),
+      1,
+      Some(255),
+      len,
+    )
+  };
+
+  // Seed passive cache with genuine peer records H/X and H/Y at TTL=120 s.
+  s.selfsend.seal();
+  #[cfg(debug_assertions)]
+  s.note_park_entry();
+  s.handle_datagram(
+    &meta_of(peer_pos.len()),
+    &RxDatagram::without_stamp(Family::V4, &peer_pos),
+  );
+  let base_expiry = s
+    .endpoint
+    .poll_timeout()
+    .expect("peer records must populate passive cache");
+  assert!(
+    base_expiry.saturating_duration_since(StdInstant::now()) > Duration::from_secs(60),
+    "precondition: peer H/X and H/Y start with 120 s TTL"
+  );
+
+  // Earlier withdrawing route sent g_xy ({X, Y}) and a separate g_y ({Y}) on IPv4.
+  let sent = ClockPair::now();
+  s.selfsend.record(Family::V4, &g_xy, sent);
+  s.selfsend.record(Family::V4, &g_y, sent);
+  s.selfsend.seal_at(sent.mono);
+  #[cfg(debug_assertions)]
+  s.note_park_entry();
+
+  // Sibling registers host H with {X, Z} and confirms publication on IPv4 via
+  // `State::note_service_transmit_outcome` (which drives `supersede_goodbyes_where`).
+  let mut recs = ServiceRecords::new(
+    stype,
+    Name::try_from_str("Sib._ipp._tcp.local.").unwrap(),
+    host,
+    631,
+    120,
+  );
+  recs.add_a(x);
+  recs.add_a(z);
+  let now = StdInstant::now();
+  let sib = s
+    .endpoint
+    .try_register_service(ServiceSpec::new(recs), now)
+    .unwrap();
+  let mut t = now;
+  let mut scratch = [0u8; 1500];
+  for _ in 0..32 {
+    s.endpoint.handle_service_timeout(sib, t).unwrap();
+    while let Ok(Some(_)) = s.endpoint.poll_service_transmit(sib, t, &mut scratch) {
+      let _ = s.note_service_transmit_outcome(
+        sib,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+    }
+    if s.endpoint.service(sib).unwrap().advertises_host() {
+      break;
+    }
+    t = s.endpoint.poll_service_timeout(sib).unwrap().max(t);
+  }
+  assert!(s.endpoint.service(sib).unwrap().advertises_host());
+
+  // Deliver TWO delayed copies of g_xy: both must match the standing tombstone
+  // (observation denied), so H/X is NOT clamped to 1 s.
+  for _ in 0..2 {
+    s.handle_datagram(
+      &meta_of(g_xy.len()),
+      &RxDatagram::without_stamp(Family::V4, &g_xy),
+    );
+  }
+  let after_g_xy_expiry = s
+    .endpoint
+    .poll_timeout()
+    .expect("cache entries must remain alive");
+  assert!(
+    after_g_xy_expiry.saturating_duration_since(StdInstant::now()) > Duration::from_secs(60),
+    "two delayed copies of superseded g_xy must NOT clamp cached H/X to 1 s"
+  );
+
+  // Deliver TWO copies of g_y ({Y} only): g_y was NOT invalidated, so copy #1
+  // consumes its take-once credit and copy #2 is observed as peer traffic,
+  // clamping H/Y to RFC 6762 §10.1's 1 s window.
+  s.handle_datagram(
+    &meta_of(g_y.len()),
+    &RxDatagram::without_stamp(Family::V4, &g_y),
+  );
+  assert!(
+    s.endpoint
+      .poll_timeout()
+      .unwrap()
+      .saturating_duration_since(StdInstant::now())
+      > Duration::from_secs(60),
+    "copy #1 of unaffected g_y consumes its take-once credit"
+  );
+  s.handle_datagram(
+    &meta_of(g_y.len()),
+    &RxDatagram::without_stamp(Family::V4, &g_y),
+  );
+  let after_g_y_expiry = s
+    .endpoint
+    .poll_timeout()
+    .expect("clamped H/Y stays in 1 s rescue window");
+  assert!(
+    after_g_y_expiry.saturating_duration_since(StdInstant::now()) <= Duration::from_secs(2),
+    "copy #2 of unaffected g_y must remain observable and clamp H/Y to 1 s"
+  );
+}

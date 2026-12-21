@@ -117,11 +117,19 @@ const RECENT_SEND_TTL: Duration = Duration::from_secs(5);
 /// set of bytes.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 enum SendClass {
-  /// The datagram asserts records — a response of any kind, or a query carrying
-  /// records outside the Answer section (the RFC 6762 §8.2 probe proposal). A
-  /// change in what this engine publishes can leave its echo asserting rdata no
-  /// live route holds, so its entry is supersedable.
+  /// The datagram asserts positive records — a positive response, or a query
+  /// carrying records outside the Answer section (the RFC 6762 §8.2 probe
+  /// proposal). A global publication change (`Multicaster::supersede`) can
+  /// leave its echo asserting rdata no live route holds, so its entry is
+  /// generation-supersedable.
   Assertion,
+  /// A valid RFC 6762 §10.1 TTL=0 goodbye response. Unrelated service
+  /// retirements (`Multicaster::supersede`) must NOT turn a goodbye credit
+  /// into a standing tombstone (which would mute a peer's subsequent goodbye
+  /// burst); instead it stays take-once per family until explicitly demoted by
+  /// [`Multicaster::supersede_goodbyes_where`] when a confirmed publication on
+  /// that family intersects its records.
+  Goodbye,
   /// The datagram asks and asserts nothing, so nothing this engine does to its
   /// own records can make its echo stale. Its entry stays take-once per family
   /// for its whole life.
@@ -129,37 +137,42 @@ enum SendClass {
 }
 
 impl SendClass {
-  /// Read the class off the datagram's own 12-byte DNS header.
-  ///
-  /// # What each section is weighed as
-  ///
-  /// * **QR set** — a response. Every record in it is an assertion of ours, in
-  ///   whichever section it sits;
-  /// * **AUTHORITY records in a query** — the RFC 6762 §8.2 probe proposal, and
-  ///   the whole reason the class cannot be the QR bit: a probe is a query by the
-  ///   header and asserts by its content;
-  /// * **ADDITIONAL records in a query** — no §7.x query shape puts publishable
-  ///   records there, so this is the unclassifiable case rather than a known one,
-  ///   and it takes the supersedable reading;
-  /// * **ANSWER records in a query** — §7.1 known answers, which are records read
-  ///   out of the CACHE. They are what peers publish, not what this engine
-  ///   publishes. (`mdns-proto` does not emit them today: a query datagram is the
-  ///   question alone.)
-  ///
-  /// A body too short to hold a header cannot be classified, so it takes the
-  /// reading that suppresses more. Nothing this engine sends is shorter than a
-  /// DNS header.
+  /// Read the class off the datagram's own DNS header and records.
   fn of(data: &[u8]) -> Self {
     // RFC 1035 §4.1.1: ID, flags, QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT — six
     // 16-bit big-endian fields. Destructured rather than indexed, so every octet
     // this rule reads is named here and a short body cannot index out of one.
-    let Some(&[_, _, flags_hi, _, _, _, _, _, ns_hi, ns_lo, ar_hi, ar_lo]) =
-      data.first_chunk::<12>()
+    let Some(
+      &[
+        _,
+        _,
+        flags_hi,
+        _,
+        _,
+        _,
+        an_hi,
+        an_lo,
+        ns_hi,
+        ns_lo,
+        ar_hi,
+        ar_lo,
+      ],
+    ) = data.first_chunk::<12>()
     else {
       return Self::Assertion;
     };
     // QR is the high bit of the first flags octet.
     if flags_hi & 0x80 != 0 {
+      if (an_hi | an_lo | ar_hi | ar_lo) != 0
+        && let Ok(reader) = mdns_proto::wire::MessageReader::try_parse(data)
+        && reader.answers().chain(reader.additional()).any(|r| {
+          r.ttl() == 0
+            && r.rtype() != mdns_proto::wire::ResourceType::Opt
+            && r.mdns_class().class() == mdns_proto::wire::ResourceClass::In
+        })
+      {
+        return Self::Goodbye;
+      }
       return Self::Assertion;
     }
     // Non-zero NSCOUNT or ARCOUNT, read without assembling either `u16`.
@@ -171,10 +184,14 @@ impl SendClass {
 }
 
 /// A recent multicast datagram we handed to the transport, kept (exact bytes +
-/// send time) for self-loopback detection.
+/// per-family pre-send instants) for self-loopback detection.
 struct SelfSend<I> {
   data: Vec<u8>,
-  at: I,
+  /// Per-family pre-send acceptance instant (`[0]` = v4, `[1]` = v6).
+  /// `Some(t)` iff that family accepted this datagram at `t`. Stored per family
+  /// alongside the shared payload so a pause between the two `try_send` calls
+  /// never ages the later family's credit from the earlier family's stamp.
+  at: [Option<I>; 2],
   /// Which generation of this engine's own records this datagram was sent
   /// under. See [`Multicaster::generation`].
   ///
@@ -184,6 +201,12 @@ struct SelfSend<I> {
   /// What this datagram asserts, and therefore whether a publication change can
   /// retire it. Derived from the bytes at record time; see [`SendClass`].
   class: SendClass,
+  /// Per-family targeted invalidation mask (`[0]` = v4, `[1]` = v6), set by
+  /// [`Multicaster::supersede_goodbyes_where`] when a sibling confirms
+  /// publication of records that an earlier TTL=0 goodbye on that family
+  /// attempted to withdraw, without advancing [`Multicaster::generation`]
+  /// globally.
+  superseded_on: [bool; 2],
   /// Which families (`[0]` = v4, `[1]` = v6) this datagram was actually TRANSMITTED
   /// on — every family whose socket ACCEPTED it — and IMMUTABLE for the entry's
   /// life.
@@ -238,6 +261,59 @@ struct SelfSend<I> {
   /// this sequence; the two stacks answer it the same way. See
   /// [`Multicaster::claim`].
   owed: [bool; 2],
+}
+
+impl<I: Instant> SelfSend<I> {
+  /// Returns `true` when `family_idx` was accepted and its credit is within
+  /// `RECENT_SEND_TTL` at `now` (requiring `now >= sent_at`, matching
+  /// [`Multicaster::claim`]).
+  fn is_fresh_for_claim(&self, family_idx: usize, now: I) -> bool {
+    self
+      .at
+      .get(family_idx)
+      .copied()
+      .flatten()
+      .is_some_and(|sent_at| {
+        now
+          .checked_duration_since(sent_at)
+          .is_some_and(|age| age <= RECENT_SEND_TTL)
+      })
+  }
+
+  /// Returns `true` when `family_idx` was accepted and has not yet aged
+  /// strictly past `RECENT_SEND_TTL` at `now` (treating a regressed clock
+  /// conservatively as still live).
+  fn is_live_for_family(&self, family_idx: usize, now: I) -> bool {
+    self
+      .at
+      .get(family_idx)
+      .copied()
+      .flatten()
+      .is_some_and(|sent_at| {
+        now
+          .checked_duration_since(sent_at)
+          .is_none_or(|age| age <= RECENT_SEND_TTL)
+      })
+  }
+
+  /// Returns `true` when every family still owed a loopback copy has aged
+  /// strictly past `RECENT_SEND_TTL` at `now`, so the whole entry can be
+  /// retired safely.
+  fn all_owed_expired(&self, now: I) -> bool {
+    !(0..2).any(|idx| {
+      self.sent_on.get(idx).copied().unwrap_or(false)
+        && self.owed.get(idx).copied().unwrap_or(false)
+        && self.is_live_for_family(idx, now)
+    })
+  }
+}
+
+fn latest_instant<I: Instant>(at: [Option<I>; 2]) -> Option<I> {
+  match at {
+    [Some(a), Some(b)] => Some(a.max(b)),
+    [Some(a), None] | [None, Some(a)] => Some(a),
+    [None, None] => None,
+  }
 }
 
 /// The address family a datagram was queued on or arrived on, and therefore the
@@ -803,12 +879,13 @@ fn family_order<I: Instant>(failing_since: &[Option<I>; 2]) -> [(usize, SocketAd
   if v6_first { [v6, v4] } else { [v4, v6] }
 }
 
-/// Record a sent datagram (exact bytes + time) for self-loopback detection,
-/// pruning expired entries then evicting oldest to fit the byte budget —
-/// preserving the freshest sends so a large simultaneous burst stays covered
-/// until its loopbacks arrive.
+/// Record a sent datagram (exact bytes + per-family pre-send instants) for
+/// self-loopback detection, pruning entries whose owed copies have all expired
+/// then evicting oldest to fit the byte budget — preserving the freshest sends
+/// so a large simultaneous burst stays covered until its loopbacks arrive.
 ///
-/// `accepted_by` names the families whose sockets took this datagram. It is
+/// `accepted_at` names the families whose sockets took this datagram and each
+/// accepted family's own pre-send instant. The boolean acceptance mask is
 /// recorded TWICE and read as two different facts for the rest of the entry's
 /// life: [`SelfSend::sent_on`] keeps it verbatim (which families a loopback copy
 /// could possibly arrive on, the precondition on every claim), while
@@ -819,18 +896,18 @@ fn family_order<I: Instant>(failing_since: &[Option<I>; 2]) -> [(usize, SocketAd
 fn record_into<I: Instant>(
   recent: &mut VecDeque<SelfSend<I>>,
   recent_bytes: &mut usize,
+  goodbye_slots: &mut [Vec<usize>; 2],
   data: &[u8],
   now: I,
   generation: u64,
-  accepted_by: [bool; 2],
+  accepted_at: [Option<I>; 2],
 ) {
+  let mut popped = 0usize;
   while let Some(front) = recent.front() {
-    if now
-      .checked_duration_since(front.at)
-      .is_some_and(|age| age > RECENT_SEND_TTL)
-    {
+    if front.all_owed_expired(now) {
       if let Some(old) = recent.pop_front() {
         *recent_bytes -= old.data.len();
+        popped = popped.saturating_add(1);
       }
     } else {
       break;
@@ -839,19 +916,50 @@ fn record_into<I: Instant>(
   while !recent.is_empty() && recent_bytes.saturating_add(data.len()) > RECENT_SEND_BYTES {
     if let Some(old) = recent.pop_front() {
       *recent_bytes -= old.data.len();
+      popped = popped.saturating_add(1);
     }
   }
+  if popped > 0 {
+    for slots in goodbye_slots.iter_mut() {
+      if slots.is_empty() {
+        continue;
+      }
+      slots.retain_mut(|idx| {
+        if *idx < popped {
+          false
+        } else {
+          *idx = idx.saturating_sub(popped);
+          true
+        }
+      });
+    }
+  }
+  let class = SendClass::of(data);
+  let pos = recent.len();
+  let [a4, a6] = accepted_at;
+  let sent_on = [a4.is_some(), a6.is_some()];
   *recent_bytes = recent_bytes.saturating_add(data.len());
   recent.push_back(SelfSend {
     // Classified from the bytes being stored, so the class and the body a claim
     // compares can never be two different datagrams. See `SendClass`.
-    class: SendClass::of(data),
+    class,
+    superseded_on: [false; 2],
     data: data.to_vec(),
-    at: now,
+    at: accepted_at,
     generation,
-    sent_on: accepted_by,
-    owed: accepted_by,
+    sent_on,
+    owed: sent_on,
   });
+  if class == SendClass::Goodbye {
+    let [acc4, acc6] = sent_on;
+    let [g4, g6] = goodbye_slots;
+    if acc4 {
+      g4.push(pos);
+    }
+    if acc6 {
+      g6.push(pos);
+    }
+  }
 }
 
 /// The multicast transmit path: a SYNCHRONOUS per-family fan-out that honors the
@@ -870,6 +978,11 @@ struct Multicaster<I> {
   recent: VecDeque<SelfSend<I>>,
   /// Total bytes buffered in `recent` (for the byte budget).
   recent_bytes: usize,
+  /// Indices into `recent` of currently-unsuperseded candidate TTL=0 goodbye
+  /// entries per family `[v4, v6]`, so [`Self::supersede_goodbyes_where`] runs
+  /// in `O(1)` when no goodbye candidate is outstanding and never reparses
+  /// positive announcements.
+  goodbye_slots: [Vec<usize>; 2],
   /// Which generation of this engine's own records new entries are recorded
   /// under. Advanced by [`Multicaster::supersede`] and nothing else.
   generation: u64,
@@ -881,6 +994,7 @@ impl<I: Instant> Multicaster<I> {
       failing_since: [None; 2],
       recent: VecDeque::new(),
       recent_bytes: 0,
+      goodbye_slots: [Vec::new(), Vec::new()],
       generation: 0,
     }
   }
@@ -945,11 +1059,10 @@ impl<I: Instant> Multicaster<I> {
     min_gap: Duration,
   ) -> Fanout<I> {
     let mut results = [FamilySend::Unsupported; 2];
-    let mut earliest_accepted: Option<I> = None;
-    // Which families this fan-out actually queued the datagram on, and therefore
-    // which loopback copies the entry recorded below is owed. See
-    // [`SelfSend::owed`].
-    let mut accepted_by = [false; 2];
+    // Per-family pre-send acceptance instants for the families whose sockets
+    // took this datagram. Each accepted family ages its own echo credit from
+    // its own pre-send reading.
+    let mut accepted_at = [None; 2];
     for (idx, group) in family_order(&self.failing_since) {
       // Read at this family's offer, and used for both halves of the pre-send
       // question: whether it has had its gap, and — should the socket take the
@@ -986,20 +1099,15 @@ impl<I: Instant> Multicaster<I> {
         // test permanent undeliverability.
         Err(SendError::TooLarge) => FamilySend::Failed,
       };
-      if let Some(at) = outcome.accepted_at() {
-        earliest_accepted = Some(earliest_accepted.map_or(at, |first| first.min(at)));
-        if let Some(slot) = accepted_by.get_mut(idx) {
-          *slot = true;
-        }
+      if let Some(at) = outcome.accepted_at()
+        && let Some(slot) = accepted_at.get_mut(idx)
+      {
+        *slot = Some(at);
       }
       results[idx] = outcome;
     }
-    // The self-send entry is stamped at the EARLIEST family's pre-send
-    // instant: one entry covers both families' loopbacks, and a stamp that
-    // outran a copy already echoed back would leave it unmatched and read as a
-    // conflicting peer.
-    if let Some(at) = earliest_accepted {
-      self.record(data, at, accepted_by);
+    if let Some(latest_at) = latest_instant(accepted_at) {
+      self.record_per_family(data, latest_at, accepted_at);
     }
     Fanout {
       v4: results[0],
@@ -1024,23 +1132,30 @@ impl<I: Instant> Multicaster<I> {
   /// core; every other outcome — a busy socket, and now a permanently-too-large
   /// datagram alike — KEEPS its debt and is re-armed, with the item's own anti-pin
   /// ceiling as the backstop. Maintains `failing_since` so the prioritisation
-  /// favours whichever family is behind. Not fingerprinted (a goodbye loopback is
-  /// harmless — it withdraws records already being withdrawn).
+  /// favours whichever family is behind. Accepted sends are recorded in
+  /// `self.recent` per accepted family so loopback echoes are recognised and
+  /// targeted [`Self::supersede_goodbyes_where`] invalidation can demote stale
+  /// goodbye credits if a live service later confirms an affected record.
   ///
   /// Returns a [`Fanout`] with the per-family outcome so the caller can derive
   /// EXACT stats: `packets_tx`/`bytes_tx` for `Sent`, `send_errors` for `Failed`,
   /// and nothing for `Unsupported`/`Busy`/`NotOwed`. The same outcome is restated
   /// as a [`FamilyAttempt`] pair for [`Endpoint::note_withdrawal_result`].
   ///
-  /// `now` is the pass instant, and stamps every acceptance. It precedes every
-  /// send this round makes, which is the required direction for an anchor —
-  /// unlike the normal fan-out there is no gate here (a goodbye burst is
-  /// deliberately ungated), so nothing in this path reads an instant back as an
-  /// egress measurement and the §10.1 resend schedule is re-armed from the
-  /// caller's own post-burst reading instead.
-  fn burst<T: UdpIo>(&mut self, io: &mut T, data: &[u8], debt: FamilyDebt, now: I) -> Fanout<I> {
+  /// `clock` is read immediately before each offered family's `try_send`, and
+  /// each accepted family stores its own pre-send timestamp alongside the
+  /// shared payload — matching [`Self::send_multicast`] so a pause between
+  /// family sends cannot prematurely expire the later family's echo credit.
+  fn burst<T: UdpIo, C: FnMut() -> I>(
+    &mut self,
+    io: &mut T,
+    data: &[u8],
+    debt: FamilyDebt,
+    clock: &mut C,
+  ) -> Fanout<I> {
     let owed = [debt.v4_owed(), debt.v6_owed()];
     let mut results = [FamilySend::NotOwed; 2];
+    let mut accepted_at = [None; 2];
     for (idx, group) in family_order(&self.failing_since) {
       if !owed.get(idx).copied().unwrap_or(false) {
         // This family has already retracted everything the item withdraws — no
@@ -1048,12 +1163,16 @@ impl<I: Instant> Multicaster<I> {
         // core's (already-zero) debt is left exactly as it is.
         continue;
       }
+      let offered_at = clock();
       let outcome = match io.try_send(data, group) {
         Ok(()) => {
           self.failing_since[idx] = None;
+          if let Some(slot) = accepted_at.get_mut(idx) {
+            *slot = Some(offered_at);
+          }
           FamilySend::Sent {
             bytes: data.len(),
-            at: now,
+            at: offered_at,
           }
         }
         // No socket for this family: write it off (no withdrawal possible, no
@@ -1066,11 +1185,14 @@ impl<I: Instant> Multicaster<I> {
         Err(SendError::TooLarge) => FamilySend::Failed,
         // Busy (transiently or persistently): keep the debt and retry next round.
         Err(SendError::Busy) => {
-          self.failing_since[idx].get_or_insert(now);
+          self.failing_since[idx].get_or_insert(offered_at);
           FamilySend::Busy
         }
       };
       results[idx] = outcome;
+    }
+    if let Some(latest_at) = latest_instant(accepted_at) {
+      self.record_per_family(data, latest_at, accepted_at);
     }
     Fanout {
       v4: results[0],
@@ -1190,10 +1312,7 @@ impl<I: Instant> Multicaster<I> {
       if s.data.as_slice() != data {
         continue;
       }
-      if !now
-        .checked_duration_since(s.at)
-        .is_some_and(|age| age <= RECENT_SEND_TTL)
-      {
+      if !s.is_fresh_for_claim(idx, now) {
         continue;
       }
       // BOTH tiers require it. A loopback copy comes back over the socket that
@@ -1212,7 +1331,13 @@ impl<I: Instant> Multicaster<I> {
       // made its echo stale, and the tombstone it would otherwise become would
       // suppress every byte-identical peer retransmission for the entry's whole
       // life. See `SendClass`.
-      if s.generation == self.generation || s.class == SendClass::Question {
+      let superseded_here = s.superseded_on.get(idx).copied().unwrap_or(false);
+      let is_current = match s.class {
+        SendClass::Question => true,
+        SendClass::Goodbye => !superseded_here,
+        SendClass::Assertion => s.generation == self.generation && !superseded_here,
+      };
+      if is_current {
         // The CURRENT tier is take-once, so only an entry that still owes this
         // family a loopback copy can answer for one.
         if owed_here {
@@ -1251,11 +1376,25 @@ impl<I: Instant> Multicaster<I> {
         // nothing on a receive path here may panic.
         if let Some(entry) = self.recent.get_mut(pos) {
           entry.owed[idx] = false;
-          if !entry.owed[0]
-            && !entry.owed[1]
-            && let Some(spent) = self.recent.remove(pos)
-          {
-            self.recent_bytes = self.recent_bytes.saturating_sub(spent.data.len());
+          if entry.all_owed_expired(now) {
+            if let Some(spent) = self.recent.remove(pos) {
+              self.recent_bytes = self.recent_bytes.saturating_sub(spent.data.len());
+              for slots in &mut self.goodbye_slots {
+                if slots.is_empty() {
+                  continue;
+                }
+                slots.retain_mut(|spos| match (*spos).cmp(&pos) {
+                  core::cmp::Ordering::Less => true,
+                  core::cmp::Ordering::Equal => false,
+                  core::cmp::Ordering::Greater => {
+                    *spos = spos.saturating_sub(1);
+                    true
+                  }
+                });
+              }
+            }
+          } else {
+            self.goodbye_slots[idx].retain(|&spos| spos != pos);
           }
         }
         SelfLog::Current
@@ -1268,19 +1407,26 @@ impl<I: Instant> Multicaster<I> {
     }
   }
 
-  /// Record a sent datagram for self-loopback detection (see [`record_into`]).
-  ///
-  /// `accepted_by` names the families whose sockets took it, and therefore the
-  /// loopback copies this entry may be spent on.
-  fn record(&mut self, data: &[u8], now: I, accepted_by: [bool; 2]) {
+  /// Record a sent datagram for self-loopback detection with independent
+  /// per-family pre-send acceptance timestamps (see [`record_into`]).
+  fn record_per_family(&mut self, data: &[u8], now: I, accepted_at: [Option<I>; 2]) {
     record_into(
       &mut self.recent,
       &mut self.recent_bytes,
+      &mut self.goodbye_slots,
       data,
       now,
       self.generation,
-      accepted_by,
+      accepted_at,
     );
+  }
+
+  /// Test helper: record a sent datagram stamped at `now` for every family in
+  /// `accepted_by`.
+  #[cfg(test)]
+  fn record(&mut self, data: &[u8], now: I, accepted_by: [bool; 2]) {
+    let [acc4, acc6] = accepted_by;
+    self.record_per_family(data, now, [acc4.then_some(now), acc6.then_some(now)]);
   }
 
   /// Declare that what this engine publishes has changed, so every entry already
@@ -1335,6 +1481,69 @@ impl<I: Instant> Multicaster<I> {
   /// direction. See `SelfSendTracker::supersede`, which states the same residual.
   fn supersede(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+    // Preserve `self.goodbye_slots` and take-once `SendClass::Goodbye` credits
+    // across unrelated service retirements; goodbye credits are demoted per
+    // family only via `supersede_goodbyes_where` when a confirmed publication
+    // intersects their records.
+  }
+
+  /// Returns `true` when at least one live, currently-unsuperseded candidate
+  /// TTL=0 goodbye entry exists on `family` at `now`, pruning any expired
+  /// goodbye indices on that family.
+  fn has_goodbye_candidates(&mut self, family: Family, now: I) -> bool {
+    let idx = family.index();
+    let slots = &mut self.goodbye_slots[idx];
+    if slots.is_empty() {
+      return false;
+    }
+    let recent = &self.recent;
+    slots.retain(|&pos| {
+      recent.get(pos).is_some_and(|s| {
+        s.class == SendClass::Goodbye
+          && s.sent_on.get(idx).copied().unwrap_or(false)
+          && s.owed.get(idx).copied().unwrap_or(false)
+          && !s.superseded_on.get(idx).copied().unwrap_or(false)
+          && s.is_live_for_family(idx, now)
+      })
+    });
+    !slots.is_empty()
+  }
+
+  /// Demote ONLY those outstanding, unsuperseded TTL=0 goodbye entries on
+  /// `family` for which `predicate(data)` returns `true` into standing
+  /// tombstones ([`SelfLog::Superseded`]), leaving unrelated entries, the other
+  /// family's unaffected copy, positive-TTL announcements, and all questions
+  /// untouched.
+  ///
+  /// Returns in `O(1)` without invoking `predicate` whenever no unsuperseded
+  /// goodbye candidate is outstanding on `family`.
+  fn supersede_goodbyes_where(&mut self, family: Family, mut predicate: impl FnMut(&[u8]) -> bool) {
+    let idx = family.index();
+    let slots = &mut self.goodbye_slots[idx];
+    if slots.is_empty() {
+      return;
+    }
+    let recent = &mut self.recent;
+    slots.retain(|&pos| {
+      let Some(s) = recent.get_mut(pos) else {
+        return false;
+      };
+      if s.class != SendClass::Goodbye
+        || !s.sent_on.get(idx).copied().unwrap_or(false)
+        || !s.owed.get(idx).copied().unwrap_or(false)
+        || s.superseded_on.get(idx).copied().unwrap_or(false)
+      {
+        return false;
+      }
+      if predicate(&s.data) {
+        if let Some(slot) = s.superseded_on.get_mut(idx) {
+          *slot = true;
+        }
+        false
+      } else {
+        true
+      }
+    });
   }
 }
 
@@ -1883,7 +2092,7 @@ where
       );
       // Split borrow: `tx` and `endpoint` are disjoint fields. Re-borrow `scratch`
       // immutably here (the `poll_withdrawal_transmit` borrow ended on return).
-      let fanout = self.tx.burst(io, &scratch[..len], debt, now);
+      let fanout = self.tx.burst(io, &scratch[..len], debt, &mut clock);
       #[cfg(feature = "stats")]
       {
         // packets_tx / bytes_tx: one per family that returned Sent.
@@ -1939,12 +2148,11 @@ where
       // egress measurement. The two are wrong in opposite directions and are not
       // interchangeable.
       //
-      // `burst` stamps each acceptance at the pass instant, which precedes every
-      // send this round made: an acceptance anchor can only understate how fresh
-      // a family's peers are, and can never fall after the confirm instant that
-      // must not precede it. A goodbye burst is ungated, so unlike the normal
-      // fan-out it reads no instant back as an egress measurement and needs no
-      // per-family stamp of its own.
+      // `burst` stamps each accepted offer from `clock()` immediately before
+      // its `try_send` and records the earliest accepted instant in `self.tx`
+      // (matching `send_multicast`), so a slow RX drain or earlier send burst
+      // before this withdrawal cannot expire the freshly accepted goodbye
+      // credit before its loopback arrives on the next pump.
       let (v4, v6) = fanout.into_attempts();
       let fanned_out_at = clock();
       self
@@ -1975,6 +2183,18 @@ where
         Some(slot) => slot.route_freed = true,
         None => {}
       }
+    }
+
+    // Release accepted pending goodbye metadata once a family's live goodbye
+    // credits have retired (claimed, superseded, or expired past
+    // `RECENT_SEND_TTL`), even after the last service exits and no future
+    // service transmit will run.
+    let clear_v4 = !self.tx.has_goodbye_candidates(Family::V4, now);
+    let clear_v6 = !self.tx.has_goodbye_candidates(Family::V6, now);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
     }
 
     let deadline = self.poll_deadline();
@@ -2336,9 +2556,49 @@ where
   ) -> TransmitConfirm {
     match origin {
       Origin::Service(handle) => {
-        self
-          .endpoint
-          .note_service_transmit_outcome(handle, fallback_at, v4, v6)
+        let check_v4 = match v4 {
+          FamilyAttempt::Accepted { at } => at.min(fallback_at),
+          _ => fallback_at,
+        };
+        let check_v6 = match v6 {
+          FamilyAttempt::Accepted { at } => at.min(fallback_at),
+          _ => fallback_at,
+        };
+        let has_v4_gb = self.tx.has_goodbye_candidates(Family::V4, check_v4);
+        let has_v6_gb = self.tx.has_goodbye_candidates(Family::V6, check_v6);
+        if !has_v4_gb || !has_v6_gb {
+          self
+            .endpoint
+            .clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
+        }
+        if has_v4_gb || has_v6_gb {
+          let (confirm, delta) =
+            self
+              .endpoint
+              .note_service_transmit_outcome_with_delta(handle, fallback_at, v4, v6);
+          if has_v4_gb && delta.has_v4() {
+            self
+              .tx
+              .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+          }
+          if has_v6_gb && delta.has_v6() {
+            self
+              .tx
+              .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+          }
+          let clear_v4 = has_v4_gb && !self.tx.has_goodbye_candidates(Family::V4, check_v4);
+          let clear_v6 = has_v6_gb && !self.tx.has_goodbye_candidates(Family::V6, check_v6);
+          if clear_v4 || clear_v6 {
+            self
+              .endpoint
+              .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+          }
+          confirm
+        } else {
+          self
+            .endpoint
+            .note_service_transmit_outcome(handle, fallback_at, v4, v6)
+        }
       }
       Origin::Query(handle) => {
         self

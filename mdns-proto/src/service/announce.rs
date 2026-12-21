@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[inline]
+const fn family_overlaps(a: [bool; 2], b: [bool; 2]) -> bool {
+  let [a4, a6] = a;
+  let [b4, b6] = b;
+  (a4 && b4) || (a6 && b6)
+}
+
 impl<I, TQ, EV> Service<I, TQ, EV>
 where
   I: Instant,
@@ -142,6 +149,35 @@ where
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
   ) -> TransmitConfirm {
+    self.note_transmit_outcome_inner(now, v4, v6, [false, false], None)
+  }
+
+  /// Like [`Self::note_transmit_outcome`], and additionally returns the
+  /// [`ExposureTransition`] of multicast records newly confirmed in-place with
+  /// zero allocations when nothing transitions. When `capture_emitted` overlaps
+  /// a confirmed multicast send's accepted families, the resolved token's
+  /// `EmittedRecords` is moved into `reconfirm_emitted` without cloning.
+  pub(crate) fn note_transmit_outcome_with_transition(
+    &mut self,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+    capture_emitted: [bool; 2],
+  ) -> (TransmitConfirm, ExposureTransition) {
+    let mut transition = ExposureTransition::default();
+    let confirm =
+      self.note_transmit_outcome_inner(now, v4, v6, capture_emitted, Some(&mut transition));
+    (confirm, transition)
+  }
+
+  fn note_transmit_outcome_inner(
+    &mut self,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+    capture_emitted: [bool; 2],
+    transition: Option<&mut ExposureTransition>,
+  ) -> TransmitConfirm {
     let kind = match self.awaiting_confirm.take() {
       Some(k) => k,
       None => return TransmitConfirm::NOTHING,
@@ -170,7 +206,7 @@ where
       delivery.any_delivered(),
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
-    self.settle_confirm(now, kind, delivery);
+    self.settle_confirm(now, kind, delivery, capture_emitted, transition);
     confirm
   }
 
@@ -196,7 +232,14 @@ where
   /// and the attempts are projected. Split out so the projection, the anchor fold
   /// and the retirement decision read as one block above the lifecycle arms they
   /// feed.
-  pub(super) fn settle_confirm(&mut self, now: I, kind: AwaitingConfirm, delivery: TransmitDelivery) {
+  pub(super) fn settle_confirm(
+    &mut self,
+    now: I,
+    kind: AwaitingConfirm,
+    delivery: TransmitDelivery,
+    capture_emitted: [bool; 2],
+    transition: Option<&mut ExposureTransition>,
+  ) {
     match kind {
       AwaitingConfirm::Probe => {
         // §8.1's conflict window opens at the FIRST probe packet that is sent,
@@ -314,17 +357,40 @@ where
         // invariant pair and happens BEFORE the all-delivered phase check below:
         // partial delivery owns what it exposed even though it advances nothing
         // — and owns it only where it exposed it.
-        self
-          .goodbye
-          // §8.3's unsolicited announcement is §6 multicast by construction.
-          .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        let on = delivery.delivered_on();
+        let [on4, on6] = on;
+        let [af4, af6] = &mut self.announced_families;
+        *af4 |= on4;
+        *af6 |= on6;
+        let claims = emitted.claims_instance_name();
+        match transition {
+          Some(out) => {
+            // §8.3's unsolicited announcement is §6 multicast by construction.
+            self.goodbye.record_emitted_with_transition(
+              &emitted,
+              on,
+              SendClass::Multicast,
+              self.records.subtype_names(),
+              out,
+            );
+            if family_overlaps(capture_emitted, on) {
+              out.reconfirm_emitted = Some((emitted, on, true));
+            }
+          }
+          None => {
+            self
+              .goodbye
+              // §8.3's unsolicited announcement is §6 multicast by construction.
+              .record_emitted(&emitted, on, SendClass::Multicast);
+          }
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
         // `generation_advertised`. (A full announcement always carries SRV and
         // TXT, so this is unconditional here in practice; it is written as the
         // shared predicate so the rule has one definition, not two.)
-        self.generation_advertised |= emitted.claims_instance_name();
+        self.generation_advertised |= claims;
         if matches!(advance, PhaseAdvance::Partial) {
           // §8.3 phase does NOT advance — some obligated family has not been told.
           // The re-arm is lossless: `announce_count` and the state are untouched,
@@ -423,9 +489,25 @@ where
               s.answers_suppressed_kas(kas_suppressed_count);
             }
           }
-          self
-            .goodbye
-            .record_emitted(&emitted, delivery.delivered_on(), class);
+          let on = delivery.delivered_on();
+          let claims = emitted.claims_instance_name();
+          match transition {
+            Some(out) => {
+              self.goodbye.record_emitted_with_transition(
+                &emitted,
+                on,
+                class,
+                self.records.subtype_names(),
+                out,
+              );
+              if matches!(class, SendClass::Multicast) && family_overlaps(capture_emitted, on) {
+                out.reconfirm_emitted = Some((emitted, on, true));
+              }
+            }
+            None => {
+              self.goodbye.record_emitted(&emitted, on, class);
+            }
+          }
           // …and this generation has claimed the name only if a record the
           // INSTANCE owns reached the wire. The two lines above and below are
           // deliberately different questions over the same report: goodbye
@@ -439,7 +521,7 @@ where
           // `is_preauthoritative`'s window with no instance-owned record anywhere
           // on the link, and the next winning `ProbeProposal` was then dropped
           // unadjudicated — a §8.2 loss silently not taken.
-          self.generation_advertised |= emitted.claims_instance_name();
+          self.generation_advertised |= claims;
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -506,9 +588,24 @@ where
           // probing has claimed nothing, and §9 puts it back through §8's
           // startup steps regardless.
           StaleRecords::SameName { emitted, class } => {
-            self
-              .goodbye
-              .record_emitted(&emitted, delivery.delivered_on(), class);
+            let on = delivery.delivered_on();
+            match transition {
+              Some(out) => {
+                self.goodbye.record_emitted_with_transition(
+                  &emitted,
+                  on,
+                  class,
+                  self.records.subtype_names(),
+                  out,
+                );
+                if matches!(class, SendClass::Multicast) && family_overlaps(capture_emitted, on) {
+                  out.reconfirm_emitted = Some((emitted, on, true));
+                }
+              }
+              None => {
+                self.goodbye.record_emitted(&emitted, on, class);
+              }
+            }
           }
           StaleRecords::OldName {
             records,
@@ -518,13 +615,7 @@ where
             // The host name is invariant across an instance rename, so the
             // addresses this datagram carried are cached under a name the service
             // still holds: they latch into the live goodbye as usual.
-            self
-              .goodbye
-              .record_host_emitted(&emitted, delivery.delivered_on(), class);
-            // The instance records are not. `self.records` names the NEW
-            // instance, so `withdrawal_snapshot` would encode them under a name
-            // that never carried them — they belong to the OLD name's detached
-            // §10.1 goodbye instead.
+            let on = delivery.delivered_on();
             let instance = respond::EmittedRecords::with_emitted_subtypes(
               emitted.ptr(),
               emitted.srv(),
@@ -536,6 +627,23 @@ where
               // travels with the instance half rather than with the addresses.
               emitted.nsec(),
             );
+            match transition {
+              Some(out) => {
+                self
+                  .goodbye
+                  .record_host_emitted_with_transition(&emitted, on, class, out);
+                if matches!(class, SendClass::Multicast) && family_overlaps(capture_emitted, on) {
+                  out.reconfirm_emitted = Some((emitted, on, false));
+                }
+              }
+              None => {
+                self.goodbye.record_host_emitted(&emitted, on, class);
+              }
+            }
+            // The instance records are not. `self.records` names the NEW
+            // instance, so `withdrawal_snapshot` would encode them under a name
+            // that never carried them — they belong to the OLD name's detached
+            // §10.1 goodbye instead.
             if instance.is_empty() {
               // §7.1 trimmed every instance record: the old name put nothing in
               // any peer cache, so it has nothing to withdraw.

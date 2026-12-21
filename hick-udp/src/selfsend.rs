@@ -971,6 +971,116 @@ impl SendClass {
   }
 }
 
+/// Skip one DNS wire domain name starting at `off`, returning the offset
+/// immediately after it, or `None` if malformed or truncated.
+fn skip_dns_name(body: &[u8], mut off: usize) -> Option<usize> {
+  loop {
+    let tag = *body.get(off)?;
+    if tag == 0 {
+      return off.checked_add(1);
+    }
+    match tag & 0xC0 {
+      0x00 => {
+        off = off.checked_add(1)?.checked_add(usize::from(tag))?;
+        if off > body.len() {
+          return None;
+        }
+      }
+      0xC0 => {
+        let next = off.checked_add(2)?;
+        return (next <= body.len()).then_some(next);
+      }
+      _ => return None,
+    }
+  }
+}
+
+/// Scan one DNS resource record starting at `off`, returning
+/// `(next_off, is_in_goodbye_rr)` where `is_in_goodbye_rr` is `true` iff the
+/// RR carries `TTL == 0`, class `IN` (ignoring the RFC 6762 §10.2 cache-flush
+/// bit), and is not an EDNS0 OPT pseudo-RR (`TYPE 41`).
+fn scan_dns_rr(body: &[u8], off: usize) -> Option<(usize, bool)> {
+  let hdr_off = skip_dns_name(body, off)?;
+  let hdr_end = hdr_off.checked_add(10)?;
+  let hdr = body.get(hdr_off..hdr_end)?;
+  let &[t0, t1, c0, c1, ttl0, ttl1, ttl2, ttl3, l0, l1] = hdr.first_chunk::<10>()?;
+  let rtype = u16::from_be_bytes([t0, t1]);
+  let rclass = u16::from_be_bytes([c0, c1]) & 0x7FFF;
+  let ttl = u32::from_be_bytes([ttl0, ttl1, ttl2, ttl3]);
+  let rdlen = usize::from(u16::from_be_bytes([l0, l1]));
+  let next_off = hdr_end.checked_add(rdlen)?;
+  if next_off > body.len() {
+    return None;
+  }
+  let is_goodbye = ttl == 0 && rclass == 1 && rtype != 41;
+  Some((next_off, is_goodbye))
+}
+
+/// Classify at record time whether `body` is a candidate TTL=0 goodbye response
+/// (`QR = 1` with at least one TTL=0 class-IN non-OPT record in its Answer or
+/// Additional section).
+///
+/// Queries (`QR = 0`), probes, short bodies, and well-formed positive-TTL
+/// responses return `false`, allowing
+/// [`SelfSendTracker::supersede_goodbyes_where`] to skip them in `O(1)`.
+/// Malformed `QR = 1` responses declaring Answer or Additional records fail
+/// conservatively to `true` so targeted invalidation never under-supersedes.
+fn is_goodbye_candidate(body: &[u8]) -> bool {
+  let Some(&[_, _, flags_hi, _, qd0, qd1, an0, an1, ns0, ns1, ar0, ar1]) = body.first_chunk::<12>()
+  else {
+    return false;
+  };
+  if flags_hi & 0x80 == 0 || (an0 | an1 | ar0 | ar1) == 0 {
+    return false;
+  }
+  let qdcount = u16::from_be_bytes([qd0, qd1]);
+  let ancount = u16::from_be_bytes([an0, an1]);
+  let nscount = u16::from_be_bytes([ns0, ns1]);
+  let arcount = u16::from_be_bytes([ar0, ar1]);
+
+  let mut off = 12usize;
+  for _ in 0..qdcount {
+    let Some(after_name) = skip_dns_name(body, off) else {
+      return true;
+    };
+    let Some(next_off) = after_name.checked_add(4) else {
+      return true;
+    };
+    if next_off > body.len() {
+      return true;
+    }
+    off = next_off;
+  }
+  for _ in 0..ancount {
+    let Some((next_off, is_gb)) = scan_dns_rr(body, off) else {
+      return true;
+    };
+    if is_gb {
+      return true;
+    }
+    off = next_off;
+  }
+  if arcount == 0 {
+    return false;
+  }
+  for _ in 0..nscount {
+    let Some((next_off, _)) = scan_dns_rr(body, off) else {
+      return true;
+    };
+    off = next_off;
+  }
+  for _ in 0..arcount {
+    let Some((next_off, is_gb)) = scan_dns_rr(body, off) else {
+      return true;
+    };
+    if is_gb {
+      return true;
+    }
+    off = next_off;
+  }
+  false
+}
+
 /// One recorded send, waiting for its multicast loopback copy.
 ///
 /// **Two clocks, two jobs, and they are not interchangeable.** Each stamp is
@@ -996,9 +1106,17 @@ struct Credit {
   /// [`Credit::class`] for the datagrams this field does not speak for.
   generation: u64,
   /// What this datagram asserts, and therefore whether [`Credit::generation`]
-  /// bears on it at all. Derived from the body at record time; see
-  /// [`SendClass`].
+  /// or [`Credit::superseded`] bears on it at all. Derived from the body at
+  /// record time; see [`SendClass`].
   class: SendClass,
+  /// Whether this credit's body is a candidate TTL=0 goodbye response
+  /// (classified once at record time by [`is_goodbye_candidate`]).
+  is_goodbye: bool,
+  /// Whether a targeted invalidation
+  /// ([`SelfSendTracker::supersede_goodbyes_where`]) demoted THIS specific
+  /// credit to a standing tombstone without advancing
+  /// [`SelfSendTracker::generation`] for unrelated entries.
+  superseded: bool,
   /// Both clocks, read **before** the `sendto`. Used for **ordering only**: an
   /// echo the kernel stamped at-or-after [`ClockPair::wall`] cannot be a peer
   /// datagram that predated our send.
@@ -1072,6 +1190,12 @@ pub struct SelfSendTracker {
   /// or removes one, so [`Self::admit`] can weigh [`MAX_SELF_SEND_BYTES`]
   /// without re-summing the whole vector at each send.
   bytes: usize,
+  /// Indices into [`Self::entries`] of currently-unsuperseded candidate TTL=0
+  /// goodbye credits per address family `[v4, v6]`. Maintained in lockstep with
+  /// every mutation of [`Self::entries`] and cleared on [`Self::supersede`] so
+  /// [`Self::supersede_goodbyes_where`] runs in `O(1)` whenever no goodbye
+  /// candidate is outstanding on that family and never reparses positive sends.
+  goodbye_slots: [Vec<usize>; 2],
   /// Which generation of this endpoint's own records new credits are recorded
   /// under. Advanced only by [`Self::supersede`].
   ///
@@ -1118,6 +1242,7 @@ impl SelfSendTracker {
     Self {
       entries: Vec::new(),
       bytes: 0,
+      goodbye_slots: [Vec::new(), Vec::new()],
       generation: 0,
       seal_generation: 0,
       #[cfg(any(test, feature = "test-support"))]
@@ -1232,6 +1357,60 @@ impl SelfSendTracker {
   /// whole type exists to avoid.
   pub fn supersede(&mut self) {
     self.generation = self.generation.wrapping_add(1);
+    let [g4, g6] = &mut self.goodbye_slots;
+    g4.clear();
+    g6.clear();
+  }
+
+  /// Returns `true` when at least one currently-unsuperseded candidate TTL=0
+  /// goodbye credit (sealed or unsealed) is resident on `family`.
+  #[inline]
+  #[must_use]
+  pub fn has_goodbye_candidates(&self, family: Family) -> bool {
+    let [ref g4, ref g6] = self.goodbye_slots;
+    match family {
+      Family::V4 => !g4.is_empty(),
+      Family::V6 => !g6.is_empty(),
+    }
+  }
+
+  /// Demote ONLY those currently-recorded, unsuperseded TTL=0 goodbye credits
+  /// on `family` for which `predicate(body)` returns `true` into standing
+  /// tombstones ([`SelfSendMatch::Superseded`]), leaving every other credit —
+  /// including unrelated goodbyes, the other family's credits, all positive-TTL
+  /// announcements, and all questions — untouched.
+  ///
+  /// Returns immediately in `O(1)` without invoking `predicate` whenever no
+  /// unsuperseded goodbye candidate is currently recorded on `family`.
+  pub fn supersede_goodbyes_where(
+    &mut self,
+    family: Family,
+    mut predicate: impl FnMut(&[u8]) -> bool,
+  ) {
+    let [g4, g6] = &mut self.goodbye_slots;
+    let slots = match family {
+      Family::V4 => g4,
+      Family::V6 => g6,
+    };
+    if slots.is_empty() {
+      return;
+    }
+    let entries = &mut self.entries;
+    let current_gen = self.generation;
+    slots.retain(|&idx| {
+      let Some(c) = entries.get_mut(idx) else {
+        return false;
+      };
+      if c.class == SendClass::Question || c.superseded || c.generation != current_gen {
+        return false;
+      }
+      if predicate(&c.body) {
+        c.superseded = true;
+        false
+      } else {
+        true
+      }
+    });
   }
 
   /// Record that we just sent `body` on `family`, submitted at `sent` — the
@@ -1341,17 +1520,28 @@ impl SelfSendTracker {
       self.reclaim_expired_sealed(sweep_clock());
     }
     if self.admit(body.len()) {
+      let is_goodbye = is_goodbye_candidate(body);
+      let idx = self.entries.len();
       self.bytes = self.bytes.saturating_add(body.len());
       self.entries.push(Credit {
         family,
         // Classified from the bytes being stored, so the class and the body a
         // claim compares can never be two different datagrams. See `SendClass`.
         class: SendClass::of(body),
+        is_goodbye,
+        superseded: false,
         body: body.to_vec(),
         generation: self.generation,
         sent,
         aged_from: None,
       });
+      if is_goodbye {
+        let [g4, g6] = &mut self.goodbye_slots;
+        match family {
+          Family::V4 => g4.push(idx),
+          Family::V6 => g6.push(idx),
+        }
+      }
     }
   }
 
@@ -1416,6 +1606,19 @@ impl SelfSendTracker {
     if reclaimable > 0 {
       self.entries.drain(..reclaimable);
       self.bytes = self.bytes.saturating_sub(freed);
+      for slots in &mut self.goodbye_slots {
+        if slots.is_empty() {
+          continue;
+        }
+        slots.retain_mut(|idx| {
+          if *idx < reclaimable {
+            false
+          } else {
+            *idx = idx.saturating_sub(reclaimable);
+            true
+          }
+        });
+      }
     }
     true
   }
@@ -1439,11 +1642,26 @@ impl SelfSendTracker {
   /// [`Self::record`] runs it only at [`MAX_SELF_SEND_ENTRIES`], where the
   /// alternative is refusing a live send's credit to keep corpses resident.
   fn reclaim_expired_sealed(&mut self, now: StdInstant) {
+    let [g4, g6] = &mut self.goodbye_slots;
+    let had_goodbyes = !g4.is_empty() || !g6.is_empty();
+    if had_goodbyes {
+      g4.clear();
+      g6.clear();
+    }
+    let current_gen = self.generation;
     let mut kept = 0usize;
+    let mut new_idx = 0usize;
     self.entries.retain(|c| {
       let live = still_live(now, c.aged_from);
       if live {
         kept = kept.saturating_add(c.body.len());
+        if had_goodbyes && c.is_goodbye && !c.superseded && c.generation == current_gen {
+          match c.family {
+            Family::V4 => g4.push(new_idx),
+            Family::V6 => g6.push(new_idx),
+          }
+        }
+        new_idx = new_idx.saturating_add(1);
       }
       live
     });
@@ -1798,7 +2016,7 @@ impl SelfSendTracker {
       // made its echo stale, and the tombstone it would otherwise become would
       // suppress every byte-identical peer retransmission for the credit's whole
       // life. See `SendClass`.
-      if c.generation == self.generation || c.class == SendClass::Question {
+      if c.class == SendClass::Question || (c.generation == self.generation && !c.superseded) {
         current = Some((pos, mode));
         break;
       }
@@ -1810,6 +2028,19 @@ impl SelfSendTracker {
       Some((pos, mode)) => {
         let taken = self.entries.remove(pos);
         self.bytes = self.bytes.saturating_sub(taken.body.len());
+        for slots in &mut self.goodbye_slots {
+          if slots.is_empty() {
+            continue;
+          }
+          slots.retain_mut(|idx| match (*idx).cmp(&pos) {
+            core::cmp::Ordering::Less => true,
+            core::cmp::Ordering::Equal => false,
+            core::cmp::Ordering::Greater => {
+              *idx = idx.saturating_sub(1);
+              true
+            }
+          });
+        }
         SelfSendMatch::from_mode(mode)
       }
       // The standing tombstone. Nothing is spent and nothing is removed.

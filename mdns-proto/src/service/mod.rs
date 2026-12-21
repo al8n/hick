@@ -143,7 +143,9 @@ cfg_heap! {
 cfg_heap! {
   pub(crate) use conflict::NamesInUse;
   use conflict::{PeerRdata, rename_with_suffix};
-  pub(crate) use withdraw::{RenameGoodbyeHandoff, WithdrawalSnapshot};
+  pub(crate) use withdraw::{
+    ExposureTransition, RenameGoodbyeHandoff, WithdrawalSnapshot,
+  };
   use withdraw::{GoodbyeOwnership, SendClass, any_family};
   #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   use withdraw::RecordExposure;
@@ -670,6 +672,10 @@ cfg_heap! {
   /// exposure latch: see [`Service::has_fully_announced`] for why the endpoint's
   /// reclaim-cancel needs the all-delivered fact and not the exposure one.
   fully_announced: bool,
+  /// Per-family (`[0]` = v4, `[1]` = v6) record of whether a complete §8.3
+  /// multicast announcement of the current instance name has been confirmed on
+  /// that family. Reset alongside [`Self::fully_announced`] on rename.
+  announced_families: [bool; 2],
   /// Consecutive `PartiallyDelivered` announcement confirms since the last phase
   /// advance — the exponent of the RFC §8.3 doubling ladder
   /// (`partial_announce_deadline`). A partial announcement puts a real datagram
@@ -931,6 +937,7 @@ where
       generation_advertised: false,
       goodbye: GoodbyeOwnership::default(),
       fully_announced: false,
+      announced_families: [false, false],
       partial_announce_streak: 0,
       partial_rounds: [FamilyPatience::default(); 2],
       last_delivered: [None, None],
@@ -1133,6 +1140,13 @@ where
     FullyAnnounced::new(self.handle, self.fully_announced)
   }
 
+  /// Per-family (`[v4, v6]`) completion mask of complete §8.3 multicast
+  /// announcements confirmed for the current instance name.
+  #[inline]
+  pub(crate) const fn announced_families(&self) -> [bool; 2] {
+    self.announced_families
+  }
+
   /// The host IPv4 addresses this service has actually ADVERTISED (confirmed-
   /// emitted), per address. This is the set a sibling truly owns in peer
   /// caches — NOT [`ServiceRecords::a_addrs_slice`], which is the configured set
@@ -1180,6 +1194,7 @@ where
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
   }
+
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
   /// This is the minimum of `lifecycle_deadline` and `response_deadline`
@@ -1493,6 +1508,7 @@ where
     // The NEW name has announced nothing, so it cannot yet supersede the old
     // name's in-flight goodbye — the reclaim-cancel gate must re-earn its `true`.
     self.fully_announced = false;
+    self.announced_families = [false, false];
     // A fresh name restarts the §8.3 announcement sequence at the bottom rung.
     self.partial_announce_streak = 0;
     // The NEW name has been announced to nobody, so no family is owed a refresh
@@ -2553,6 +2569,7 @@ where
             self.response_deadline = None;
             self.goodbye.reset_instance();
             self.fully_announced = false;
+            self.announced_families = [false, false];
             self.partial_announce_streak = 0;
             self.clear_response_cycle_state();
           }

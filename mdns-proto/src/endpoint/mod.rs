@@ -19,7 +19,6 @@ mod matching;
 pub(crate) use matching::*;
 mod route;
 pub use route::RouteEvents;
-pub(crate) use route::Section;
 mod query;
 mod receive;
 mod received;
@@ -27,6 +26,7 @@ pub use received::{Provenance, Received};
 mod relinquished;
 use relinquished::{Relinquished, RelinquishedIdentity};
 mod service;
+pub use service::PublicationDelta;
 mod withdrawal;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -68,6 +68,151 @@ cfg_heap! {
   /// pending sends, to prevent a stale withdrawing route from pinning the name
   /// slot indefinitely.
   const WITHDRAWAL_CEILING: core::time::Duration = core::time::Duration::from_secs(2);
+
+  /// Upper bound on concurrently tracked unconfirmed withdrawal transmit offers.
+  const MAX_IN_FLIGHT_GOODBYE_OFFERS: usize = 128;
+
+  /// Upper bound on aggregate identity bytes retained across all unresolved
+  /// withdrawal offers in [`Endpoint::in_flight_goodbye_offers`]. Exceeding
+  /// this budget spills offers into compact `(token, offered)` records in
+  /// [`Endpoint::evicted_in_flight_goodbye_offers`].
+  const MAX_IN_FLIGHT_GOODBYE_BYTES: usize = 8 * 1024;
+
+  /// Upper bound on compact evicted unresolved-offer tokens tracked until
+  /// delayed `note_withdrawal_result` outcomes resolve.
+  const MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS: usize = 1024;
+
+  /// Upper bound per transport family on accepted goodbye identities awaiting
+  /// reconfirmation by a live multicast transmission.
+  const MAX_PENDING_GOODBYE_IDENTITIES: usize = 256;
+
+  /// Upper bound per transport family on retained bytes in
+  /// [`Endpoint::pending_goodbye_reconfirm`] (16 KiB across both families,
+  /// matching bounded-memory send logs). Exceeding this cap evicts oldest
+  /// entries into the per-family overflow fallback rather than retaining
+  /// unbounded TXT/SRV payload clones.
+  const MAX_PENDING_GOODBYE_BYTES_PER_FAMILY: usize = 8 * 1024;
+
+  /// Steady-state capacity floor retained for [`Endpoint::route_query_scratch`]
+  /// before shrinking after a transient burst of matching queries.
+  const ROUTE_QUERY_SCRATCH_CAP: usize = 64;
+
+  /// One concrete TTL=0 goodbye record identity accepted on a transport family
+  /// that may still sit in a driver's self-send tracker until a live service
+  /// reconfirms the identical record via multicast on that same family.
+  #[derive(Clone, Debug, Eq, PartialEq)]
+  pub(crate) enum PendingGoodbyeIdentity {
+    HostA {
+      host: Name,
+      addr: Ipv4Addr,
+    },
+    HostAaaa {
+      host: Name,
+      addr: Ipv6Addr,
+    },
+    InstancePtr {
+      service_type: Name,
+      instance: Name,
+    },
+    SubtypePtr {
+      subtype: Name,
+      instance: Name,
+    },
+    InstanceSrv {
+      instance: Name,
+      rdata: std::vec::Vec<u8>,
+    },
+    InstanceTxt {
+      instance: Name,
+      rdata: std::vec::Vec<u8>,
+    },
+  }
+
+  impl PendingGoodbyeIdentity {
+    /// Approximate heap bytes retained by this identity (names + canonical rdata).
+    pub(crate) fn approx_bytes(&self) -> usize {
+      match self {
+        Self::HostA { host, .. } => host.as_str().len().saturating_add(4),
+        Self::HostAaaa { host, .. } => host.as_str().len().saturating_add(16),
+        Self::InstancePtr {
+          service_type,
+          instance,
+        } => service_type
+          .as_str()
+          .len()
+          .saturating_add(instance.as_str().len()),
+        Self::SubtypePtr { subtype, instance } => subtype
+          .as_str()
+          .len()
+          .saturating_add(instance.as_str().len()),
+        Self::InstanceSrv { instance, rdata } | Self::InstanceTxt { instance, rdata } => {
+          instance.as_str().len().saturating_add(rdata.len())
+        }
+      }
+    }
+
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+      match (self, other) {
+        (Self::HostA { host: a, addr: ip1 }, Self::HostA { host: b, addr: ip2 }) => {
+          ip1 == ip2 && a.same_owner(b)
+        }
+        (Self::HostAaaa { host: a, addr: ip1 }, Self::HostAaaa { host: b, addr: ip2 }) => {
+          ip1 == ip2 && a.same_owner(b)
+        }
+        (
+          Self::InstancePtr {
+            service_type: s1,
+            instance: i1,
+          },
+          Self::InstancePtr {
+            service_type: s2,
+            instance: i2,
+          },
+        ) => s1.same_owner(s2) && i1.same_owner(i2),
+        (
+          Self::SubtypePtr {
+            subtype: s1,
+            instance: i1,
+          },
+          Self::SubtypePtr {
+            subtype: s2,
+            instance: i2,
+          },
+        ) => s1.same_owner(s2) && i1.same_owner(i2),
+        (
+          Self::InstanceSrv {
+            instance: i1,
+            rdata: r1,
+          },
+          Self::InstanceSrv {
+            instance: i2,
+            rdata: r2,
+          },
+        )
+        | (
+          Self::InstanceTxt {
+            instance: i1,
+            rdata: r1,
+          },
+          Self::InstanceTxt {
+            instance: i2,
+            rdata: r2,
+          },
+        ) => i1.same_owner(i2) && r1 == r2,
+        _ => false,
+      }
+    }
+  }
+
+  /// Concrete identities encoded by the most recent `poll_withdrawal_transmit`
+  /// for a [`WithdrawalToken`], stored outside `Endpoint::withdrawals` so they
+  /// survive reclamation or removal until `note_withdrawal_result` resolves
+  /// which offered families actually accepted the send.
+  pub(crate) struct PendingGoodbyeOffer {
+    pub(crate) offered: [bool; 2],
+    pub(crate) identities: std::vec::Vec<PendingGoodbyeIdentity>,
+    pub(crate) approx_bytes: usize,
+  }
 }
 
 cfg_heap! {
@@ -480,6 +625,14 @@ pub struct ServiceRoute<I, TQ, EvS> {
   /// registration.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   advertised_aaaa: [std::vec::Vec<Ipv6Addr>; 2],
+  /// Datagram id for which [`Self::probe_cache`] holds cached RFC 6762 §8.1
+  /// `is_probe_for` results under `Answering::DefenceOnly`.
+  probe_cache_datagram: Option<crate::event::DatagramId>,
+  /// Cached `is_probe_for` answers for `[self.name(), self.host()]` within
+  /// [`Self::probe_cache_datagram`], bounding Authority-section scans to at
+  /// most once per owned unique name per datagram even when a query repeats
+  /// questions.
+  probe_cache: [Option<bool>; 2],
   /// `true` once [`Endpoint::begin_withdrawal`] has been called for this
   /// service.  The route is kept alive (name guard) until the goodbye sequence
   /// completes, so this is what tells a live service from one being torn down.
@@ -755,6 +908,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// when a fresh allocation per tick is least welcome.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   rename_scratch: std::vec::Vec<Name>,
+  /// Reusable per-record scratch holding matching [`QueryHandle`]s during
+  /// [`RouteEvents`] query fan-out so iteration runs in linear `O(N)` time
+  /// without retaining a `Pool::Iter<'e>` (preserving `RouteEvents` covariance
+  /// and borrow-drop behavior over `'e`).
+  route_query_scratch: std::vec::Vec<QueryHandle>,
   /// Per-packet `(name, rtype, rclass)` cache-flush dedup tracker with `O(1)`
   /// hash-bucketed lookup, steady-state capacity reuse, and bounded post-packet
   /// retention caps.
@@ -774,6 +932,46 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// (or nothing, once that item drained) — there is no ABA on the poll/note key.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   next_withdrawal_token: u64,
+  /// Outstanding encoded goodbye offers awaiting [`Self::note_withdrawal_result`].
+  /// Retained independently of `withdrawals` so a pipelined send whose item was
+  /// reclaimed or drained before its send outcome is reported still promotes
+  /// accepted identities into [`Self::pending_goodbye_reconfirm`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  in_flight_goodbye_offers: std::vec::Vec<(WithdrawalToken, PendingGoodbyeOffer)>,
+  /// Aggregate approximate payload bytes retained across
+  /// [`Self::in_flight_goodbye_offers`], bounded by
+  /// [`MAX_IN_FLIGHT_GOODBYE_BYTES`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  in_flight_goodbye_bytes: usize,
+  /// Compact `(token, offered)` records for unresolved offers evicted past
+  /// [`MAX_IN_FLIGHT_GOODBYE_OFFERS`]. Tracked separately from
+  /// [`Self::pending_goodbye_overflow`] so clearing an empty driver tracker
+  /// cannot discard protection for still-unresolved offers; resolved into
+  /// [`Self::pending_goodbye_overflow`] when `note_withdrawal_result` reports
+  /// acceptance.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  evicted_in_flight_goodbye_offers: std::vec::Vec<(WithdrawalToken, [bool; 2])>,
+  /// Conservative per-family fallback `[v4, v6]` armed only if unresolved
+  /// offers also exceed [`MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  sticky_in_flight_goodbye_overflow: [bool; 2],
+  /// Concrete TTL=0 goodbye identities accepted on `[v4, v6]` that have not yet
+  /// been reconfirmed by a subsequent live multicast transmit on that family.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeIdentity>; 2],
+  /// Retained approximate payload bytes in [`Self::pending_goodbye_reconfirm`]
+  /// per family `[v4, v6]`, bounded by [`MAX_PENDING_GOODBYE_BYTES_PER_FAMILY`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pending_goodbye_bytes: [usize; 2],
+  /// Per-family overflow flag `[v4, v6]` armed when
+  /// [`Self::pending_goodbye_reconfirm`] evicts an entry by count or byte cap
+  /// or when an evicted unresolved offer reports acceptance. While `true`,
+  /// confirmed multicast transmits on that family include their actual emitted
+  /// records in [`PublicationDelta`] until the driver reports that family's
+  /// live goodbye credits have retired via
+  /// [`Self::clear_pending_goodbye_reconfirm`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  pending_goodbye_overflow: [bool; 2],
   /// Record sets this endpoint recently ASSERTED AND RELINQUISHED, screened
   /// against every conflict candidate before it reaches a service so our own
   /// past cannot retire our own present. See the [`relinquished`] module for the
@@ -848,11 +1046,26 @@ where
       dispatched: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       rename_scratch: std::vec::Vec::new(),
+      route_query_scratch: std::vec::Vec::new(),
       flushed: receive::FlushTracker::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       withdrawals: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       next_withdrawal_token: 0,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      in_flight_goodbye_offers: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      in_flight_goodbye_bytes: 0,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      evicted_in_flight_goodbye_offers: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      sticky_in_flight_goodbye_overflow: [false, false],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      pending_goodbye_reconfirm: [std::vec::Vec::new(), std::vec::Vec::new()],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      pending_goodbye_bytes: [0, 0],
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      pending_goodbye_overflow: [false, false],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

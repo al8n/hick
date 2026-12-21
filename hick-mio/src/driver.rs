@@ -530,6 +530,7 @@ impl Mdns {
     // from nothing earlier or later — so it is read inside the seal, after the
     // sweep that precedes it, rather than handed in from here.
     self.selfsend.seal();
+    self.sync_goodbye_reconfirm();
     let folded_at = self.drain_recv();
     self.sweep();
     // THE TICK'S PROTOCOL INSTANT, raised to whatever stage 1 already folded.
@@ -579,7 +580,23 @@ impl Mdns {
     self.advance_lookups();
     self.compact_events();
     self.drain_withdrawals();
+    // Re-sync after `drain_recv` / `drain_withdrawals` so an idle endpoint
+    // releases pending goodbye metadata immediately when `drain_recv` consumes
+    // a family's last live goodbye credit.
+    self.sync_goodbye_reconfirm();
     self.sockets.end_tick().map_err(TickError::from)
+  }
+
+  /// Clear endpoint pending goodbye metadata for any transport family whose
+  /// self-send tracker holds no live unsuperseded TTL=0 goodbye credits.
+  fn sync_goodbye_reconfirm(&mut self) {
+    let clear_v4 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V4);
+    let clear_v6 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V6);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+    }
   }
 
   /// Stage 1: ingest up to [`RECV_BUDGET`] datagrams.
@@ -1205,7 +1222,37 @@ impl Mdns {
             if let Some(ctx) = services.get_mut(&handle) {
               ctx.wire_gate = gate;
             }
-            let confirm = endpoint.note_service_transmit_outcome(handle, StdInstant::now(), v4, v6);
+            let has_v4_gb = selfsend.has_goodbye_candidates(hick_udp::Family::V4);
+            let has_v6_gb = selfsend.has_goodbye_candidates(hick_udp::Family::V6);
+            if !has_v4_gb || !has_v6_gb {
+              endpoint.clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
+            }
+            let confirm = if has_v4_gb || has_v6_gb {
+              let (confirm, delta) = endpoint.note_service_transmit_outcome_with_delta(
+                handle,
+                StdInstant::now(),
+                v4,
+                v6,
+              );
+              if has_v4_gb && delta.has_v4() {
+                selfsend.supersede_goodbyes_where(hick_udp::Family::V4, |body| {
+                  delta.invalidates_goodbye_v4(body)
+                });
+              }
+              if has_v6_gb && delta.has_v6() {
+                selfsend.supersede_goodbyes_where(hick_udp::Family::V6, |body| {
+                  delta.invalidates_goodbye_v6(body)
+                });
+              }
+              let clear_v4 = has_v4_gb && !selfsend.has_goodbye_candidates(hick_udp::Family::V4);
+              let clear_v6 = has_v6_gb && !selfsend.has_goodbye_candidates(hick_udp::Family::V6);
+              if clear_v4 || clear_v6 {
+                endpoint.clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+              }
+              confirm
+            } else {
+              endpoint.note_service_transmit_outcome(handle, StdInstant::now(), v4, v6)
+            };
             spent = spent.saturating_add(datagram_cost(summary.sent));
             // The core weighed the refusals against this datagram's obligation
             // and says the producer cannot make progress: a probe or an §8.3

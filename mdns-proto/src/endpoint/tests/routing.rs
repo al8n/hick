@@ -3566,3 +3566,802 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
   assert_eq!(ep.collected_answers(q4).count(), 2);
 }
 
+#[test]
+fn many_questions_and_many_services_route_in_single_linear_pass() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  // Scale down under Miri to stay comfortably within the Miri CI budget while
+  // exercising a large multi-thousand-question datagram and hundreds of routes
+  // on native test runs.
+  #[cfg(miri)]
+  const QUESTIONS: usize = 64;
+  #[cfg(not(miri))]
+  const QUESTIONS: usize = 2048;
+
+  #[cfg(miri)]
+  const SERVICES: usize = 16;
+  #[cfg(not(miri))]
+  const SERVICES: usize = 256;
+
+  let mut ep = build_endpoint();
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.90:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("fleet.local.").unwrap();
+  let mut handles = std::vec::Vec::with_capacity(SERVICES);
+  for i in 0..SERVICES {
+    let inst = Name::try_from_str(&std::format!("Printer{i}._ipp._tcp.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+    handles.push(ep.try_register_service(ServiceSpec::new(recs), now).unwrap());
+  }
+
+  // (1) Multi-thousand-question datagram (compressed pointer repeats): one
+  // matching PTR question plus (QUESTIONS - 1) unrelated questions so the
+  // question iterator must advance across all Q entries without O(Q^2) replay.
+  let mut qbuf = std::vec![0u8; QUESTIONS * 8 + 128];
+  let q_len = {
+    let unrelated = Name::try_from_str("_other._udp.local.").unwrap();
+    let hdr = Header::new().with_flags(Flags::new());
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, hdr).unwrap();
+    for _ in 0..(QUESTIONS - 1) {
+      b.push_question(&unrelated, ResourceType::Ptr, ResourceClass::In, false)
+        .unwrap();
+    }
+    b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let q_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::Question)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(q_targets, handles);
+
+  // (2) Multi-service AuthorityProposals + Authority host conflict fan-out
+  // across all SERVICES routes without quadratic restarts.
+  let mut pbuf = std::vec![0u8; 4096];
+  let p_len = {
+    let hdr = Header::new().with_flags(Flags::new());
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pbuf, hdr).unwrap();
+    let probe_inst = Name::try_from_str("Printer0._ipp._tcp.local.").unwrap();
+    let other_host = Name::try_from_str("rival.local.").unwrap();
+    b.push_question(&probe_inst, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    b.push_srv_authority(&probe_inst, 120, 0, 0, 631, &other_host)
+      .unwrap();
+    b.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 200))
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &pbuf[..p_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let proposal_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::ProbeProposal)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(proposal_targets, std::vec![handles[0]]);
+  let auth_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(auth_hc_targets, handles);
+}
+
+#[test]
+fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  #[cfg(miri)]
+  const QUERIES: usize = 16;
+  #[cfg(not(miri))]
+  const QUERIES: usize = 128;
+
+  #[cfg(miri)]
+  const ANSWERS: usize = 8;
+  #[cfg(not(miri))]
+  const ANSWERS: usize = 64;
+
+  let mut ep = build_endpoint();
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.91:5353".parse().unwrap();
+  let host = Name::try_from_str("many-q.local.").unwrap();
+
+  let mut qhandles = std::vec::Vec::with_capacity(QUERIES);
+  for _ in 0..QUERIES {
+    qhandles.push(
+      ep.try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+        .unwrap(),
+    );
+  }
+  // Remove a few middle queries to exercise sparse slab holes during fan-out.
+  if qhandles.len() >= 4 {
+    let removed = qhandles.remove(1);
+    ep.cancel_query(removed).unwrap();
+  }
+
+  let mut rbuf = std::vec![0u8; ANSWERS * 32 + 128];
+  let r_len = {
+    let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut rbuf, hdr).unwrap();
+    for i in 0..ANSWERS {
+      let octet = u8::try_from(i + 1).unwrap();
+      b.push_a_answer(&host, 120, Ipv4Addr::new(198, 51, 100, octet), false)
+        .unwrap();
+    }
+    b.finish().unwrap()
+  };
+
+  let mut seen_per_record = 0usize;
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    match ev.unwrap() {
+      RouteEvent::ToQuery(_) => seen_per_record += 1,
+      RouteEvent::CacheUpdated => {}
+    }
+  }
+  assert_eq!(seen_per_record, ANSWERS * qhandles.len());
+
+  // Also fan out multiple Additional-section A records across all queries.
+  const ADDITIONALS: usize = 4;
+  let mut abuf = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, u8::try_from(ADDITIONALS).unwrap()];
+  for i in 0..ADDITIONALS {
+    let octet = u8::try_from(200 + i).unwrap();
+    abuf.extend_from_slice(b"\x06many-q\x05local\x00");
+    abuf.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 198, 51, 100, octet]);
+  }
+  let mut add_seen = 0usize;
+  for ev in ep
+    .handle(now, Received::new(peer, &abuf, Provenance::NotFromUs))
+    .unwrap()
+  {
+    match ev.unwrap() {
+      RouteEvent::ToQuery(_) => add_seen += 1,
+      RouteEvent::CacheUpdated => {}
+    }
+  }
+  assert_eq!(add_seen, ADDITIONALS * qhandles.len());
+}
+
+#[test]
+fn external_counting_pools_route_services_and_queries_in_linear_passes() {
+  use core::cell::Cell;
+
+  use rand::SeedableRng;
+
+  use crate::{
+    ArrayPool, Pool,
+    config::QuerySpec,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  /// Counting iterator wrapper that increments `next_calls` on every step so we
+  /// can prove strictly `O(Q)` visits across all queries per matched record.
+  struct CountingIter<'a, I> {
+    inner: I,
+    next_calls: &'a Cell<usize>,
+  }
+
+  impl<I: Iterator> Iterator for CountingIter<'_, I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+      self.next_calls.set(self.next_calls.get() + 1);
+      self.inner.next()
+    }
+  }
+
+  /// External `Pool` wrapper backed by `ArrayPool` (so `preserves_insertion_order`
+  /// is `true` and removing slot 0 leaves `head = 1`), deliberately inheriting
+  /// the default `Pool::for_each_mut` to prove live services are never skipped
+  /// and queries never restart iteration quadratically.
+  struct ExternalFifoPool<V, const N: usize> {
+    inner: ArrayPool<V, N>,
+    iter_calls: Cell<usize>,
+    iter_next_calls: Cell<usize>,
+    iter_mut_calls: Cell<usize>,
+  }
+
+  impl<V, const N: usize> Pool<V> for ExternalFifoPool<V, N> {
+    type Error = crate::ArrayPoolFull;
+    type Iter<'a>
+      = CountingIter<'a, crate::pool::ArrayPoolIter<'a, V>>
+    where
+      Self: 'a,
+      V: 'a;
+    type IterMut<'a>
+      = crate::pool::ArrayPoolIterMut<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: ArrayPool::new(),
+        iter_calls: Cell::new(0),
+        iter_next_calls: Cell::new(0),
+        iter_mut_calls: Cell::new(0),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: ArrayPool::with_capacity(capacity)?,
+        iter_calls: Cell::new(0),
+        iter_next_calls: Cell::new(0),
+        iter_mut_calls: Cell::new(0),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      self.inner.vacant_key()
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&V> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+      self.inner.insert(value)
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<V> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.iter_calls.set(self.iter_calls.get() + 1);
+      CountingIter {
+        inner: self.inner.iter(),
+        next_calls: &self.iter_next_calls,
+      }
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.iter_mut_calls.set(self.iter_mut_calls.get() + 1);
+      self.inner.iter_mut()
+    }
+
+    fn preserves_insertion_order(&self) -> bool {
+      self.inner.preserves_insertion_order()
+    }
+  }
+
+  struct ExternalPools;
+
+  impl EndpointPools<StdInstant> for ExternalPools {
+    type Cache = slab::Slab<crate::cache::CacheEntry<StdInstant>>;
+    type Answers = slab::Slab<crate::query::CollectedAnswer>;
+    type QueryUpdates = slab::Slab<crate::event::QueryUpdate>;
+    type Transmits = slab::Slab<crate::transmit::Transmit>;
+    type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
+    type Services =
+      ExternalFifoPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>, 32>;
+    type Queries =
+      ExternalFifoPool<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>, 32>;
+    type EndpointEvents = slab::Slab<EndpointEventEntry>;
+  }
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, ExternalPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(606));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.92:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("ext-pool.local.").unwrap();
+
+  // Register two services and force-remove slot 0 so `ArrayPool` has head=1, len=1:
+  // the remaining live service MUST still receive questions and conflicts.
+  let inst0 = Name::try_from_str("Ext0._ipp._tcp.local.").unwrap();
+  let inst1 = Name::try_from_str("Ext1._ipp._tcp.local.").unwrap();
+  let mut recs0 = ServiceRecords::new(stype.clone(), inst0, host.clone(), 631, 120);
+  recs0.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let h0 = ep
+    .try_register_service(ServiceSpec::new(recs0), now)
+    .unwrap();
+  let mut recs1 = ServiceRecords::new(stype.clone(), inst1.clone(), host.clone(), 632, 120);
+  recs1.add_a(Ipv4Addr::new(192, 0, 2, 50));
+  let h1 = ep
+    .try_register_service(ServiceSpec::new(recs1), now)
+    .unwrap();
+  assert!(ep.force_remove_service(h0, now));
+
+  // Register 20 queries: 18 unmatched + 2 matching `other-target.local.` A.
+  let target_q = Name::try_from_str("other-target.local.").unwrap();
+  for i in 0..18 {
+    let qname = Name::try_from_str(&std::format!("unmatched-{i}.local.")).unwrap();
+    ep.try_start_query(QuerySpec::new(qname, ResourceType::A), now)
+      .unwrap();
+  }
+  let q_match_a = ep
+    .try_start_query(QuerySpec::new(target_q.clone(), ResourceType::A), now)
+    .unwrap();
+  let q_match_b = ep
+    .try_start_query(QuerySpec::new(target_q.clone(), ResourceType::A), now)
+    .unwrap();
+
+  // Query packet targeting surviving service h1 (`Ext1`).
+  let mut qbuf = [0u8; 512];
+  let q_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&inst1, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    b.push_srv_authority(&inst1, 120, 0, 0, 632, &host).unwrap();
+    b.finish().unwrap()
+  };
+
+  // Response packet carrying:
+  // - 1 Answer A for `other-target.local.` (matches 2 of 20 queries)
+  // - 1 Additional A for `ext-pool.local.` (host conflict for h1, matches 0 of 20 queries)
+  let mut rbuf = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 1];
+  rbuf.extend_from_slice(b"\x0cother-target\x05local\x00");
+  rbuf.extend_from_slice(&[0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 77]);
+  rbuf.extend_from_slice(b"\x08ext-pool\x05local\x00");
+  rbuf.extend_from_slice(&[0, 1, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 100]);
+  let r_len = rbuf.len();
+
+  ep.dispatched.clear();
+  ep.services.iter_calls.set(0);
+  ep.services.iter_mut_calls.set(0);
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::Question),
+    "surviving service at slot 1 after removing slot 0 must receive Question"
+  );
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::ProbeProposal),
+    "surviving service at slot 1 after removing slot 0 must receive ProbeProposal"
+  );
+
+  ep.dispatched.clear();
+  ep.services.iter_calls.set(0);
+  ep.queries.iter_calls.set(0);
+  ep.queries.iter_next_calls.set(0);
+  let mut matched_handles = std::vec::Vec::new();
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    if let RouteEvent::ToQuery(tq) = ev.unwrap() {
+      matched_handles.push(tq.handle());
+    }
+  }
+  assert_eq!(matched_handles, std::vec![q_match_a, q_match_b]);
+  assert!(
+    ep.dispatched
+      .iter()
+      .any(|d| d.handle() == h1 && d.event() == DispatchedKind::HostConflict),
+    "surviving service at slot 1 must receive HostConflict"
+  );
+  assert_eq!(
+    ep.services.iter_calls.get(),
+    0,
+    "external Pool inheriting default for_each_mut must walk services via iter_mut(), never iter()"
+  );
+  assert_eq!(
+    ep.queries.iter_calls.get(),
+    2,
+    "RouteEvents must call queries.iter() exactly ONCE per Answer/Additional record (2 records)"
+  );
+  // 20 queries × 2 records = 40 items + 2 terminating `None` calls = 42 (vs 420+ if quadratic).
+  assert_eq!(
+    ep.queries.iter_next_calls.get(),
+    42,
+    "retained query iterator must perform strictly linear O(Q) visits per record"
+  );
+}
+
+#[test]
+fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
+  use rand::SeedableRng;
+
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  #[cfg(miri)]
+  const REPEATED_Q: usize = 32;
+  #[cfg(not(miri))]
+  const REPEATED_Q: usize = 512;
+
+  #[cfg(miri)]
+  const UNRELATED_AUTH: usize = 16;
+  #[cfg(not(miri))]
+  const UNRELATED_AUTH: usize = 256;
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_answer_questions(false),
+    rand::rngs::StdRng::seed_from_u64(707),
+  );
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.93:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Passive._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("passive-host.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host.clone(), 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  let h = ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // (1) Many repeated questions for our host and instance names alongside many
+  // unrelated authority records: none proposes for our names, so DefenceOnly
+  // must dispatch zero questions (and cache the negative Authority scan across
+  // all repeated questions in the datagram).
+  let unrelated = Name::try_from_str("other.local.").unwrap();
+  let mut non_probe = std::vec![0u8; REPEATED_Q * 16 + UNRELATED_AUTH * 32 + 256];
+  let non_probe_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut non_probe, Header::new().with_flags(Flags::new())).unwrap();
+    for _ in 0..REPEATED_Q {
+      b.push_question(&host, ResourceType::A, ResourceClass::In, false)
+        .unwrap();
+      b.push_question(&inst, ResourceType::Srv, ResourceClass::In, false)
+        .unwrap();
+    }
+    for i in 0..UNRELATED_AUTH {
+      let octet = u8::try_from((i % 250) + 1).unwrap();
+      b.push_a_authority(&unrelated, 120, Ipv4Addr::new(198, 51, 100, octet))
+        .unwrap();
+    }
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &non_probe[..non_probe_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert!(
+    ep.dispatched
+      .iter()
+      .all(|d| d.event() != DispatchedKind::Question),
+    "DefenceOnly must suppress repeated non-probe questions"
+  );
+
+  // (2) Real probe repeating questions for our instance name alongside
+  // unrelated authority records AND one authority record proposing our instance:
+  // DefenceOnly must route the questions for defence without stale negative cache.
+  let mut real_probe = std::vec![0u8; 4096];
+  let real_probe_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut real_probe, Header::new().with_flags(Flags::new())).unwrap();
+    for _ in 0..4 {
+      b.push_question(&inst, ResourceType::Any, ResourceClass::In, true)
+        .unwrap();
+    }
+    for i in 0..8 {
+      let octet = u8::try_from(i + 1).unwrap();
+      b.push_a_authority(&unrelated, 120, Ipv4Addr::new(198, 51, 100, octet))
+        .unwrap();
+    }
+    b.push_srv_authority(&inst, 120, 0, 0, 631, &unrelated)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &real_probe[..real_probe_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let defence_q_count = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.handle() == h && d.event() == DispatchedKind::Question)
+    .count();
+  assert_eq!(
+    defence_q_count, 4,
+    "DefenceOnly must route every probe question on a fresh datagram"
+  );
+}
+
+#[test]
+fn route_events_preserves_generic_covariance_and_reborrow_after_mut_ref_drain() {
+  use rand::SeedableRng;
+
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  // Compile-time covariance check over `'e` for generic `P: EndpointPools<I>`.
+  fn shorten<'a, 'long: 'short, 'short, I, R, P>(
+    it: RouteEvents<'a, 'long, I, R, P>,
+  ) -> RouteEvents<'a, 'short, I, R, P>
+  where
+    I: crate::Instant,
+    R: rand_core::Rng,
+    P: crate::EndpointPools<I>,
+  {
+    it
+  }
+
+  // Generic caller draining `RouteEvents` by `&mut` reference and immediately
+  // reborrowing `ep` mutably before `events` leaves scope (E0499 regression).
+  fn drain_then_reborrow<I, R, P>(
+    ep: &mut Endpoint<I, R, P>,
+    now: I,
+    peer: SocketAddr,
+    packet: &[u8],
+  ) -> usize
+  where
+    I: crate::Instant,
+    R: rand_core::Rng,
+    P: crate::EndpointPools<I>,
+  {
+    let mut events = shorten(
+      ep.handle(now, Received::new(peer, packet, Provenance::NotFromUs))
+        .unwrap(),
+    );
+    let mut count = 0usize;
+    for ev in &mut events {
+      let _ = ev.unwrap();
+      count += 1;
+    }
+    let _ = ep.poll_timeout();
+    let _ = ep.sweep_terminated_queries();
+    count
+  }
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, SlabPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(909));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.94:5353".parse().unwrap();
+  let qname = Name::try_from_str("covariant.local.").unwrap();
+  let _q = ep
+    .try_start_query(QuerySpec::new(qname.clone(), ResourceType::A), now)
+    .unwrap();
+
+  let mut buf = [0u8; 256];
+  let len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut buf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&qname, 120, Ipv4Addr::new(192, 0, 2, 44), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  let yielded = drain_then_reborrow(&mut ep, now, peer, &buf[..len]);
+  assert_eq!(yielded, 1);
+}
+
+#[test]
+fn sparse_array_pool_queries_use_for_each_mut_on_eager_answer_and_duplicate_question() {
+  use core::cell::Cell;
+
+  use rand::SeedableRng;
+
+  use crate::{
+    pool::{ArrayPool, ArrayPoolIter, ArrayPoolIterMut, Pool},
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  struct ForEachTrackingPool<V, const N: usize> {
+    inner: ArrayPool<V, N>,
+    iter_mut_calls: Cell<usize>,
+    for_each_mut_calls: Cell<usize>,
+  }
+
+  impl<V, const N: usize> Pool<V> for ForEachTrackingPool<V, N> {
+    type Error = <ArrayPool<V, N> as Pool<V>>::Error;
+    type Iter<'a>
+      = ArrayPoolIter<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+    type IterMut<'a>
+      = ArrayPoolIterMut<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: ArrayPool::new(),
+        iter_mut_calls: Cell::new(0),
+        for_each_mut_calls: Cell::new(0),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: ArrayPool::with_capacity(capacity)?,
+        iter_mut_calls: Cell::new(0),
+        for_each_mut_calls: Cell::new(0),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      self.inner.vacant_key()
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&V> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+      self.inner.insert(value)
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<V> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.iter_mut_calls.set(self.iter_mut_calls.get() + 1);
+      self.inner.iter_mut()
+    }
+
+    fn preserves_insertion_order(&self) -> bool {
+      self.inner.preserves_insertion_order()
+    }
+
+    fn for_each_mut<F>(&mut self, visit: F)
+    where
+      F: FnMut(usize, &mut V),
+    {
+      self
+        .for_each_mut_calls
+        .set(self.for_each_mut_calls.get() + 1);
+      self.inner.for_each_mut(visit);
+    }
+  }
+
+  struct TrackingPools;
+
+  impl EndpointPools<StdInstant> for TrackingPools {
+    type Cache = slab::Slab<crate::cache::CacheEntry<StdInstant>>;
+    type Answers = slab::Slab<crate::query::CollectedAnswer>;
+    type QueryUpdates = slab::Slab<crate::event::QueryUpdate>;
+    type Transmits = slab::Slab<crate::transmit::Transmit>;
+    type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
+    type Services =
+      ForEachTrackingPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>, 16>;
+    type Queries =
+      ForEachTrackingPool<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>, 64>;
+    type EndpointEvents = slab::Slab<EndpointEventEntry>;
+  }
+
+  let mut ep: Endpoint<StdInstant, rand::rngs::StdRng, TrackingPools> =
+    Endpoint::try_new(EndpointConfig::new(), rand::rngs::StdRng::seed_from_u64(910));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.95:5353".parse().unwrap();
+  let qname = Name::try_from_str("sparse-q.local.").unwrap();
+
+  let mut rbuf = [0u8; 256];
+  let r_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut rbuf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&qname, 120, Ipv4Addr::new(192, 0, 2, 88), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+  let mut qbuf = [0u8; 256];
+  let q_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
+    b.push_question(&qname, ResourceType::A, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  // With 0 active queries in a 64-slot ArrayPool, neither path touches iter_mut or for_each_mut.
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert_eq!(ep.queries.iter_mut_calls.get(), 0);
+  assert_eq!(ep.queries.for_each_mut_calls.get(), 0);
+
+  // With 1 active query, both eager response answer delivery and §7.3 duplicate
+  // question suppression use `for_each_mut` (O(len) on ArrayPool), never `iter_mut`.
+  let qh = ep
+    .try_start_query(QuerySpec::new(qname, ResourceType::A), now)
+    .unwrap();
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert_eq!(
+    ep.queries.iter_mut_calls.get(),
+    0,
+    "Endpoint::handle must never call iter_mut on queries"
+  );
+  assert_eq!(
+    ep.queries.for_each_mut_calls.get(),
+    2,
+    "Endpoint::handle must use for_each_mut for both eager answers and duplicate questions"
+  );
+  assert_eq!(ep.collected_answers(qh).count(), 1);
+}
+
