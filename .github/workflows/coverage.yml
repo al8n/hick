@@ -52,13 +52,13 @@ jobs:
           # library crates, so exclude them from library coverage.
           - os: ubuntu-latest
             gate: "--fail-under-lines 90"
-            exclude: "--exclude xtask --exclude perf"
+            exclude: "--exclude xtask --exclude perf --exclude hick-test-support"
           # macOS / Windows add their platform-specific lines to the merge but do
           # not hard-gate: merging surfaces cfg'd-out code that a single host can
           # never count, so the per-OS number is not directly comparable to 90%.
           - os: macos-latest
             gate: ""
-            exclude: "--exclude xtask --exclude perf"
+            exclude: "--exclude xtask --exclude perf --exclude hick-test-support"
           # The bare-metal crates (hick-smoltcp, hick-embassy) and the hick facade
           # (whose embassy + defmt features pull them in) reference embassy-time,
           # critical-section, and defmt symbols whose providers only exist on an
@@ -70,7 +70,7 @@ jobs:
           # legs, so skip all three here.
           - os: windows-latest
             gate: ""
-            exclude: "--exclude xtask --exclude perf --exclude hick --exclude hick-smoltcp --exclude hick-embassy"
+            exclude: "--exclude xtask --exclude perf --exclude hick-test-support --exclude hick --exclude hick-smoltcp --exclude hick-embassy"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

@@ -22,124 +22,23 @@ mod common;
 
 use std::{
   net::{IpAddr, Ipv4Addr, Ipv6Addr},
-  time::{Duration, Instant},
+  time::Duration,
 };
 
 use hick_reactor::{
   CollectedAnswer, Name, QueryEvent, QueryParam, QuerySpec, ServerError, ServerOptions, Service,
   ServiceRecords, ServiceSpec, ServiceUpdate, tokio as tokio_drv, wire::ResourceType,
 };
+use hick_test_support::{
+  LoopbackVerdict, apply_control_multicast_options, bind_error_kind, control_delivery,
+  is_environmental, loopback_index_with_ipv4, loopback_verdict,
+  only_a_corroborated_environment_may_skip, only_an_absent_loopback_may_skip,
+  only_an_unproven_link_may_skip,
+};
 
 const SERVICE_PORT: u16 = 12345;
 const ADVERTISED_V4: [u8; 4] = [127, 0, 0, 1];
 const ADVERTISED_V6: Ipv6Addr = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1);
-
-/// The index of an UP loopback interface that has an IPv4 address.
-///
-/// A `Result<Option<_>, _>` and not an `Option`, because those are three
-/// outcomes and the gate below has to tell them apart:
-///
-/// * `Ok(Some(idx))` — found it;
-/// * `Ok(None)` — enumeration WORKED and this host genuinely has no such
-///   interface. There is no error kind here to compare against anything, and
-///   inventing one is what this signature exists to stop;
-/// * `Err(e)` — enumeration itself was refused, or querying a candidate's
-///   addresses was. The kind is the caller's to weigh, so it is preserved
-///   rather than flattened.
-///
-/// The old signature collapsed all three into `Option`, and the caller then
-/// labelled every `None` as `AddrNotAvailable`. On a host whose interface
-/// enumeration is refused with `PermissionDenied` that fabricated kind matched
-/// nothing: a control refused with the REAL kind read as "failed differently",
-/// and a control that succeeded read as a regression, so every test in this file
-/// failed before an endpoint was ever constructed. Exact-kind corroboration
-/// cannot work on an input the call site made up.
-///
-/// `ipv4_addrs()` is queried only for interfaces that already passed the
-/// LOOPBACK|UP filter, so an error from it is an error about a candidate rather
-/// than about some unrelated NIC, and propagating it loses nothing.
-fn loopback_index() -> Result<Option<u32>, std::io::Error> {
-  for i in getifs::interfaces()?.iter() {
-    let f = i.flags();
-    if !(f.contains(getifs::Flags::LOOPBACK) && f.contains(getifs::Flags::UP)) {
-      continue;
-    }
-    if !i.ipv4_addrs()?.is_empty() {
-      return Ok(Some(i.index()));
-    }
-  }
-  Ok(None)
-}
-
-/// What a [`loopback_index`] outcome obliges of the caller.
-///
-/// Split out as a pure function over the outcome so the decision can be tested
-/// without making `getifs` fail: see the tests directly below.
-#[derive(Debug, PartialEq, Eq)]
-enum LoopbackVerdict {
-  /// Pin the endpoints to this index.
-  Use(u32),
-  /// Enumeration worked and found nothing. Corroborate the ABSENCE directly —
-  /// there is no error kind in play.
-  CorroborateAbsence,
-  /// Enumeration failed with a kind the environment can produce. Corroborate by
-  /// that kind.
-  CorroborateKind(std::io::ErrorKind),
-  /// Enumeration failed with a kind no environment produces. Nothing to
-  /// corroborate; this is a failure.
-  Fail(std::io::ErrorKind),
-}
-
-fn loopback_verdict(outcome: &Result<Option<u32>, std::io::Error>) -> LoopbackVerdict {
-  match outcome {
-    Ok(Some(idx)) => LoopbackVerdict::Use(*idx),
-    Ok(None) => LoopbackVerdict::CorroborateAbsence,
-    Err(e) if is_environmental(e.kind()) => LoopbackVerdict::CorroborateKind(e.kind()),
-    Err(e) => LoopbackVerdict::Fail(e.kind()),
-  }
-}
-
-/// Enumeration refused with a real kind must be corroborated by THAT kind, not
-/// by a fabricated one. This is the case that false-failed every test in the
-/// file when `loopback_index` returned a bare `Option`.
-#[test]
-fn an_enumeration_refused_with_permission_denied_corroborates_by_that_kind() {
-  let outcome = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-  assert_eq!(
-    loopback_verdict(&outcome),
-    LoopbackVerdict::CorroborateKind(std::io::ErrorKind::PermissionDenied)
-  );
-}
-
-/// A host that enumerates fine and simply has no UP IPv4 loopback is NOT an
-/// error, and must not be given one: it is corroborated by asking an independent
-/// socket whether `127.0.0.1` is bindable, which is the same question directly.
-#[test]
-fn a_true_no_match_corroborates_absence_rather_than_a_kind() {
-  let outcome: Result<Option<u32>, std::io::Error> = Ok(None);
-  assert_eq!(
-    loopback_verdict(&outcome),
-    LoopbackVerdict::CorroborateAbsence
-  );
-}
-
-/// An enumeration failure no environment produces is a failure, not a skip —
-/// the same rule the endpoint errors follow.
-#[test]
-fn an_enumeration_failure_no_environment_produces_is_not_skippable() {
-  let outcome: Result<Option<u32>, std::io::Error> =
-    Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-  assert_eq!(
-    loopback_verdict(&outcome),
-    LoopbackVerdict::Fail(std::io::ErrorKind::InvalidInput)
-  );
-}
-
-/// A found index is used, with nothing to corroborate.
-#[test]
-fn a_found_loopback_index_is_used() {
-  assert_eq!(loopback_verdict(&Ok(Some(7))), LoopbackVerdict::Use(7));
-}
 
 fn loopback_opts(idx: u32) -> ServerOptions {
   ServerOptions::new()
@@ -275,7 +174,7 @@ async fn announcements_finished(svc: &Service, instance: &str) -> bool {
 /// so no two responders ever contend for the same probe and no test's records
 /// can stand in for another's.
 async fn build_pair(service: &str, instance: &str, host: &str) -> Option<LoopbackPair> {
-  let outcome = loopback_index();
+  let outcome = loopback_index_with_ipv4();
   let idx = match loopback_verdict(&outcome) {
     LoopbackVerdict::Use(idx) => idx,
     LoopbackVerdict::CorroborateAbsence => {
@@ -363,142 +262,13 @@ async fn run_query(
   .unwrap_or_default()
 }
 
-// ── the independent control ────────────────────────────────────────────────
+// ── crate-specific error classification & FreeBSD control ABI evidence ─────
 //
-// Nothing in this file may end a test early on its own say-so. Every skip has
-// to be corroborated by a socket that is not hick's, and the two directions
-// this control has been wrong in are both on record:
-//
-// * it once corroborated nothing at all. `try_endpoint` folded every
-//   endpoint-construction error into `None` and every caller returned green, so
-//   `BindV4(PermissionDenied)` reported ten passing tests with no query issued;
-// * it then corroborated too little. The control classified an `EPERM` on its
-//   OWN socket as a bug in this file and panicked, so a sandbox that forbids the
-//   bind failed all nine query tests with nothing wrong in the product.
-//
-// The rule that sits between them: **a skip requires an independent control
-// that failed the same way, and a control that SUCCEEDS turns any failure back
-// into a regression.** Both halves are load-bearing. Without the first, a
-// product defect reads as a hostile environment; without the second, a hostile
-// environment reads as a product defect.
-//
-// `packets_rx`, hick's own receive counter, cannot play this part: a regression
-// that stops query transmission, stops response generation, or stops receive
-// processing yields `packets_rx == 0` exactly like a genuinely silent host, so a
-// discriminator built from it would let every affected test skip instead of
-// fail. `hick-reactor/tests/parity_bonjour.rs` (PR #59) solved the same problem
-// for the harder case — hick against an external daemon on a real NIC — with a
-// control socket outside hick's stack whose OWN observations decide environment
-// from regression. This is that shape, for one host and the loopback interface.
-//
-// # Two stages, because there are two questions
-//
-// * [`control_prerequisites`] attempts what an endpoint attempts — a UDP socket,
-//   the reuse options, a bind on `0.0.0.0:5353`, and the mDNS group joined on
-//   loopback — and reports the `io::ErrorKind` if the kernel refuses. That is
-//   what corroborates a FAILED operation.
-// * [`control_delivery`] sends a throwaway datagram to the group from a socket
-//   of its own and requires that same socket to receive it back. That is what
-//   corroborates an operation that succeeded and produced nothing.
-//
-// The prerequisite stage MUST set the reuse options, and that is not a detail:
-// a control that bound `:5353` without them would collide with any system mDNS
-// daemon, report `AddrInUse`, and certify an environment as unavailable while
-// hick — which does set them — works perfectly. That is the false-green door
-// again, entered from the control side.
-//
-// # Built on socket2, on every platform
-//
-// Independence from THIS CRATE'S DRIVER is the property a control needs, not
-// independence from every library, so a third-party socket wrapper qualifies
-// exactly as `std::net` does. socket2 is what buys the two things `std::net`
-// cannot express — `SO_REUSEADDR`/`SO_REUSEPORT` and `IP_MULTICAST_IF` — without
-// a hand-rolled `setsockopt`, and it buys them on Windows too, which is why
-// there is one control here rather than a Unix one and a hardcoded `true`
-// everywhere else. A platform with no control cannot corroborate anything, so
-// it could only ever skip on faith or never skip at all, and this file has now
-// been wrong in both of those directions.
-//
-// It does NOT retire the width class, and assuming it did was this control's
-// third defect in a row. Taking a dependency MOVES the correctness question, it
-// does not settle it: socket2 0.6.5's `set_multicast_loop_v4` passes
-// `loop_v4 as c_int` on every target, which is the same four-byte value FreeBSD,
-// DragonFly, OpenBSD and NetBSD reject with `EINVAL` — the exact defect this
-// file already had once with a hand-rolled `setsockopt`, reintroduced by the
-// crate brought in to prevent it, and invisible here because no BSD runs these
-// tests. So the options are split by who is demonstrably right about each:
-//
-// * socket2 sets `SO_REUSEADDR`/`SO_REUSEPORT` (`int` on every target),
-//   `IP_MULTICAST_IF` (a `libc`-defined `in_addr` struct, sized per target by
-//   construction), the bind and the group join — none of which has a width for
-//   a caller to choose;
-// * `std::net::UdpSocket` sets `IP_MULTICAST_LOOP`, which does. std resolves it
-//   per target — `IpV4MultiCastType` is `c_uchar` on those four BSDs and
-//   `c_int` everywhere else — and that is the ONLY reason this control converts
-//   to a `std` socket partway through.
-//
-// `std_sets_ip_multicast_loop_at_this_target_s_width` below makes the real call
-// rather than asserting a size, and hick-udp's
-// `std_set_multicast_loop_v4_is_accepted_by_this_kernel` runs the same call on a
-// real FreeBSD kernel in CI, which is the only native BSD execution this
-// workspace has.
-
-/// The mDNS multicast group. Restated here, deliberately, rather than imported
-/// from hick — this control must not be able to inherit a defect in hick's own
-/// constant.
-const MDNS_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-
-/// The mDNS port. Restated for the same reason as [`MDNS_GROUP`].
-const MDNS_PORT: u16 = 5353;
-
-/// Every [`std::io::ErrorKind`] this file reads as a fact about the HOST rather
-/// than about hick.
-///
-/// Closed, short, and deliberately not a catch-all. Anything outside it — an
-/// `InvalidInput` from a malformed call of ours, an `Unsupported` operation we
-/// asked for wrongly, a read-back that says the kernel took a `setsockopt` and
-/// did not honour it — describes this code or the product, and reading it as an
-/// environment is how a real defect leaves a green suite behind.
-///
-/// * `PermissionDenied` — a sandbox, a MAC policy, or an unprivileged process
-///   against a privileged port;
-/// * `AddrInUse` — a port owner that will not share it even under the reuse
-///   options;
-/// * `AddrNotAvailable` — the address or interface is not on this host;
-/// * `Unsupported` — `EAFNOSUPPORT` and friends: the address family is not
-///   available in this environment (an IPv6-less container is the common one);
-/// * `NetworkDown` / `NetworkUnreachable` / `HostUnreachable` — the kernel
-///   refusing the LINK itself, which is the original narrow allowlist this file
-///   carried as raw errnos and which `io::ErrorKind` now spells portably.
-fn is_environmental(kind: std::io::ErrorKind) -> bool {
-  matches!(
-    kind,
-    std::io::ErrorKind::PermissionDenied
-      | std::io::ErrorKind::AddrInUse
-      | std::io::ErrorKind::AddrNotAvailable
-      | std::io::ErrorKind::Unsupported
-      | std::io::ErrorKind::NetworkDown
-      | std::io::ErrorKind::NetworkUnreachable
-      | std::io::ErrorKind::HostUnreachable
-  )
-}
-
-/// The `io::ErrorKind` behind a [`hick_udp::BindError`], where one exists and
-/// the environment could have produced it.
-///
-/// `None` means "not an environment fact", and the two read-back variants are
-/// the reason this is a match rather than a downcast: `MulticastHopsNotApplied`
-/// and `RxDestinationNotEnabled` are raised when a kernel ACCEPTED a
-/// `setsockopt` and then did not honour it. No environment produces those; they
-/// are exactly the silent-degradation cases those read-backs exist to make loud,
-/// and letting one skip a test would undo the whole point of them.
-fn bind_error_kind(e: &hick_udp::BindError) -> Option<std::io::ErrorKind> {
-  match e {
-    hick_udp::BindError::Io(io) => Some(io.kind()),
-    hick_udp::BindError::InterfaceNotFound(_) => Some(std::io::ErrorKind::AddrNotAvailable),
-    _ => None,
-  }
-}
+// The corroborated-skip policy and independent control sockets live in
+// `hick_test_support`. This file retains the `hick_reactor::ServerError`
+// classifier and the two `control_abi_*` tests that CI's native FreeBSD job
+// executes directly against `hick_test_support::apply_control_multicast_options`
+// and `hick_test_support::control_delivery`.
 
 /// The `io::ErrorKind` behind a [`ServerError`], where one exists and the
 /// environment could have produced it. `None` is a hard failure.
@@ -514,104 +284,6 @@ fn server_error_kind(e: &ServerError) -> Option<std::io::ErrorKind> {
   is_environmental(kind).then_some(kind)
 }
 
-/// What the control could establish about the host's willingness to let a
-/// process do what an endpoint does.
-#[derive(Debug)]
-enum Prerequisites {
-  /// Every call an endpoint needs succeeded on a socket that is not hick's.
-  Available,
-  /// The kernel refused the control with an environmental error kind.
-  Refused(std::io::ErrorKind, String),
-}
-
-/// Attempt an endpoint's own prerequisites on an independent socket: a UDP
-/// socket, `SO_REUSEADDR` (+ `SO_REUSEPORT` where it exists), a bind on
-/// `0.0.0.0:5353`, and the mDNS group joined on the loopback interface.
-///
-/// The socket is dropped on the way out. This answers "would the kernel let ANY
-/// process do this here", not "is the port free right now", which is why the
-/// reuse options are set before the bind exactly as `hick_udp::try_bind_v4`
-/// sets them.
-///
-/// A refusal whose kind is NOT in [`is_environmental`] panics rather than being
-/// reported: it describes this control's own call, and a broken control must
-/// never be readable as evidence about the host.
-fn control_prerequisites() -> Prerequisites {
-  use socket2::{Domain, Protocol, Socket, Type};
-
-  let refused = |stage: &str, e: &std::io::Error| -> Prerequisites {
-    let kind = e.kind();
-    assert!(
-      is_environmental(kind),
-      "the independent control could not {stage} ({e}), and {kind:?} is not a kind this host \
-       could have produced on its own — that is a bug in this test file, which must never be \
-       readable as evidence about the environment"
-    );
-    Prerequisites::Refused(kind, format!("{stage}: {e}"))
-  };
-
-  let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-    Ok(s) => s,
-    Err(e) => return refused("open a UDP socket", &e),
-  };
-  if let Err(e) = sock.set_reuse_address(true) {
-    return refused("set SO_REUSEADDR", &e);
-  }
-  // Windows has no `SO_REUSEPORT`; `hick_udp::platform::windows::bind_v4` does
-  // not set one either, so the control matches the endpoint on both platforms.
-  #[cfg(unix)]
-  if let Err(e) = sock.set_reuse_port(true) {
-    return refused("set SO_REUSEPORT", &e);
-  }
-  let bind_addr: std::net::SocketAddr = (Ipv4Addr::UNSPECIFIED, MDNS_PORT).into();
-  if let Err(e) = sock.bind(&bind_addr.into()) {
-    return refused("bind 0.0.0.0:5353", &e);
-  }
-  if let Err(e) = sock.join_multicast_v4(&MDNS_GROUP, &Ipv4Addr::LOCALHOST) {
-    return refused("join the mDNS group on loopback", &e);
-  }
-  Prerequisites::Available
-}
-
-/// The receive budget the delivery control gives one datagram, named once so the
-/// helper below and its ABI test cannot take different ones.
-const CONTROL_RECV_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// Apply the two socket options [`control_delivery`] needs, and THE ONLY PLACE
-/// either is applied.
-///
-/// # Why this is a function
-///
-/// `IP_MULTICAST_LOOP` is a bare scalar whose C type a caller has to choose, and
-/// the four BSDs choose a one-byte `u_char` where everyone else takes a
-/// four-byte `c_int` and reject the wrong width with `EINVAL`. `std` resolves
-/// that per target; socket2 0.6.5 does not — `loop_v4 as c_int`,
-/// unconditionally — so this file has now had that defect twice, once
-/// hand-rolled and once inherited from the crate brought in to prevent it.
-///
-/// The guard against a third time is NOT a test that makes a similar call. That
-/// is what the previous attempt was, and it would have stayed green through a
-/// revert to socket2: it exercised `std::net::UdpSocket::set_multicast_loop_v4`
-/// directly rather than whatever [`control_delivery`] actually reaches for. A
-/// check positioned NEXT TO the thing rather than THROUGH it proves nothing
-/// about the thing — the same defect as a query test that passes with
-/// transmission disabled.
-///
-/// So the option application lives here, `control_delivery` has no other route
-/// to it, and both ABI tests below run this function or the caller that uses it.
-/// Changing what `control_delivery` applies means changing what those tests
-/// execute.
-fn apply_control_multicast_options(
-  sock: &std::net::UdpSocket,
-) -> Result<(), (&'static str, std::io::Error)> {
-  sock
-    .set_multicast_loop_v4(true)
-    .map_err(|e| ("enable multicast loopback", e))?;
-  sock
-    .set_read_timeout(Some(CONTROL_RECV_TIMEOUT))
-    .map_err(|e| ("take a receive timeout", e))
-}
-
 /// Printed as the LAST statement of a test whose answer only a native BSD
 /// kernel can give, so `ci.yml`'s `freebsd` job can require that the test
 /// CONCLUDED rather than merely returned.
@@ -625,103 +297,8 @@ fn evidence_complete(test: &str) {
   println!("hick-reactor-evidence-complete: {test}");
 }
 
-/// Whether an independent socket can put a datagram on the mDNS group over
-/// loopback and receive its own copy back.
-///
-/// Uses an EPHEMERAL port rather than `:5353`: this stage has to send a
-/// throwaway payload, and sending it to the mDNS port would hand every hick
-/// endpoint in the process — and any system mDNS daemon — a datagram to parse
-/// and drop. [`control_prerequisites`] is where the real port is exercised.
-///
-/// `false` is "this host did not deliver it", which is the only thing an absence
-/// with no error can be corroborated by. A refusal of the LINK itself counts as
-/// `false` too; anything else panics, for [`control_prerequisites`]'s reason.
-fn control_delivery() -> bool {
-  use socket2::{Domain, Protocol, Socket, Type};
-
-  let fatal = |stage: &str, e: &std::io::Error| -> bool {
-    let kind = e.kind();
-    assert!(
-      is_environmental(kind),
-      "the independent control could not {stage} ({e}), and {kind:?} is not a kind this host \
-       could have produced on its own — that is a bug in this test file, which must never be \
-       readable as evidence about the environment"
-    );
-    eprintln!("note: the independent control was refused the loopback link ({stage}: {e})");
-    false
-  };
-
-  let sock = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
-    Ok(s) => s,
-    Err(e) => return fatal("open a UDP socket", &e),
-  };
-  let bind_addr: std::net::SocketAddr = (Ipv4Addr::UNSPECIFIED, 0).into();
-  if let Err(e) = sock.bind(&bind_addr.into()) {
-    return fatal("bind an ephemeral port", &e);
-  }
-  if let Err(e) = sock.join_multicast_v4(&MDNS_GROUP, &Ipv4Addr::LOCALHOST) {
-    return fatal("join the mDNS group on loopback", &e);
-  }
-  // Membership and EGRESS are different options; the second is what puts the
-  // datagram on loopback rather than on whatever the route table prefers.
-  if let Err(e) = sock.set_multicast_if_v4(&Ipv4Addr::LOCALHOST) {
-    return fatal("select loopback for multicast egress", &e);
-  }
-  // Everything that follows goes through `std::net::UdpSocket`, and
-  // `IP_MULTICAST_LOOP` is why — see [`apply_control_multicast_options`], which
-  // is the only place this stage's options are applied and the only thing its
-  // ABI test executes.
-  let sock: std::net::UdpSocket = sock.into();
-  if let Err((stage, e)) = apply_control_multicast_options(&sock) {
-    return fatal(stage, &e);
-  }
-  let port = match sock.local_addr() {
-    Ok(a) => a.port(),
-    Err(e) => return fatal("read its own bound address", &e),
-  };
-  let payload = format!("hick-loopback-control-{:x}", std::process::id()).into_bytes();
-  if let Err(e) = sock.send_to(&payload, (MDNS_GROUP, port)) {
-    return fatal("send to the mDNS group", &e);
-  }
-
-  let deadline = Instant::now() + Duration::from_secs(2);
-  let mut buf = [0u8; 128];
-  while Instant::now() < deadline {
-    match sock.recv(&mut buf) {
-      Ok(n) if buf.get(..n) == Some(&payload[..]) => return true,
-      // Something else on the group — another test's traffic. Keep waiting.
-      Ok(_) => continue,
-      Err(e)
-        if matches!(
-          e.kind(),
-          std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) =>
-      {
-        continue;
-      }
-      Err(e) => return fatal("receive its own datagram", &e),
-    }
-  }
-  eprintln!(
-    "note: the independent control sent a datagram to the mDNS group and did not receive it \
-     back within budget; treating multicast loopback as unavailable on this host"
-  );
-  false
-}
-
 /// The delivery control's own option application, executed on a real socket of
 /// this kernel's.
-///
-/// It calls [`apply_control_multicast_options`] — the function
-/// [`control_delivery`] calls and the only place those options are set — so a
-/// width this kernel rejects fails HERE, and a change to what the control
-/// applies is a change to what this test runs. That is the whole point: the
-/// previous version of this test called `std::net::UdpSocket` directly and would
-/// have stayed green through a revert to socket2's four-byte `c_int`.
-///
-/// The read-back is not redundant with the `Ok`: a `setsockopt` that takes the
-/// call and does not hold the value is the false success this workspace has
-/// already had once on `IPV6_MULTICAST_HOPS`.
 ///
 /// Named with the `control_abi_` prefix because `ci.yml`'s `freebsd` job selects
 /// both of these by that substring; the completion marker is what catches a
@@ -756,131 +333,11 @@ fn control_abi_applies_ip_multicast_loop_at_this_target_s_width() {
 }
 
 /// [`control_delivery`] itself, run end to end on this kernel.
-///
-/// The stronger half of the pair: this executes the function rather than its
-/// ingredients, so there is no arrangement of its internals — the helper above,
-/// socket2, a hand-rolled `setsockopt` — that this test does not traverse. An
-/// option this kernel rejects surfaces as `InvalidInput`, which
-/// `control_delivery`'s own `fatal` refuses to read as an environment, so it
-/// panics here.
-///
-/// The RESULT is deliberately not asserted. Whether the group carries a datagram
-/// back is a fact about the host, and a VM that does not deliver multicast over
-/// loopback is not a finding about this code; what is being established is that
-/// every call the control makes is one this kernel accepts.
 #[test]
 fn control_abi_delivery_stage_runs_end_to_end_on_this_kernel() {
   let carried = control_delivery();
   eprintln!("control_delivery() -> {carried}");
   evidence_complete("control_abi_delivery_stage_runs_end_to_end_on_this_kernel");
-}
-
-/// A FAILED operation may be skipped over only when its error kind is one the
-/// environment can produce AND an independent control was refused THE SAME WAY.
-///
-/// `what` names the operation. `kind` is its `io::ErrorKind` where the error
-/// carries one the environment could have produced, and `None` otherwise.
-///
-/// Three ways to reach a panic, and each is a different finding:
-///
-/// * `kind` is `None` — no environment produces this error, so nothing about
-///   the host explains it;
-/// * the control found the prerequisites AVAILABLE — the kernel lets an
-///   independent socket do exactly what the failing operation needed, so the
-///   failure is hick's;
-/// * the control was refused, but not the same way — a `PermissionDenied` from
-///   the product against an `AddrInUse` from the control is two different facts,
-///   and treating them as one is how a skip gets manufactured.
-#[track_caller]
-fn only_a_corroborated_environment_may_skip(what: &str, kind: Option<std::io::ErrorKind>) {
-  let Some(kind) = kind else {
-    panic!(
-      "{what} — and that is not a failure any environment produces, so there is nothing about \
-       this host to blame for it"
-    );
-  };
-  match control_prerequisites() {
-    Prerequisites::Available => panic!(
-      "{what} — but an independent control socket opened, took the reuse options, bound \
-       0.0.0.0:{MDNS_PORT} and joined the mDNS group on loopback without complaint. This host \
-       permits exactly what the operation above failed at, so that failure is a regression, not \
-       an environment."
-    ),
-    Prerequisites::Refused(control_kind, reason) if control_kind != kind => panic!(
-      "{what} — the independent control was refused too, but with {control_kind:?} ({reason}) \
-       rather than {kind:?}. A skip has to be corroborated by a control that failed the SAME \
-       way; two different refusals are two different facts."
-    ),
-    Prerequisites::Refused(_, reason) => eprintln!(
-      "skipping: {what}; an independent control socket was refused the same way ({reason})"
-    ),
-  }
-}
-
-/// Whether an independent socket can bind `127.0.0.1`, asked directly.
-///
-/// This is the corroboration for a genuine no-match from [`loopback_index`], and
-/// it asks the SAME question that enumeration answered rather than a proxy for
-/// it: a UDP bind on `127.0.0.1:0` succeeds exactly when this host has a
-/// loopback interface carrying that address, which is what the enumeration was
-/// looking for. No error kind is synthesised and none is compared, because the
-/// outcome being corroborated was not an error.
-///
-/// A refusal whose kind is not in [`is_environmental`] panics, for the reason
-/// every other control call does: a broken control must not read as evidence.
-fn control_loopback_present() -> bool {
-  match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) {
-    Ok(_) => true,
-    Err(e) if is_environmental(e.kind()) => {
-      eprintln!("note: an independent control could not bind 127.0.0.1 either ({e})");
-      false
-    }
-    Err(e) => panic!(
-      "the independent control could not bind 127.0.0.1 ({e}), and {:?} is not a kind this \
-       host could have produced on its own — that is a bug in this test file, which must never \
-       be readable as evidence about the environment",
-      e.kind()
-    ),
-  }
-}
-
-/// A genuine "this host has no loopback interface" may be skipped over only when
-/// an independent socket cannot bind `127.0.0.1` either.
-///
-/// Separate from [`only_a_corroborated_environment_may_skip`] because there is no
-/// error to weigh: enumeration SUCCEEDED and reported nothing. Handing that case
-/// an invented `AddrNotAvailable` is what made a real `PermissionDenied`
-/// enumeration failure incomparable and false-failed the whole file.
-#[track_caller]
-fn only_an_absent_loopback_may_skip(what: &str) {
-  assert!(
-    !control_loopback_present(),
-    "{what} — but an independent control socket bound 127.0.0.1 without complaint, so this \
-     host does have a loopback interface with an IPv4 address. Enumeration missing it is a \
-     regression, not an environment."
-  );
-  eprintln!("skipping: {what}; an independent control could not bind 127.0.0.1 either");
-}
-
-/// An operation that SUCCEEDED and produced nothing may be skipped over only
-/// when an independent control cannot get a datagram across loopback either.
-///
-/// There is no error kind to weigh here — nothing failed, the exchange was
-/// simply silent — so [`control_delivery`] is the whole corroboration: if an
-/// independent socket puts a datagram on the mDNS group and receives its own
-/// copy back, this host carries multicast over loopback and a silent exchange is
-/// a regression.
-#[track_caller]
-fn only_an_unproven_link_may_skip(what: &str) {
-  assert!(
-    !control_delivery(),
-    "{what} — on a host where an independent control socket sent a datagram to the mDNS group \
-     over loopback and received its own copy back. The link carries; this is a regression in \
-     what this file tests, not an environment it may skip on."
-  );
-  eprintln!(
-    "skipping: {what}; an independent control socket could not get a datagram across this host's own loopback either"
-  );
 }
 
 #[tokio::test]

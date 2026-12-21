@@ -115,6 +115,16 @@ hick-mio = { optional = true, workspace = true }
 hick-smoltcp = { optional = true, workspace = true, default-features = false }
 hick-embassy = { optional = true, workspace = true, default-features = false }
 
+[dev-dependencies]
+compio = { version = "0.19", features = ["time"] }
+compio-runtime = "0.12"
+hick-onlink.workspace = true
+hick-test-support.workspace = true
+hick-udp = { workspace = true, features = ["test-support"] }
+rand = { workspace = true, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
+smoltcp = { version = "0.13", default-features = false, features = ["proto-ipv4", "proto-ipv6"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

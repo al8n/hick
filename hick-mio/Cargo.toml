@@ -38,15 +38,12 @@ thiserror = { workspace = true, features = ["std"] }
 # it. Dev-only on purpose: no shipped build of this crate can hand the tracker a
 # reading taken anywhere but inside its own decision.
 hick-udp = { workspace = true, features = ["test-support"] }
+hick-test-support.workspace = true
 getifs.workspace = true
 # Test-only. The loopback integration tests need a flooding socket pinned to the
-# loopback interface via `IP_MULTICAST_IF`; `std::net::UdpSocket` exposes
-# multicast TTL and loop but not the egress interface, so a `0.0.0.0`-bound
-# sender egresses on the host's default multicast interface and never reaches an
-# endpoint joined on loopback. `features = ["all"]` additionally buys the
-# independent control socket in `tests/common/mod.rs` `SO_REUSEADDR`/
-# `SO_REUSEPORT`, which `std::net` cannot express and which the control needs to
-# match what an endpoint's own bind does.
+# loopback interface via `IP_MULTICAST_IF` and an IPv6 multicast egress probe;
+# `std::net::UdpSocket` exposes multicast TTL and loop but not the egress
+# interface.
 socket2 = { version = "0.6", features = ["all"] }
 
 [package.metadata.docs.rs]

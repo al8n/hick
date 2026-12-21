@@ -81,6 +81,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets
       - run: cargo test -p xtask --no-fail-fast
+      - run: cargo test -p hick-test-support --no-fail-fast
 
   # Native compile coverage on the other two tier-1 host families so the
   # platform `cfg`s (Apple `target_vendor`, Windows) and the `hick-udp/build.rs`
@@ -915,6 +916,11 @@ jobs:
       # `--test loopback` step above does not already rely on.
       - run: cargo test -p hick-mio --all-features --no-fail-fast
       - run: cargo test -p hick-udp --all-features --no-fail-fast
+      # Cross-driver conformance harness exercising all four drivers
+      # (`hick-reactor`, `hick-mio`, `hick-compio`, `hick-smoltcp`) against
+      # identical ingress, self-send, per-family withdrawal, rename-reclaim,
+      # and registration validation scenarios.
+      - run: cargo test -p hick --all-features --test driver_conformance --no-fail-fast
       # Anti-flake gate for hick-mio's loopback integration tests
       # (hick-mio/tests/loopback.rs). They are deliberately designed to
       # self-skip — print a `skipping:` line and return early — on a host that
