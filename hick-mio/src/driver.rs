@@ -183,7 +183,9 @@ use hick_udp::{onlink, selfsend::SelfSendMatch};
 
 use crate::{endpoint::Mdns, error::TickError, event::Event, socket::RecvStep};
 
-pub(crate) use sends::{FamilyWireGate, SendHealth, send_and_credit};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use sends::send_and_credit;
+pub(crate) use sends::{FamilyWireGate, SendHealth, send_and_credit_families};
 /// One datagram's passage through the ingress trust boundary, as a test needs to
 /// read it: which family carried it, which body it was, what the kernel said the
 /// interface was, and whether the §11 gate admitted it.
@@ -1187,7 +1189,7 @@ impl Mdns {
               .get(&handle)
               .map(|ctx| ctx.wire_gate)
               .unwrap_or_default();
-            let summary = send_and_credit(
+            let summary = send_and_credit_families(
               sockets,
               selfsend,
               send_health,
@@ -1195,6 +1197,7 @@ impl Mdns {
               &send_buf[..len],
               tx.dst(),
               tx.min_family_gap(),
+              tx.target_families(),
             );
             // Confirmed here, before anything else can touch this service:
             // the core holds a commit token from the `poll_service_transmit`
@@ -1329,7 +1332,7 @@ impl Mdns {
               .get(&handle)
               .map(|ctx| ctx.wire_gate)
               .unwrap_or_default();
-            let summary = send_and_credit(
+            let summary = send_and_credit_families(
               sockets,
               selfsend,
               send_health,
@@ -1337,6 +1340,7 @@ impl Mdns {
               &send_buf[..len],
               tx.dst(),
               tx.min_family_gap(),
+              tx.target_families(),
             );
             if let Some(ctx) = queries.get_mut(&handle) {
               ctx.wire_gate = gate;

@@ -936,6 +936,7 @@ impl<I: Instant> Multicaster<I> {
   /// and all three are wrong together if taken at pump entry: a pass may drain
   /// [`MAX_RX_PER_PUMP`] datagrams and serve every earlier producer before
   /// reaching this send, and nothing in a non-blocking `try_send` bounds that.
+  #[cfg_attr(not(test), allow(dead_code))]
   fn send_multicast<T: UdpIo, C: FnMut() -> I>(
     &mut self,
     io: &mut T,
@@ -943,6 +944,18 @@ impl<I: Instant> Multicaster<I> {
     clock: &mut C,
     gate: &mut FamilyWireGate<I>,
     min_gap: Duration,
+  ) -> Fanout<I> {
+    self.send_multicast_families(io, data, clock, gate, min_gap, [true, true])
+  }
+
+  fn send_multicast_families<T: UdpIo, C: FnMut() -> I>(
+    &mut self,
+    io: &mut T,
+    data: &[u8],
+    clock: &mut C,
+    gate: &mut FamilyWireGate<I>,
+    min_gap: Duration,
+    target_families: [bool; 2],
   ) -> Fanout<I> {
     let mut results = [FamilySend::Unsupported; 2];
     let mut earliest_accepted: Option<I> = None;
@@ -955,9 +968,11 @@ impl<I: Instant> Multicaster<I> {
       // question: whether it has had its gap, and — should the socket take the
       // datagram — what its acceptance anchors on.
       let offered_at = clock();
-      // The producer's own per-family spacing, checked BEFORE the socket call so
-      // a deferred family makes no send and reports the deferral honestly.
-      if !gate.open(idx, offered_at, min_gap) {
+      // The producer's own per-family spacing and target-family filter, checked
+      // BEFORE the socket call so a deferred family makes no send and reports
+      // the deferral honestly.
+      let allowed = target_families.get(idx).copied().unwrap_or(true);
+      if !allowed || !gate.open(idx, offered_at, min_gap) {
         results[idx] = FamilySend::Gated;
         continue;
       }
@@ -1723,12 +1738,13 @@ where
         // out and written back because `self.tx` and the slot maps are disjoint
         // fields and the fan-out borrows the former mutably.
         let mut gate = self.wire_gate(origin);
-        let fanout = self.tx.send_multicast(
+        let fanout = self.tx.send_multicast_families(
           io,
           &scratch[..len],
           &mut clock,
           &mut gate,
           transmit.min_family_gap(),
+          transmit.target_families(),
         );
         self.set_wire_gate(origin, gate);
         // Per-family accounting, INDEPENDENT of the coarse outcome.

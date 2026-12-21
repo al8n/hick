@@ -71,10 +71,12 @@ pub struct Transmit {
   size: usize,
   obligation: TransmitObligation,
   min_family_gap: Duration,
+  target_families: [bool; 2],
 }
 
 impl Transmit {
-  /// Creates a new transmit descriptor.
+  /// Creates a new transmit descriptor targeting both address families
+  /// (`[true, true]`) for multicast fan-outs.
   #[inline]
   pub const fn new(
     dst: SocketAddr,
@@ -89,7 +91,33 @@ impl Transmit {
       size,
       obligation,
       min_family_gap,
+      target_families: [true, true],
     }
+  }
+
+  /// Narrow which address families (`[v4, v6]`) a multicast fan-out may offer
+  /// this datagram to.
+  ///
+  /// Used when a targeted follow-up (such as an asymmetric RFC 6762 §10.1
+  /// goodbye rescue) must reach one recovered transport without repeating
+  /// records already transmitted on the other within RFC 6762 §6's one-second
+  /// floor.
+  #[inline]
+  pub const fn with_target_families(mut self, target_families: [bool; 2]) -> Self {
+    self.target_families = target_families;
+    self
+  }
+
+  /// Which address families (`[v4, v6]`) a multicast fan-out is allowed to
+  /// offer this datagram to.
+  ///
+  /// Families marked `false` are withheld without sending (reported back as
+  /// [`FamilyAttempt::GateShut`] when a socket exists, or
+  /// [`FamilyAttempt::NoSocket`] when unbound), leaving their egress gates
+  /// untouched.
+  #[inline]
+  pub const fn target_families(&self) -> [bool; 2] {
+    self.target_families
   }
 
   /// Destination socket address (typically the mDNS multicast group).

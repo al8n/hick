@@ -469,6 +469,7 @@ where
     if let Some(route) = services.get_mut(key) {
       route.proto.handle_event(event, now, flood);
     }
+    self.endpoint.drain_host_rescue_handoff(key);
   }
 
   /// The HOST half of the conflict fan-out, for the QR=0 authority path whose

@@ -937,6 +937,8 @@ where
 
     // The renamed-away name's TTL=0 goodbye, modelled as its own detached item.
     self.drain_rename_goodbye(key, now);
+    // Transfer any pending shared-host rescue if this route regressed/conflicted.
+    self.drain_host_rescue_handoff(key);
     outcome
   }
 
@@ -1296,34 +1298,60 @@ where
       // FAMILY directly from this confirmed multicast transmission (covering
       // both announcements and multicast query responses), honoring RFC 6762
       // §10.2's 1-second cache-flush grace period for changed identities.
-      // Also capture confirmed host-address rescues so same-host siblings
-      // defer overlapping ordinary multicast responses for 1 second (§6).
+      // Also coordinate ALL confirmed complete host A / AAAA multicasts across
+      // live same-host siblings (settling matching rescues by family and
+      // recording bounded post-handoff §6 spacing).
       let post_mcast = mcast_emitted.map(|mcast| {
         let svc_handle = route.proto.has_fully_announced().handle();
-        let host_rescue = mcast.was_rescue
-          && (!mcast.emitted.a_slice().is_empty() || !mcast.emitted.aaaa_slice().is_empty());
+        let a_addrs = route.proto.records().a_addrs_slice();
+        let aaaa_addrs = route.proto.records().aaaa_addrs_slice();
+        let full_a = !a_addrs.is_empty()
+          && a_addrs.iter().all(|ip| mcast.emitted.a_slice().contains(ip));
+        let full_aaaa = !aaaa_addrs.is_empty()
+          && aaaa_addrs
+            .iter()
+            .all(|ip| mcast.emitted.aaaa_slice().contains(ip));
         (
           svc_handle,
           route.name().clone(),
           route.host().clone(),
-          mcast.emitted,
-          mcast.accepted_at,
-          host_rescue,
+          mcast,
+          full_a,
+          full_aaaa,
         )
       });
       (confirm, post_mcast)
     };
-    if let Some((svc_handle, name, host, emitted, accepted_at, host_rescue)) = reclaim_work {
-      if host_rescue {
+    if let Some((svc_handle, name, host, mcast, full_a, full_aaaa)) = reclaim_work {
+      if full_a || full_aaaa {
+        let [s4, s6] = mcast.spaced_at;
+        let delivered_on = [s4.is_some(), s6.is_some()];
         for (_, r) in self.services.iter_mut() {
           if r.withdrawing || r.handle() == svc_handle || !r.host().same_owner(&host) {
             continue;
           }
-          r.proto.note_sibling_host_rescue(&emitted, accepted_at);
+          if full_a {
+            r.proto
+              .note_sibling_host_mcast_a(now, mcast.spaced_at, delivered_on, mcast.was_rescue);
+          }
+          if full_aaaa {
+            r.proto.note_sibling_host_mcast_aaaa(
+              now,
+              mcast.spaced_at,
+              delivered_on,
+              mcast.was_rescue,
+            );
+          }
         }
       }
       if !self.withdrawals.is_empty() {
-        self.reclaim_detached_goodbyes(svc_handle, &name, &emitted, accepted_at, false);
+        self.reclaim_detached_goodbyes(
+          svc_handle,
+          &name,
+          &mcast.emitted,
+          mcast.accepted_at,
+          false,
+        );
       }
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
@@ -1369,6 +1397,7 @@ where
     if let Some(route) = services.get_mut(key) {
       route.proto.handle_event(event, now, flood);
     }
+    self.drain_host_rescue_handoff(key);
   }
 
   /// Test-only: what a registered service says a §10.1 goodbye must retract.
@@ -1521,6 +1550,19 @@ where
     let Some(key) = self.service_key(handle) else {
       return false;
     };
+    // BEFORE the route goes: capture any pending shared-host rescue obligation
+    // and its post-handoff spacing so a surviving same-host sibling adopts it
+    // instead of letting a retiring sender discard a live address rescue.
+    let handoff = self.services.get_mut(key).and_then(|route| {
+      route.proto.take_host_rescue_handoff().map(|h| {
+        (
+          route.host().clone(),
+          h,
+          route.proto.latest_multicast_a_spacing(),
+          route.proto.latest_multicast_aaaa_spacing(),
+        )
+      })
+    });
     // BEFORE the route goes: what this service put on the wire outlives it, and
     // once the name is released there is nothing left to say it was ours. The
     // MULTICAST half is the screen's, because it asks what could still be
@@ -1533,6 +1575,9 @@ where
       self.retain_relinquished(snapshot.records, snapshot.multicast, now);
     }
     let removed = self.services.try_remove(key).is_some();
+    if let Some((host, h, a_spaced, aaaa_spaced)) = handoff {
+      self.transfer_host_rescue_handoff(None, &host, h, a_spaced, aaaa_spaced);
+    }
     // Force-remove is a NO-goodbye primitive: also drop any ROUTE-attached
     // withdrawal item for this handle. Otherwise removing the route (and thus
     // the name guard) would let the same name be re-registered while a stale

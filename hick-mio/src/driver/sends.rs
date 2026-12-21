@@ -367,21 +367,46 @@ impl FamilyWireGate {
 pub(crate) struct WireGate<'a> {
   gate: &'a FamilyWireGate,
   min_gap: Duration,
+  target_families: [bool; 2],
 }
 
 impl<'a> WireGate<'a> {
   /// `min_gap` is the core's own per-family minimum for this datagram's kind. A
   /// zero one is ungated; see [`FamilyWireGate::open`].
+  #[cfg_attr(not(test), allow(dead_code))]
   pub(crate) const fn new(gate: &'a FamilyWireGate, min_gap: Duration) -> Self {
-    Self { gate, min_gap }
+    Self {
+      gate,
+      min_gap,
+      target_families: [true, true],
+    }
+  }
+
+  /// Like [`Self::new`], additionally restricting multicast admission to the
+  /// families enabled in `target_families` (`[v4, v6]`).
+  pub(crate) const fn with_target_families(
+    gate: &'a FamilyWireGate,
+    min_gap: Duration,
+    target_families: [bool; 2],
+  ) -> Self {
+    Self {
+      gate,
+      min_gap,
+      target_families,
+    }
   }
 }
 
 impl FamilyAdmission for WireGate<'_> {
   fn admits(&self, family: Family) -> bool {
     self
-      .gate
-      .open(family.index(), StdInstant::now(), self.min_gap)
+      .target_families
+      .get(family.index())
+      .copied()
+      .unwrap_or(true)
+      && self
+        .gate
+        .open(family.index(), StdInstant::now(), self.min_gap)
   }
 }
 
@@ -451,6 +476,7 @@ impl FamilyAdmission for WireGate<'_> {
 /// Each family is now asked at its own offer, inside [`Sockets::send_one`] and
 /// immediately before that family's syscall — see [`WireGate`] and
 /// [`FamilyAdmission`]. Nothing carries a decision from one family to the other.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn send_and_credit(
   sockets: &mut Sockets,
   selfsend: &mut SelfSendTracker,
@@ -460,7 +486,34 @@ pub(crate) fn send_and_credit(
   dst: SocketAddr,
   min_gap: Duration,
 ) -> SendSummary {
-  let report = sockets.send_to(body, dst, &WireGate::new(gate, min_gap));
+  send_and_credit_families(
+    sockets,
+    selfsend,
+    health,
+    gate,
+    body,
+    dst,
+    min_gap,
+    [true, true],
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_and_credit_families(
+  sockets: &mut Sockets,
+  selfsend: &mut SelfSendTracker,
+  health: &mut SendHealth,
+  gate: &mut FamilyWireGate,
+  body: &[u8],
+  dst: SocketAddr,
+  min_gap: Duration,
+  target_families: [bool; 2],
+) -> SendSummary {
+  let report = sockets.send_to(
+    body,
+    dst,
+    &WireGate::with_target_families(gate, min_gap, target_families),
+  );
   if report.loops_back {
     for (family, outcome) in report.per_family() {
       // The wall stamp ORDERS the credit against its echo, and is pre-syscall so

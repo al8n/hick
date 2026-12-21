@@ -503,7 +503,55 @@ impl RescueRecords {
   }
 }
 
-/// Whether a candidate ordinary multicast response overlaps a rescue sent
+/// Pending shared-host (A / AAAA) rescue obligations extracted when a selected
+/// sender retires or leaves an authoritative state so the endpoint can transfer
+/// them to a surviving eligible same-host sibling without losing the original
+/// deadline or per-family obligations.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostRescueHandoff<I> {
+  pub(crate) any_a: bool,
+  pub(crate) any_aaaa: bool,
+  pub(crate) v4_a: bool,
+  pub(crate) v4_aaaa: bool,
+  pub(crate) v6_a: bool,
+  pub(crate) v6_aaaa: bool,
+  pub(crate) due: I,
+  pub(crate) until: I,
+}
+
+impl<I: Instant> HostRescueHandoff<I> {
+  #[inline]
+  pub(crate) const fn has_a(&self) -> bool {
+    self.any_a || self.v4_a || self.v6_a
+  }
+
+  #[inline]
+  pub(crate) const fn has_aaaa(&self) -> bool {
+    self.any_aaaa || self.v4_aaaa || self.v6_aaaa
+  }
+
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    !self.has_a() && !self.has_aaaa()
+  }
+
+  pub(crate) fn merge(&mut self, other: Self) {
+    self.any_a |= other.any_a;
+    self.any_aaaa |= other.any_aaaa;
+    self.v4_a |= other.v4_a;
+    self.v4_aaaa |= other.v4_aaaa;
+    self.v6_a |= other.v6_a;
+    self.v6_aaaa |= other.v6_aaaa;
+    if other.due < self.due {
+      self.due = other.due;
+    }
+    if other.until > self.until {
+      self.until = other.until;
+    }
+  }
+}
+
+/// Whether a candidate ordinary multicast transmit overlaps a rescue sent
 /// inside RFC 6762 §6's 1-second per-interface floor.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(super) enum RescueOverlap<I> {
@@ -545,7 +593,7 @@ impl<I> Default for MulticastFreshness<I> {
   }
 }
 
-fn max_instant_opt<I: Instant>(slot: &mut Option<I>, candidate: Option<I>) {
+pub(super) fn max_instant_opt<I: Instant>(slot: &mut Option<I>, candidate: Option<I>) {
   if let Some(c) = candidate {
     *slot = Some(match *slot {
       Some(prev) if prev >= c => prev,
