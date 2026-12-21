@@ -129,6 +129,10 @@ where
           ceiling_at,
           final_attempt: [false, false],
           offered: [false, false],
+          nsec_owed: [0, 0],
+          nsec_next_at: [now, now],
+          nsec_final_attempt: [false, false],
+          nsec_offered: [false, false],
           route: Some(handle),
           // Route-attached: already holds its name via the route table (the
           // duplicate-name scan in `try_register_service`), so the detached-only
@@ -227,6 +231,10 @@ where
           ceiling_at,
           final_attempt: [false, false],
           offered: [false, false],
+          nsec_owed: [0, 0],
+          nsec_next_at: [now, now],
+          nsec_final_attempt: [false, false],
+          nsec_offered: [false, false],
           route: None,
           // A rename-COLLISION teardown's old name must be retracted before reuse
           // (the dead service has no live re-announcer); a SURVIVING rename's old
@@ -317,14 +325,16 @@ where
       scratch: &mut [u8],
     ) -> Option<WithdrawalTransmit> {
       loop {
-        // Select the due item with the earliest outstanding `next_at` across
-        // its due family(ies) (first index breaks ties deterministically), so
-        // an item or family repeatedly hitting short backoff never starves an
-        // earlier-due sibling or transport family when polling periodically.
+        // Select the due item + lane with the earliest outstanding `next_at`
+        // across its due family(ies) (first index, Primary before NsecOnly,
+        // breaks ties deterministically), so an item or family repeatedly
+        // hitting short backoff never starves an earlier-due sibling, family,
+        // or separated NSEC lane when polling periodically.
         struct DueCandidate<I> {
           idx: usize,
           token: WithdrawalToken,
           route: Option<ServiceHandle>,
+          lane: WithdrawalLane,
           due_v4: Option<bool>,
           due_v6: Option<bool>,
           next_v4: I,
@@ -333,40 +343,99 @@ where
         }
         let mut best: Option<DueCandidate<I>> = None;
         for (idx, (tok, w)) in self.withdrawals.iter().enumerate() {
-          let [o4, o6] = w.owed;
-          let [n4, n6] = w.next_at;
-          let [f4, f6] = w.final_attempt;
-          let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
-          let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
-          let earliest = match (d4, d6) {
-            (Some(_), Some(_)) => n4.min(n6),
-            (Some(_), None) => n4,
-            (None, Some(_)) => n6,
-            (None, None) => continue,
-          };
-          if best.as_ref().is_none_or(|b| earliest < b.earliest) {
-            best = Some(DueCandidate {
-              idx,
-              token: *tok,
-              route: w.route,
-              due_v4: d4,
-              due_v6: d6,
-              next_v4: n4,
-              next_v6: n6,
-              earliest,
-            });
+          for (lane, owed, next_at, final_attempt) in [
+            (WithdrawalLane::Primary, w.owed, w.next_at, w.final_attempt),
+            (
+              WithdrawalLane::NsecOnly,
+              w.nsec_owed,
+              w.nsec_next_at,
+              w.nsec_final_attempt,
+            ),
+          ] {
+            let [o4, o6] = owed;
+            let [n4, n6] = next_at;
+            let [f4, f6] = final_attempt;
+            let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
+            let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
+            let earliest = match (d4, d6) {
+              (Some(_), Some(_)) => n4.min(n6),
+              (Some(_), None) => n4,
+              (None, Some(_)) => n6,
+              (None, None) => continue,
+            };
+            if best.as_ref().is_none_or(|b| earliest < b.earliest) {
+              best = Some(DueCandidate {
+                idx,
+                token: *tok,
+                route: w.route,
+                lane,
+                due_v4: d4,
+                due_v6: d6,
+                next_v4: n4,
+                next_v6: n6,
+                earliest,
+              });
+            }
           }
         }
         let DueCandidate {
           idx,
           token,
           route,
+          lane,
           due_v4,
           due_v6,
           next_v4,
           next_v6,
           ..
         } = best?;
+
+        if lane == WithdrawalLane::NsecOnly {
+          let offer = [due_v4.is_some(), due_v6.is_some()];
+          let is_final = [due_v4 == Some(true), due_v6 == Some(true)];
+          let (debt, encoded) = {
+            let (_, w) = self.withdrawals.get(idx)?;
+            let [no4, no6] = w.nsec_owed;
+            let [off4, off6] = offer;
+            let debt = FamilyDebt::new([if off4 { no4 } else { 0 }, if off6 { no6 } else { 0 }]);
+            let encoded = crate::service::write_goodbye(
+              &w.records,
+              scratch,
+              false,
+              false,
+              false,
+              &crate::service::EmittedSubtypes::None,
+              true,
+              core::iter::empty(),
+              core::iter::empty(),
+              true,
+              true,
+            );
+            (debt, encoded)
+          };
+          match encoded {
+            Ok(len) => {
+              if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+                w.offered = [false, false];
+                w.nsec_offered = offer;
+                let [fin4, fin6] = is_final;
+                let [wnf4, wnf6] = &mut w.nsec_final_attempt;
+                *wnf4 |= fin4;
+                *wnf6 |= fin6;
+              }
+              return Some(WithdrawalTransmit::new(
+                crate::service::multicast_dst(),
+                len,
+                token,
+                debt,
+              ));
+            }
+            Err(_) => {
+              self.advance_after_encode_failure(idx, now, WithdrawalLane::NsecOnly, offer, is_final);
+              continue;
+            }
+          }
+        }
 
         // Sibling-retained host addresses, recomputed per transport family each
         // round into owned Vecs (releasing the `self.services` borrow before we
@@ -485,6 +554,7 @@ where
         match encoded {
           Ok(len) => {
             if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+              w.nsec_offered = [false, false];
               w.offered = offer;
               let [fin4, fin6] = is_final;
               let [wf4, wf6] = &mut w.final_attempt;
@@ -498,23 +568,61 @@ where
               debt,
             ));
           }
+          Err(crate::error::EncodeError::BufferTooSmall(_)) => {
+            // If the combined goodbye (positive records + trailing NSEC)
+            // overflowed `scratch`, split NSEC into its independent withdrawal
+            // lane so neither positive records nor the TTL=0 NSEC are discarded
+            // when a prior announcement + KAS-filtered response unioned them.
+            let mut split_any = false;
+            if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+              let [off4, off6] = offer;
+              let [owned4, owned6] = &mut w.owned;
+              let [o4, o6] = w.owed;
+              let [n4, n6] = w.next_at;
+              let [f4, f6] = w.final_attempt;
+              let [no4, no6] = &mut w.nsec_owed;
+              let [nn4, nn6] = &mut w.nsec_next_at;
+              let [nf4, nf6] = &mut w.nsec_final_attempt;
+              if off4 && owned4.nsec() && family_has_positive(owned4, &retained_v4) {
+                owned4.clear_nsec();
+                *no4 = (*no4).max(o4);
+                *nn4 = n4;
+                *nf4 = f4;
+                split_any = true;
+              }
+              if off6 && owned6.nsec() && family_has_positive(owned6, &retained_v6) {
+                owned6.clear_nsec();
+                *no6 = (*no6).max(o6);
+                *nn6 = n6;
+                *nf6 = f6;
+                split_any = true;
+              }
+            }
+            if split_any {
+              continue;
+            }
+            self.advance_after_encode_failure(idx, now, WithdrawalLane::Primary, offer, is_final);
+            continue;
+          }
           Err(_) => {
-            self.advance_after_encode_failure(idx, now, offer, is_final);
+            self.advance_after_encode_failure(idx, now, WithdrawalLane::Primary, offer, is_final);
             continue;
           }
         }
       }
     }
 
-    /// Encode-failure scan-progress for one withdrawal item.
+    /// Encode-failure scan-progress for one withdrawal item lane.
     ///
     /// Pushes only the families attempted in `offer` past `now` (or marks their
     /// `final_attempt` flag when past ceiling) so an unencodable goodbye cannot
-    /// head-of-line block other items or the other family's distinct payload.
-    pub(crate) fn advance_after_encode_failure(
+    /// head-of-line block other items, the other lane, or the other family's
+    /// distinct payload.
+    fn advance_after_encode_failure(
       &mut self,
       idx: usize,
       now: I,
+      lane: WithdrawalLane,
       offer: [bool; 2],
       is_final: [bool; 2],
     ) {
@@ -522,10 +630,13 @@ where
         return;
       };
       w.offered = [false, false];
+      w.nsec_offered = [false, false];
       let [off4, off6] = offer;
       let [fin4, fin6] = is_final;
-      let [n4, n6] = &mut w.next_at;
-      let [f4, f6] = &mut w.final_attempt;
+      let ([n4, n6], [f4, f6]) = match lane {
+        WithdrawalLane::Primary => (&mut w.next_at, &mut w.final_attempt),
+        WithdrawalLane::NsecOnly => (&mut w.nsec_next_at, &mut w.nsec_final_attempt),
+      };
       let next_due = next_schedule_after(now, WITHDRAWAL_RETRY_BACKOFF, w.ceiling_at);
       for (offered, final_flag, next_at, final_attempt) in
         [(off4, fin4, n4, f4), (off6, fin6, n6, f6)]
@@ -671,11 +782,12 @@ where
           .records
           .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
         let subtypes_left = !item.records.subtype_names().is_empty();
-        for (((half, debt), offered), nsec_done) in item
+        for ((((half, debt), offered), (nsec_debt, nsec_off)), nsec_done) in item
           .owned
           .iter_mut()
           .zip(item.owed.iter_mut())
           .zip(item.offered.iter_mut())
+          .zip(item.nsec_owed.iter_mut().zip(item.nsec_offered.iter_mut()))
           .zip(nsec_superseded)
         {
           half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes, !nsec_done);
@@ -688,6 +800,10 @@ where
             *debt = 0;
             *offered = false;
           }
+          if nsec_done {
+            *nsec_debt = 0;
+            *nsec_off = false;
+          }
         }
         // …and the SCREEN's half narrows in lockstep, so it never answers for
         // more than the goodbye half does. `multicast` is a subset of `owned` by
@@ -698,7 +814,56 @@ where
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.
-        item.owed != [0, 0]
+        item.owed != [0, 0] || item.nsec_owed != [0, 0]
+      });
+    }
+
+    /// Apply per-family multicast NSEC supersession on reclaimable detached
+    /// goodbyes for `name` BEFORE the full-announcement gate flips true.
+    ///
+    /// When a same-name replacement delivers a multicast announcement carrying
+    /// a fresh cache-flushed §6.1 NSEC on one family (partial delivery), the
+    /// old detached goodbye must immediately stop emitting TTL=0 NSEC on that
+    /// family so it cannot retract the replacement's fresh negative entry,
+    /// while preserving NSEC debt on missed families and leaving all positive
+    /// records (including dropped subtype PTRs) untouched until full reclaim.
+    pub(crate) fn supersede_detached_nsec(
+      &mut self,
+      name: &Name,
+      nsec_superseded: [bool; 2],
+    ) {
+      if !self
+        .withdrawals
+        .iter()
+        .any(|(_, item)| reclaimable_for(item, name))
+      {
+        return;
+      }
+      self.withdrawals.retain_mut(|(_, item)| {
+        if !reclaimable_for(item, name) {
+          return true;
+        }
+        for ((((half, mcast), (debt, offered)), (nsec_debt, nsec_off)), nsec_done) in item
+          .owned
+          .iter_mut()
+          .zip(item.multicast.iter_mut())
+          .zip(item.owed.iter_mut().zip(item.offered.iter_mut()))
+          .zip(item.nsec_owed.iter_mut().zip(item.nsec_offered.iter_mut()))
+          .zip(nsec_superseded)
+        {
+          if !nsec_done {
+            continue;
+          }
+          half.clear_nsec();
+          mcast.clear_nsec();
+          if half.is_empty() {
+            *debt = 0;
+            *offered = false;
+          }
+          *nsec_debt = 0;
+          *nsec_off = false;
+        }
+        item.owed != [0, 0] || item.nsec_owed != [0, 0]
       });
     }
 
@@ -815,16 +980,21 @@ where
       let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
         return;
       };
-      let offered = core::mem::take(&mut w.offered);
-      if offered == [false, false] {
+      let offered_primary = core::mem::take(&mut w.offered);
+      let offered_nsec = core::mem::take(&mut w.nsec_offered);
+      let (offered, lane_owed, lane_next_at) = if offered_primary != [false, false] {
+        (offered_primary, &mut w.owed, &mut w.next_at)
+      } else if offered_nsec != [false, false] {
+        (offered_nsec, &mut w.nsec_owed, &mut w.nsec_next_at)
+      } else {
         return;
-      }
+      };
       let mut progressed = false;
       // Apply outcomes only to families that were actually offered this round
       // AND still owe debt, preserving independent per-family retry schedules
-      // when tailored single-family payloads were emitted.
-      let owed = &mut w.owed;
-      for ((debt, attempt), was_offered) in owed.iter_mut().zip([v4, v6]).zip(offered) {
+      // when tailored single-family payloads or a separated NSEC lane were
+      // emitted.
+      for ((debt, attempt), was_offered) in lane_owed.iter_mut().zip([v4, v6]).zip(offered) {
         if !was_offered || *debt == 0 {
           continue;
         }
@@ -837,11 +1007,11 @@ where
           WithdrawalSend::WriteOff => *debt = 0,
         }
       }
-      if w.owed == [0, 0] {
-        // Every family's debt is settled: expose an immediate deadline so a
-        // deadline-driven caller drains and frees the route without waiting
-        // another resend interval or the anti-pin ceiling.
-        w.next_at = [now, now];
+      if *lane_owed == [0, 0] {
+        // Every family's debt on this lane is settled: expose an immediate
+        // deadline so a deadline-driven caller drains and frees the route once
+        // both lanes settle without waiting another resend interval or ceiling.
+        *lane_next_at = [now, now];
         return;
       }
       let gap = if progressed {
@@ -851,7 +1021,7 @@ where
       };
       let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
       let [off4, off6] = offered;
-      let [n4, n6] = &mut w.next_at;
+      let [n4, n6] = lane_next_at;
       for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
         if was_offered {
           *next_at = next_due;
@@ -905,9 +1075,12 @@ where
         .withdrawals
         .iter()
         .filter(|(_, w)| {
-          let [o4, o6] = w.owed;
-          let [f4, f6] = w.final_attempt;
-          w.owed == [0, 0] || (now >= w.ceiling_at && (o4 == 0 || f4) && (o6 == 0 || f6))
+          let lane_done = |owed: [u8; 2], fin: [bool; 2]| {
+            let [o4, o6] = owed;
+            let [f4, f6] = fin;
+            owed == [0, 0] || (now >= w.ceiling_at && (o4 == 0 || f4) && (o6 == 0 || f6))
+          };
+          lane_done(w.owed, w.final_attempt) && lane_done(w.nsec_owed, w.nsec_final_attempt)
         })
         .map(|(t, _)| *t)
         .collect();
@@ -986,9 +1159,15 @@ where
     // production `note_withdrawal_result` strictly consumes recorded offers.
     if let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token)
       && w.offered == [false, false]
+      && w.nsec_offered == [false, false]
     {
       let [o4, o6] = w.owed;
-      w.offered = [o4 > 0, o6 > 0];
+      if w.owed != [0, 0] {
+        w.offered = [o4 > 0, o6 > 0];
+      } else {
+        let [no4, no6] = w.nsec_owed;
+        w.nsec_offered = [no4 > 0, no6 > 0];
+      }
     }
     self.note_withdrawal_result(token, now, v4.as_attempt(now), v6.as_attempt(now));
   }
@@ -1018,7 +1197,11 @@ where
       .withdrawals
       .iter()
       .find(|(_, w)| w.route == Some(handle))
-      .map(|(_, w)| w.owed)
+      .map(|(_, w)| {
+        let [o4, o6] = w.owed;
+        let [no4, no6] = w.nsec_owed;
+        [o4.max(no4), o6.max(no6)]
+      })
   }
 
   /// Test-only: the PER-FAMILY resend budget (`[v4, v6]`) of the DETACHED
@@ -1037,7 +1220,11 @@ where
             .as_str()
             .eq_ignore_ascii_case(instance.as_str())
       })
-      .map(|(_, w)| w.owed)
+      .map(|(_, w)| {
+        let [o4, o6] = w.owed;
+        let [no4, no6] = w.nsec_owed;
+        [o4.max(no4), o6.max(no6)]
+      })
   }
 
   /// Test-only: the next scheduled send time of the ROUTE-attached withdrawal
@@ -1051,17 +1238,28 @@ where
       .map(|(_, w)| {
         let [o4, o6] = w.owed;
         let [n4, n6] = w.next_at;
-        match (o4 > 0, o6 > 0) {
-          (true, true) => n4.min(n6),
-          (true, false) => n4,
-          (false, true) => n6,
-          (false, false) => n4.min(n6),
+        let [no4, no6] = w.nsec_owed;
+        let [nn4, nn6] = w.nsec_next_at;
+        let mut earliest: Option<I> = None;
+        for (owed, next) in [(o4, n4), (o6, n6), (no4, nn4), (no6, nn6)] {
+          if owed > 0 {
+            earliest = Some(match earliest {
+              Some(prev) if prev <= next => prev,
+              _ => next,
+            });
+          }
         }
+        earliest.unwrap_or_else(|| n4.min(n6).min(nn4).min(nn6))
       })
   }
 }
 
 cfg_heap! {
+  #[derive(Copy, Clone, Eq, PartialEq)]
+  enum WithdrawalLane {
+    Primary,
+    NsecOnly,
+  }
   /// Is `item` a RECLAIMABLE detached goodbye for `name` — a SURVIVING §9
   /// rename's renamed-away old name, which a replacement at that name may
   /// reclaim?
@@ -1117,7 +1315,7 @@ cfg_heap! {
     }
   }
 
-  fn family_has_retractable(
+  fn family_has_positive(
     owned: &crate::service::EmittedRecords,
     retained: &[core::net::IpAddr],
   ) -> bool {
@@ -1125,7 +1323,6 @@ cfg_heap! {
       || owned.srv()
       || owned.txt()
       || owned.subtypes()
-      || owned.nsec()
       || owned
         .a_slice()
         .iter()
@@ -1134,6 +1331,13 @@ cfg_heap! {
         .aaaa_slice()
         .iter()
         .any(|ip| !retained.contains(&core::net::IpAddr::V6(*ip)))
+  }
+
+  fn family_has_retractable(
+    owned: &crate::service::EmittedRecords,
+    retained: &[core::net::IpAddr],
+  ) -> bool {
+    owned.nsec() || family_has_positive(owned, retained)
   }
 
   fn resolved_subtypes<'a>(

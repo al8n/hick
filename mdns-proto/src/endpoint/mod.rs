@@ -392,6 +392,19 @@ cfg_heap! {
     /// `note_withdrawal_result` so a tailored single-family payload updates
     /// only the family it was emitted for.
     offered: [bool; 2],
+    /// Separate per-family TTL=0 NSEC withdrawal lane, populated ONLY when a
+    /// combined goodbye (positive records + NSEC) overflows `scratch` on a
+    /// family (`EncodeError::BufferTooSmall`). Keeping this lane on the same
+    /// `WithdrawalItem` preserves route ownership, `holds_name`, `ceiling_at`,
+    /// and `drain_completed_withdrawals` semantics until both lanes settle.
+    nsec_owed: [u8; 2],
+    /// When the next standalone TTL=0 NSEC send is due per family (`[v4, v6]`).
+    nsec_next_at: [I; 2],
+    /// Per-family final ceiling-attempt flag for the separated NSEC lane.
+    nsec_final_attempt: [bool; 2],
+    /// Which families were offered the most recent standalone NSEC goodbye
+    /// datagram for this item (`[v4, v6]`). Mutually exclusive with `offered`.
+    nsec_offered: [bool; 2],
     /// The route this item relates to. `Some(handle)` is a teardown item HOLDING
     /// the route (blocks name-reuse, freed + reported on completion, withdraws host
     /// addresses); `None` is a detached old-name item (no route, no host, completes

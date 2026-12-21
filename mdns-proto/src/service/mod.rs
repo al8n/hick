@@ -545,6 +545,17 @@ cfg_heap! {
   probe_count: u8,
   announce_count: u8,
   rename_attempt: u32,
+  /// Upper bound for the single bounded wrap during one consecutive unresolved
+  /// rename streak (`None` until a rename begins; cleared when ownership is
+  /// established). Captures the highest suffix below (or equal to, when the
+  /// starting name had a zero-padded suffix whose canonical spelling differs)
+  /// the starting suffix of the streak, so consecutive peer defeats visit each
+  /// fitting suffix at most once before surfacing terminal `Conflict`.
+  rename_streak_wrap_end: Option<u32>,
+  /// Whether the current consecutive unresolved rename streak has already
+  /// performed its single wrap to `1..=wrap_end`. Cleared when ownership is
+  /// established.
+  rename_wrapped: bool,
   /// Up to 2 pending transmits (a response can ride alongside an announcement
   /// when both deadlines fire at the same `now`).  `poll_transmit` drains one
   /// per call in queue order, so the driver loop emits both in the same poll
@@ -916,6 +927,8 @@ where
       probe_count: 0,
       announce_count: 0,
       rename_attempt: 0,
+      rename_streak_wrap_end: None,
+      rename_wrapped: false,
       pending_transmits: [None, None],
       rng,
       _pending_tx: core::marker::PhantomData,
@@ -972,6 +985,8 @@ where
   #[cfg(all(test, feature = "std", feature = "slab"))]
   pub(crate) fn rename_for_test(&mut self, new_name: crate::Name) {
     self.records.set_instance(new_name);
+    self.rename_streak_wrap_end = None;
+    self.rename_wrapped = false;
     self.reset_advertised_name_state();
   }
 
@@ -1185,10 +1200,10 @@ where
   }
 
   /// Per-family mask `[v4, v6]` of whether this service confirmed-emitted its
-  /// RFC 6762 §6.1 instance NSEC record on each family.
+  /// RFC 6762 §6.1 instance NSEC record on multicast on each family.
   #[inline]
-  pub(crate) const fn nsec_emitted_on(&self) -> [bool; 2] {
-    self.goodbye.all.nsec
+  pub(crate) const fn multicast_nsec_emitted_on(&self) -> [bool; 2] {
+    self.goodbye.multicast.nsec
   }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
@@ -2499,22 +2514,51 @@ where
         // settles on is one the route table will accept — there is no second
         // party to refuse it and no collision arm to write.
         //
-        // Phase 1 walks forward from `seed + 1` using `checked_add(1)` (never
-        // saturating at `u32::MAX`), stopping on overflow or when a wider
-        // suffix exceeds the 63-byte DNS label limit. If phase 1 exhausts
-        // upward without finding a free name and `seed > 1`, phase 2 falls back
-        // to the shorter/lower suffixes `1..seed` (bounded to `taken.len() + 2`
-        // attempts, skipping the current owner and `taken`), so a name like
-        // `<61B>-9` or `name-4294967295` renames to `-1` instead of retiring
-        // into `Conflicting` while shorter suffixes remain free.
+        // Bounded single-pass ring over eligible suffixes per unresolved rename
+        // streak:
+        // - On the first rename of a streak, record `wrap_end`: `0` when `seed`
+        //   is 0; `seed - 1` when the current name already equals canonical
+        //   `-seed` (so `-seed` is not retried); or `seed` inclusive when the
+        //   current name has a zero-padded suffix (e.g. `-01`, `-05`) whose
+        //   canonical `-seed` is a distinct owner.
+        // - Phase 1 walks upward from `seed + 1` via `checked_add(1)` up to
+        //   `u32::MAX` (before wrapping) or `wrap_end` (after wrapping),
+        //   stopping on overflow or when a wider suffix exceeds the 63-byte
+        //   label limit.
+        // - Phase 2 runs at most ONCE per unresolved streak (`!rename_wrapped`)
+        //   over `1..=wrap_end` (capped at `taken.len() + 2` steps), so remote
+        //   peer defeats across a tight label budget visit every fitting suffix
+        //   at most once and surface terminal `Conflict` instead of cycling.
         let chosen = {
           let seed = self.rename_attempt;
+          let wrap_end = *self.rename_streak_wrap_end.get_or_insert_with(|| {
+            if seed == 0 {
+              0
+            } else {
+              let canonical_seed = rename_with_suffix(self.records.instance().as_str(), seed);
+              if crate::Name::try_from_str(&canonical_seed)
+                .is_ok_and(|n| n.same_owner(self.records.instance()))
+              {
+                seed.saturating_sub(1)
+              } else {
+                seed
+              }
+            }
+          });
+          let phase1_cap = if self.rename_wrapped {
+            wrap_end
+          } else {
+            u32::MAX
+          };
           let mut found = None;
           let mut next_attempt = seed;
           for _ in 0..=taken.len() {
             let Some(attempt) = next_attempt.checked_add(1) else {
               break;
             };
+            if attempt > phase1_cap {
+              break;
+            }
             next_attempt = attempt;
             let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
             match crate::Name::try_from_str(&candidate) {
@@ -2526,13 +2570,15 @@ where
                 break;
               }
               // The suffixed name is not a valid DNS name (too long, most
-              // likely). A longer suffix cannot help; fall back to `1..seed`.
+              // likely). A longer suffix cannot help; fall back once to
+              // `1..=wrap_end` if this streak has not wrapped yet.
               Err(_) => break,
             }
           }
-          if found.is_none() && seed > 1 {
+          if found.is_none() && !self.rename_wrapped && wrap_end >= 1 {
+            self.rename_wrapped = true;
             let fallback_limit = taken.len().saturating_add(2);
-            for attempt in (1..seed).take(fallback_limit) {
+            for attempt in (1..=wrap_end).take(fallback_limit) {
               let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
               match crate::Name::try_from_str(&candidate) {
                 Ok(name) if name.same_owner(self.records.instance()) => continue,

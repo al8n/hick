@@ -821,15 +821,23 @@ where
           let [o4, o6] = w.owed;
           let [n4, n6] = w.next_at;
           let [f4, f6] = w.final_attempt;
-          if o4 == 0 && o6 == 0 {
+          let [no4, no6] = w.nsec_owed;
+          let [nn4, nn6] = w.nsec_next_at;
+          let [nf4, nf6] = w.nsec_final_attempt;
+          if o4 == 0 && o6 == 0 && no4 == 0 && no6 == 0 {
             // Already complete (never-announced, sibling-retained-only, or
-            // fully paid): expose an immediate deadline so a deadline-driven
-            // caller drains and releases the route without waiting for the
-            // anti-pin ceiling.
-            return n4.min(n6).min(w.ceiling_at);
+            // fully paid across both lanes): expose an immediate deadline so a
+            // deadline-driven caller drains and releases the route without
+            // waiting for the anti-pin ceiling.
+            return n4.min(n6).min(nn4).min(nn6).min(w.ceiling_at);
           }
           let mut earliest: Option<I> = None;
-          for (owed, next, done_final) in [(o4, n4, f4), (o6, n6, f6)] {
+          for (owed, next, done_final) in [
+            (o4, n4, f4),
+            (o6, n6, f6),
+            (no4, nn4, nf4),
+            (no6, nn6, nf6),
+          ] {
             if owed > 0 && !done_final {
               let cand = next.min(w.ceiling_at);
               earliest = Some(match earliest {

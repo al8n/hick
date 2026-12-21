@@ -5004,3 +5004,269 @@ fn nsec_only_exposure_and_per_family_asymmetry_withdraw_nsec_with_ttl0() {
   );
 }
 
+/// Regression: when a fixed buffer fits all positive goodbye records but fails
+/// when appending the trailing TTL=0 NSEC (e.g. union of a tight-buffer
+/// announcement without NSEC and a later KAS-filtered response with NSEC),
+/// `poll_withdrawal_transmit` must split NSEC into its own independent
+/// withdrawal lane so both positive records and the TTL=0 NSEC are retracted
+/// cleanly rather than retrying the overflowing combined payload until ceiling.
+#[test]
+fn combined_goodbye_overflow_splits_positive_and_nsec_into_separate_datagrams() {
+  use crate::service::{EmittedRecords, EmittedSubtypes, WithdrawalSnapshot};
+
+  let mut e = build_endpoint();
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("TightBuf._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("tight.local.").unwrap();
+  let ip = Ipv4Addr::new(192, 168, 1, 44);
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  recs.add_a(ip);
+  let big_txt = std::vec![b'x'; 220];
+  recs.add_txt_segment(big_txt);
+
+  let mut measure = [0u8; 1500];
+  let pos_len = crate::service::write_goodbye(
+    &recs,
+    &mut measure,
+    true,
+    true,
+    true,
+    &EmittedSubtypes::None,
+    false,
+    core::iter::once(ip),
+    core::iter::empty(),
+    true,
+    true,
+  )
+  .unwrap();
+  let full_len = crate::service::write_goodbye(
+    &recs,
+    &mut measure,
+    true,
+    true,
+    true,
+    &EmittedSubtypes::None,
+    true,
+    core::iter::once(ip),
+    core::iter::empty(),
+    true,
+    true,
+  )
+  .unwrap();
+  assert!(
+    pos_len < full_len,
+    "precondition: NSEC adds bytes beyond positive-only goodbye"
+  );
+
+  let h = e
+    .try_register_service(ServiceSpec::new(recs.clone()), t)
+    .unwrap();
+  let snap = WithdrawalSnapshot::announced(
+    recs,
+    on_both(
+      EmittedRecords::new(
+        true,
+        true,
+        true,
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+        false,
+        true,
+      ),
+      std::vec![ip],
+      std::vec::Vec::new(),
+    ),
+  );
+  e.begin_withdrawal(h, snap, t);
+
+  // Buffer sized strictly to `pos_len`: fits positive records, rejects combined
+  // positive + NSEC with `BufferTooSmall`.
+  let mut tight = std::vec![0u8; pos_len];
+  let mut saw_positive_rounds = 0u32;
+  let mut saw_nsec_rounds = 0u32;
+  let mut done: std::vec::Vec<ServiceHandle> = std::vec::Vec::new();
+  for _ in 0..super::super::WITHDRAWAL_SENDS {
+    // Poll 1 at `t`: positive goodbye (PTR, SRV, TXT, A; 0 NSECs).
+    let tx_pos = e
+      .poll_withdrawal_transmit(t, &mut tight)
+      .expect("positive goodbye must fit after splitting out NSEC");
+    let r_pos = MessageReader::try_parse(&tight[..tx_pos.len()]).unwrap();
+    assert!(
+      r_pos.answers().count() >= 4,
+      "positive goodbye must retract PTR/SRV/TXT/A"
+    );
+    assert!(
+      r_pos.additional().all(|rr| rr.rtype() != ResourceType::Nsec),
+      "split positive datagram carries no NSEC"
+    );
+    e.note_withdrawal_sends(
+      tx_pos.token(),
+      t,
+      super::super::WithdrawalSend::Sent,
+      super::super::WithdrawalSend::Sent,
+    );
+    saw_positive_rounds += 1;
+
+    // Poll 2 immediately at the same `t`: standalone TTL=0 NSEC in Additional.
+    let tx_nsec = e
+      .poll_withdrawal_transmit(t, &mut tight)
+      .expect("separated NSEC lane must emit standalone TTL=0 NSEC");
+    let r_nsec = MessageReader::try_parse(&tight[..tx_nsec.len()]).unwrap();
+    assert_eq!(r_nsec.answers().count(), 0);
+    let nsecs: std::vec::Vec<_> = r_nsec
+      .additional()
+      .filter(|rr| rr.rtype() == ResourceType::Nsec)
+      .collect();
+    assert_eq!(nsecs.len(), 1);
+    assert_eq!(nsecs[0].ttl(), 0);
+    assert!(nsecs[0].mdns_class().high_bit());
+    e.note_withdrawal_sends(
+      tx_nsec.token(),
+      t,
+      super::super::WithdrawalSend::Sent,
+      super::super::WithdrawalSend::Sent,
+    );
+    saw_nsec_rounds += 1;
+
+    e.drain_completed_withdrawals(t, &mut done);
+    t = t
+      .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap();
+  }
+  assert_eq!(saw_positive_rounds, u32::from(super::super::WITHDRAWAL_SENDS));
+  assert_eq!(saw_nsec_rounds, u32::from(super::super::WITHDRAWAL_SENDS));
+  assert_eq!(
+    done,
+    std::vec![h],
+    "route frees cleanly once both split lanes complete"
+  );
+}
+
+/// Regression: partial multicast delivery of a reclaiming replacement must
+/// supersede the detached goodbye's NSEC on the delivered family immediately
+/// (before `has_fully_announced` flips true), so the old goodbye cannot retract
+/// the replacement's fresh NSEC while preserving NSEC debt on missed families
+/// and dropped subtype PTRs.
+#[test]
+fn partial_delivery_supersedes_detached_nsec_per_family_before_full_announce() {
+  use crate::service::{EmittedRecords, RenameGoodbyeHandoff};
+
+  let mut e = build_endpoint();
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("PartialNsec._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("partial.local.").unwrap();
+
+  let mut old_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  old_recs.add_subtype("_old").unwrap();
+  let old_sub = old_recs.subtype_names()[0].clone();
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      old_recs,
+      on_both(
+        EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          true,
+          true,
+        ),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    now,
+    false,
+  );
+
+  // Replacement reclaims `inst` without `_old`.
+  let mut new_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  new_recs.add_a(Ipv4Addr::new(192, 168, 1, 77));
+  let h = e.try_register_service(ServiceSpec::new(new_recs), now).unwrap();
+
+  // Drive probing to Announcing(0).
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..20 {
+    if matches!(svc_state(&e, h), crate::ServiceState::Announcing(0)) {
+      break;
+    }
+    now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+    e.handle_service_timeout(h, now).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(h, now, &mut buf) {
+      e.note_service_delivery(h, now, TransmitDelivery::ALL);
+    }
+  }
+  assert!(matches!(svc_state(&e, h), crate::ServiceState::Announcing(0)));
+
+  // First announcement delivered on IPv4 ONLY: `has_fully_announced` is still
+  // false, yet IPv4's fresh NSEC must already be protected from the old goodbye.
+  now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+  e.handle_service_timeout(h, now).unwrap();
+  assert!(e.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
+  e.note_service_delivery(h, now, TransmitDelivery::V4_ONLY);
+  assert!(!e.service(h).unwrap().has_fully_announced().get());
+
+  // Poll detached goodbye at `now`: v4 and v6 payloads now differ (v4 has no
+  // NSEC, v6 still owes NSEC), so IPv4 is emitted without NSEC and IPv6 still
+  // emits TTL=0 NSEC.
+  let tx_v4 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(tx_v4.debt().v4_owed() && !tx_v4.debt().v6_owed());
+  let r_v4 = MessageReader::try_parse(&buf[..tx_v4.len()]).unwrap();
+  assert!(
+    r_v4.additional().all(|rr| rr.rtype() != ResourceType::Nsec),
+    "IPv4 detached goodbye must not emit TTL=0 NSEC after IPv4 announcement"
+  );
+  e.note_withdrawal_sends(
+    tx_v4.token(),
+    now,
+    super::super::WithdrawalSend::Sent,
+    super::super::WithdrawalSend::WriteOff,
+  );
+
+  let tx_v6 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(!tx_v6.debt().v4_owed() && tx_v6.debt().v6_owed());
+  let r_v6 = MessageReader::try_parse(&buf[..tx_v6.len()]).unwrap();
+  assert!(
+    r_v6
+      .additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec && rr.ttl() == 0),
+    "IPv6 missed the announcement so its detached goodbye still retracts NSEC"
+  );
+  e.note_withdrawal_sends(
+    tx_v6.token(),
+    now,
+    super::super::WithdrawalSend::WriteOff,
+    super::super::WithdrawalSend::Sent,
+  );
+
+  // Next partial announcement delivered on IPv6 ONLY (alternating partial
+  // delivery — `has_fully_announced` stays false, yet IPv6's NSEC is now also
+  // superseded while `_old` subtype PTR remains owed on both families).
+  now = e.poll_service_timeout(h).unwrap_or(now).max(now);
+  e.handle_service_timeout(h, now).unwrap();
+  assert!(e.poll_service_transmit(h, now, &mut buf).unwrap().is_some());
+  e.note_service_delivery(h, now, TransmitDelivery::V6_ONLY);
+  assert!(!e.service(h).unwrap().has_fully_announced().get());
+
+  let tx_both = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(tx_both.debt().v4_owed() && tx_both.debt().v6_owed());
+  let r_both = MessageReader::try_parse(&buf[..tx_both.len()]).unwrap();
+  assert!(
+    r_both
+      .additional()
+      .all(|rr| rr.rtype() != ResourceType::Nsec),
+    "both families now superseded NSEC even under alternating partial delivery"
+  );
+  assert!(
+    r_both
+      .answers()
+      .any(|rr| rr.rtype() == ResourceType::Ptr
+        && Name::from_wire_labels(rr.name().labels())
+          .is_some_and(|n| n.same_owner(&old_sub))),
+    "dropped subtype PTR remains owed until drained"
+  );
+}
+

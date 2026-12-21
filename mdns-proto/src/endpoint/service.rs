@@ -433,7 +433,8 @@ where
       let owns_instance_record = item
         .owned
         .iter()
-        .any(|half| half.srv() || half.txt() || half.nsec());
+        .any(|half| half.srv() || half.txt() || half.nsec())
+        || item.nsec_owed != [0, 0];
       if !item.holds_name && !owns_instance_record {
         continue;
       }
@@ -1257,8 +1258,13 @@ where
     let Some(key) = self.service_key(handle) else {
       return TransmitConfirm::NOTHING;
     };
-    let (confirm, announced_name) = {
-      let Some(route) = self.services.get_mut(key) else {
+    let (confirm, reclaim_work) = {
+      let Self {
+        services,
+        withdrawals,
+        ..
+      } = self;
+      let Some(route) = services.get_mut(key) else {
         return TransmitConfirm::NOTHING;
       };
       let confirm = route.proto.note_transmit_outcome(now, v4, v6);
@@ -1290,20 +1296,31 @@ where
           }
         }
       }
-      // Cloned only when a reclaim is actually owed, which is the rare case: the
-      // gate is the ALL-delivered fact, and this hook runs after every confirm.
+      // Confirmed multicast NSEC supersession applies per family even on
+      // partial delivery (before `has_fully_announced` flips true), so an old
+      // detached goodbye never retracts a replacement's fresh NSEC on a family
+      // that already received it while preserving NSEC debt on missed families.
       let announced = route.proto.has_fully_announced();
-      let announced_name = announced.get().then(|| {
-        (
-          announced.handle(),
+      let multicast_nsec = route.proto.multicast_nsec_emitted_on();
+      let reclaim_work = if announced.get() {
+        Some((
+          Some(announced.handle()),
           route.name().clone(),
-          route.proto.nsec_emitted_on(),
-        )
-      });
-      (confirm, announced_name)
+          multicast_nsec,
+        ))
+      } else if multicast_nsec != [false, false] && !withdrawals.is_empty() {
+        Some((None, route.name().clone(), multicast_nsec))
+      } else {
+        None
+      };
+      (confirm, reclaim_work)
     };
-    if let Some((announced_handle, name, nsec_emitted)) = announced_name {
-      self.reclaim_detached_goodbyes(announced_handle, &name, nsec_emitted);
+    if let Some((full_handle, name, nsec_emitted)) = reclaim_work {
+      if let Some(announced_handle) = full_handle {
+        self.reclaim_detached_goodbyes(announced_handle, &name, nsec_emitted);
+      } else {
+        self.supersede_detached_nsec(&name, nsec_emitted);
+      }
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

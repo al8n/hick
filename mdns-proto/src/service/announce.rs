@@ -356,6 +356,11 @@ where
             // complete: become Established and notify the caller exactly once.
             self.state = ServiceState::Established;
             self.announce_count = 2;
+            // Ownership of the current name is established; clear any
+            // unresolved rename-streak exhaustion state so a future §9
+            // conflict starts a fresh suffix search.
+            self.rename_streak_wrap_end = None;
+            self.rename_wrapped = false;
             self.push_non_terminal_update(ServiceUpdate::Established);
             self.lifecycle_deadline = re_announce_deadline(now, self.records.ttl_secs());
             debug!(

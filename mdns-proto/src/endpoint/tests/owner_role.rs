@@ -1500,7 +1500,7 @@ fn surviving_rename_blocks_cross_role_reuse_until_ttl0_nsec_goodbye_drains() {
     now = e.poll_service_timeout(h).unwrap_or(now).max(now);
     e.handle_service_timeout(h, now).unwrap();
     while let Ok(Some(tx)) = e.poll_service_transmit(h, now, &mut buf) {
-      let bytes = buf.get(..tx.len()).unwrap();
+      let bytes = buf.get(..tx.size()).unwrap();
       let r = MessageReader::try_parse(bytes).unwrap();
       if r.header().flags().is_response()
         && r
@@ -1853,5 +1853,240 @@ fn rename_falls_back_to_shorter_suffixes_at_label_limit_and_u32_ceiling() {
     assert_eq!(deliver_to_service(&mut e, h, &buf[..n], probed_at), 1);
     e.handle_service_timeout(h, probed_at).unwrap();
     assert_eq!(svc_state(&e, h), crate::ServiceState::Conflicting);
+  }
+}
+
+/// Regression: consecutive remote peer defeats across a tight 63-byte label
+/// budget must wrap at most once and then retire cleanly into `Conflicting`
+/// instead of cycling indefinitely between peer-owned names (e.g. `-9 <-> -8`),
+/// while reaching `Established` resets the streak so a later §9 conflict gets a
+/// fresh suffix search.
+#[test]
+fn consecutive_remote_peer_defeats_wrap_once_then_retire_into_conflict() {
+  let now = StdInstant::now();
+  let base61: std::string::String = core::iter::repeat_n('b', 61).collect();
+  let target = Name::try_from_str("h.local.").unwrap();
+
+  // (1) Local siblings hold 1..=7; remote peers defend 9 and 8.
+  // Defeat at 9 -> wraps to 8; defeat at 8 -> retires into Conflicting (no
+  // infinite 9 <-> 8 cycle).
+  {
+    let mut e = build_endpoint();
+    for n in 1..=7u32 {
+      e.try_register_service(
+        spec_of(
+          "_ipp._tcp.local.",
+          &std::format!("{base61}-{n}._ipp._tcp.local."),
+          "sib.local.",
+          &[],
+          true,
+          false,
+        ),
+        now,
+      )
+      .unwrap();
+    }
+    let inst9 = Name::try_from_str(&std::format!("{base61}-9._ipp._tcp.local.")).unwrap();
+    let inst8 = Name::try_from_str(&std::format!("{base61}-8._ipp._tcp.local.")).unwrap();
+    let h = register_probing_successor(&mut e, &inst9, &target, 80, SWEEP_A, now);
+
+    // Defeat 1 at -9 -> wraps to -8.
+    let t1 = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 512];
+    let n1 = build_instance_srv_response(&mut buf, &inst9, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n1], t1), 1);
+    e.handle_service_timeout(h, t1).unwrap();
+    assert_eq!(e.service(h).unwrap().name().as_str(), inst8.as_str());
+    assert_ne!(svc_state(&e, h), crate::ServiceState::Conflicting);
+
+    // Defeat 2 at -8 -> must NOT cycle back to -9; surfaces terminal Conflict.
+    let t2 = probe_once_confirmed(&mut e, h, t1);
+    let n2 = build_instance_srv_response(&mut buf, &inst8, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n2], t2), 1);
+    e.handle_service_timeout(h, t2).unwrap();
+    assert_eq!(
+      svc_state(&e, h),
+      crate::ServiceState::Conflicting,
+      "second remote defeat after wrapping must retire instead of cycling back to -9"
+    );
+  }
+
+  // (2) Establishing ownership on -8 resets the streak: a later §9 conflict on
+  // -8 starts a fresh search and can rename to -9.
+  {
+    let mut e = build_endpoint();
+    for n in 1..=7u32 {
+      e.try_register_service(
+        spec_of(
+          "_ipp._tcp.local.",
+          &std::format!("{base61}-{n}._ipp._tcp.local."),
+          "sib.local.",
+          &[],
+          true,
+          false,
+        ),
+        now,
+      )
+      .unwrap();
+    }
+    let inst9 = Name::try_from_str(&std::format!("{base61}-9._ipp._tcp.local.")).unwrap();
+    let inst8 = Name::try_from_str(&std::format!("{base61}-8._ipp._tcp.local.")).unwrap();
+    let h = register_probing_successor(&mut e, &inst9, &target, 80, SWEEP_A, now);
+
+    let mut t = probe_once_confirmed(&mut e, h, now);
+    let mut buf = std::vec![0u8; 4096];
+    let n1 = build_instance_srv_response(&mut buf, &inst9, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n1], t), 1);
+    e.handle_service_timeout(h, t).unwrap();
+    assert_eq!(e.service(h).unwrap().name().as_str(), inst8.as_str());
+
+    // Drive -8 all the way to Established (resets rename streak state).
+    for _ in 0..32 {
+      if matches!(svc_state(&e, h), crate::ServiceState::Established) {
+        break;
+      }
+      t = e.poll_service_timeout(h).unwrap_or(t).max(t);
+      e.handle_service_timeout(h, t).unwrap();
+      while let Ok(Some(_)) = e.poll_service_transmit(h, t, &mut buf) {
+        e.note_service_delivery(h, t, TransmitDelivery::ALL);
+      }
+    }
+    assert_eq!(svc_state(&e, h), crate::ServiceState::Established);
+
+    // Later §9 conflict on -8 reverts to probing; defeat on re-probe starts a
+    // fresh search and renames cleanly to -9.
+    let n2 = build_instance_srv_response(&mut buf, &inst8, 9999, &target);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n2], t), 1);
+    let t_probe = probe_once_confirmed(&mut e, h, t);
+    assert_eq!(deliver_to_service(&mut e, h, &buf[..n2], t_probe), 1);
+    e.handle_service_timeout(h, t_probe).unwrap();
+    assert_ne!(svc_state(&e, h), crate::ServiceState::Conflicting);
+    assert_eq!(e.service(h).unwrap().name().as_str(), inst9.as_str());
+  }
+}
+
+/// Regression: zero-padded suffixes (e.g. `<60B>-01`, `<60B>-05`) must include
+/// the canonical spelling of the seed (`-1`, `-5`) in their single bounded
+/// fallback wrap before retiring into `Conflicting`.
+#[test]
+fn zero_padded_suffix_falls_back_to_canonical_suffix_then_retires() {
+  use crate::service::{NamesInUse, Service};
+
+  let base60: std::string::String = core::iter::repeat_n('b', 60).collect();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("h.local.").unwrap();
+  let peer_src: SocketAddr = "192.168.1.99:5353".parse().unwrap();
+
+  let run_case = |start_suffix: &str, occupied: core::ops::RangeInclusive<u32>, expected: &str| {
+    let mut now = StdInstant::now();
+    let mut flood = super::super::ConflictFlood::new();
+    let inst =
+      Name::try_from_str(&std::format!("{base60}-{start_suffix}._ipp._tcp.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 80, 120);
+    recs.add_a(SWEEP_A);
+    let mut svc: Service<StdInstant, slab::Slab<crate::Transmit>, slab::Slab<crate::ServiceUpdate>> =
+      Service::for_test(ServiceHandle::from_raw(1), recs, now, [7u8; 32], true, true);
+
+    let taken_vec: std::vec::Vec<Name> = occupied
+      .map(|n| Name::try_from_str(&std::format!("{base60}-{n}._ipp._tcp.local.")).unwrap())
+      .collect();
+    let taken = NamesInUse::new(&taken_vec);
+
+    let mut drive_one_defeat =
+      |svc: &mut Service<StdInstant, slab::Slab<crate::Transmit>, slab::Slab<crate::ServiceUpdate>>,
+       now: &mut StdInstant,
+       dgram: u64| {
+        let mut buf = std::vec![0u8; 1024];
+        for _ in 0..20 {
+          *now = now
+            .checked_add(core::time::Duration::from_millis(300))
+            .unwrap();
+          svc.handle_timeout(*now, &flood, &taken).unwrap();
+          if svc.poll_transmit(*now, &mut buf).unwrap().is_some() {
+            svc.note_delivery(*now, TransmitDelivery::ALL);
+            break;
+          }
+        }
+        let cur = svc.name().clone();
+        let n = build_instance_srv_response(&mut buf, &cur, 9999, &host);
+        let r = crate::wire::MessageReader::try_parse(&buf[..n]).unwrap();
+        let rec = r.answers().next().unwrap();
+        let ev = crate::event::ServiceEvent::ProbeConflict(crate::event::ProbeConflict::new(
+          peer_src,
+          rec,
+          crate::event::DatagramId::new(dgram),
+          crate::event::ConflictHistory::Unmatched,
+          crate::event::ConflictRole::Instance,
+        ));
+        svc.handle_event(ev, *now, &mut flood);
+        svc.handle_timeout(*now, &flood, &taken).unwrap();
+      };
+
+    // Defeat 1: forward search hits `-100` (64B), single wrap picks `expected`.
+    drive_one_defeat(&mut svc, &mut now, 1);
+    assert_ne!(svc.state(), crate::ServiceState::Conflicting);
+    assert_eq!(svc.name().as_str(), expected);
+
+    // Defeat 2 on `expected`: no further suffixes remain -> retires cleanly.
+    drive_one_defeat(&mut svc, &mut now, 2);
+    assert_eq!(
+      svc.state(),
+      crate::ServiceState::Conflicting,
+      "second defeat after canonical zero-padded fallback must retire"
+    );
+  };
+
+  // (1) `<60B>-01` with `2..=99` occupied -> falls back to `<60B>-1`, then retires.
+  run_case("01", 2..=99, &std::format!("{base60}-1._ipp._tcp.local."));
+  // (2) `<60B>-05` with `1..=4` and `6..=99` occupied -> includes canonical
+  // `<60B>-5` in the wrap, then retires.
+  {
+    let mut now = StdInstant::now();
+    let mut flood = super::super::ConflictFlood::new();
+    let inst = Name::try_from_str(&std::format!("{base60}-05._ipp._tcp.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype, inst, host.clone(), 80, 120);
+    recs.add_a(SWEEP_A);
+    let mut svc: Service<StdInstant, slab::Slab<crate::Transmit>, slab::Slab<crate::ServiceUpdate>> =
+      Service::for_test(ServiceHandle::from_raw(2), recs, now, [8u8; 32], true, true);
+    let taken_vec: std::vec::Vec<Name> = (1..=99u32)
+      .filter(|&n| n != 5)
+      .map(|n| Name::try_from_str(&std::format!("{base60}-{n}._ipp._tcp.local.")).unwrap())
+      .collect();
+    let taken = NamesInUse::new(&taken_vec);
+    let mut buf = std::vec![0u8; 1024];
+    for step in 0..2u64 {
+      for _ in 0..20 {
+        now = now
+          .checked_add(core::time::Duration::from_millis(300))
+          .unwrap();
+        svc.handle_timeout(now, &flood, &taken).unwrap();
+        if svc.poll_transmit(now, &mut buf).unwrap().is_some() {
+          svc.note_delivery(now, TransmitDelivery::ALL);
+          break;
+        }
+      }
+      let cur = svc.name().clone();
+      let n = build_instance_srv_response(&mut buf, &cur, 9999, &host);
+      let r = crate::wire::MessageReader::try_parse(&buf[..n]).unwrap();
+      let rec = r.answers().next().unwrap();
+      let ev = crate::event::ServiceEvent::ProbeConflict(crate::event::ProbeConflict::new(
+        peer_src,
+        rec,
+        crate::event::DatagramId::new(step + 1),
+        crate::event::ConflictHistory::Unmatched,
+        crate::event::ConflictRole::Instance,
+      ));
+      svc.handle_event(ev, now, &mut flood);
+      svc.handle_timeout(now, &flood, &taken).unwrap();
+      if step == 0 {
+        assert_ne!(svc.state(), crate::ServiceState::Conflicting);
+        assert_eq!(
+          svc.name().as_str(),
+          std::format!("{base60}-5._ipp._tcp.local.")
+        );
+      } else {
+        assert_eq!(svc.state(), crate::ServiceState::Conflicting);
+      }
+    }
   }
 }

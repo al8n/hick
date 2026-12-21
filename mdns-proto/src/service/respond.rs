@@ -1477,6 +1477,13 @@ impl EmittedRecords {
     self.nsec
   }
 
+  /// Clear the NSEC flag (used when splitting NSEC into its own withdrawal
+  /// lane on buffer overflow or when a per-family replacement supersedes it).
+  #[inline]
+  pub(crate) fn clear_nsec(&mut self) {
+    self.nsec = false;
+  }
+
   /// The host A addresses actually emitted.
   #[inline]
   pub(crate) const fn a_slice(&self) -> &[Ipv4Addr] {
