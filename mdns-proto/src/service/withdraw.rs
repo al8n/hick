@@ -429,6 +429,50 @@ impl RescueRecords {
         .all(|a| other.subtypes.iter().any(|b| a.same_owner(b)))
   }
 
+  /// Whether every RRset requested by `self` is also present in `other`.
+  pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+    (!self.ptr || other.ptr)
+      && (!self.srv || other.srv)
+      && (!self.txt || other.txt)
+      && (!self.a || other.a)
+      && (!self.aaaa || other.aaaa)
+      && (!self.nsec || other.nsec)
+      && self
+        .subtypes
+        .iter()
+        .all(|a| other.subtypes.iter().any(|b| a.same_owner(b)))
+  }
+
+  /// Number of distinct RRset slots set in this rescue obligation.
+  pub(crate) fn rrset_count(&self) -> usize {
+    usize::from(self.ptr)
+      .saturating_add(usize::from(self.srv))
+      .saturating_add(usize::from(self.txt))
+      .saturating_add(usize::from(self.a))
+      .saturating_add(usize::from(self.aaaa))
+      .saturating_add(usize::from(self.nsec))
+      .saturating_add(self.subtypes.len())
+  }
+
+  /// Build a [`RescueRecords`] describing every concrete record present in an
+  /// [`respond::EmittedRecords`] report.
+  pub(crate) fn from_emitted(records: &ServiceRecords, emitted: &respond::EmittedRecords) -> Self {
+    let subtypes = match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => std::vec::Vec::new(),
+      respond::EmittedSubtypes::All => records.subtype_names().to_vec(),
+      respond::EmittedSubtypes::Subset(names) => names.clone(),
+    };
+    Self {
+      ptr: emitted.ptr(),
+      srv: emitted.srv(),
+      txt: emitted.txt(),
+      subtypes,
+      a: !emitted.a_slice().is_empty(),
+      aaaa: !emitted.aaaa_slice().is_empty(),
+      nsec: emitted.nsec(),
+    }
+  }
+
   pub(crate) fn merge(&mut self, other: Self) {
     self.ptr |= other.ptr;
     self.srv |= other.srv;
@@ -440,6 +484,33 @@ impl RescueRecords {
       if !self.subtypes.iter().any(|s| s.same_owner(&sub)) {
         self.subtypes.push(sub);
       }
+    }
+  }
+
+  /// Remove every RRset present in `other` from `self`.
+  pub(crate) fn subtract_set(&mut self, other: &Self) {
+    if other.ptr {
+      self.ptr = false;
+    }
+    if other.srv {
+      self.srv = false;
+    }
+    if other.txt {
+      self.txt = false;
+    }
+    if other.a {
+      self.a = false;
+    }
+    if other.aaaa {
+      self.aaaa = false;
+    }
+    if other.nsec {
+      self.nsec = false;
+    }
+    if !other.subtypes.is_empty() {
+      self
+        .subtypes
+        .retain(|s| !other.subtypes.iter().any(|o| s.same_owner(o)));
     }
   }
 
@@ -483,6 +554,77 @@ impl RescueRecords {
       }
     }
     if self.subtypes.len() < before_sub {
+      shrank = true;
+    }
+    if self.a {
+      let all_a = records.a_addrs_slice();
+      if all_a.is_empty() || all_a.iter().all(|ip| emitted.a_slice().contains(ip)) {
+        self.a = false;
+        shrank = true;
+      }
+    }
+    if self.aaaa {
+      let all_aaaa = records.aaaa_addrs_slice();
+      if all_aaaa.is_empty() || all_aaaa.iter().all(|ip| emitted.aaaa_slice().contains(ip)) {
+        self.aaaa = false;
+        shrank = true;
+      }
+    }
+    shrank
+  }
+}
+
+/// Unique RRsets challenged by an incoming RFC 6762 §8.1 / §8.2 probe for a
+/// name owned by this service.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+pub(super) struct ProbeDefenseRecords {
+  pub(super) srv: bool,
+  pub(super) txt: bool,
+  pub(super) a: bool,
+  pub(super) aaaa: bool,
+  pub(super) nsec: bool,
+}
+
+impl ProbeDefenseRecords {
+  #[inline]
+  pub(super) const fn is_empty(self) -> bool {
+    !self.srv && !self.txt && !self.a && !self.aaaa && !self.nsec
+  }
+
+  #[inline]
+  pub(super) const fn is_subset_of(self, other: Self) -> bool {
+    (!self.srv || other.srv)
+      && (!self.txt || other.txt)
+      && (!self.a || other.a)
+      && (!self.aaaa || other.aaaa)
+      && (!self.nsec || other.nsec)
+  }
+
+  #[inline]
+  pub(super) fn merge(&mut self, other: Self) {
+    self.srv |= other.srv;
+    self.txt |= other.txt;
+    self.a |= other.a;
+    self.aaaa |= other.aaaa;
+    self.nsec |= other.nsec;
+  }
+
+  pub(super) fn subtract_emitted(
+    &mut self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+  ) -> bool {
+    let mut shrank = false;
+    if emitted.srv() && self.srv {
+      self.srv = false;
+      shrank = true;
+    }
+    if emitted.txt() && self.txt {
+      self.txt = false;
+      shrank = true;
+    }
+    if emitted.nsec() && self.nsec {
+      self.nsec = false;
       shrank = true;
     }
     if self.a {
@@ -772,43 +914,260 @@ impl<I: Instant> MulticastFreshness<I> {
     latest
   }
 
-  /// Latest confirmed multicast timestamp on `[v4, v6]` across ONLY the
-  /// specific records currently listed in `need` (using the complete distinct
-  /// A / AAAA RRsets of `records` whenever `need.a` / `need.aaaa` is set).
-  pub(super) fn last_sent_for_need(
+  /// Latest confirmed multicast timestamp for one subtype PTR on `[v4, v6]`.
+  fn latest_subtype(&self, sub: &crate::Name) -> [Option<I>; 2] {
+    let mut times = self.subtypes_all;
+    if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+      merge_family_times(&mut times, *each);
+    }
+    times
+  }
+
+  /// Latest confirmed multicast timestamp for host A on `family`, combining
+  /// this service's complete configured A RRset with `sibling_a`.
+  fn family_a_ts(
+    &self,
+    records: &ServiceRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+  ) -> Option<I> {
+    let mut pair = self.latest_a_rrset(records.a_addrs_slice());
+    if !records.a_addrs_slice().is_empty() {
+      merge_family_times(&mut pair, sibling_a);
+    }
+    family.pick(pair)
+  }
+
+  /// Latest confirmed multicast timestamp for host AAAA on `family`, combining
+  /// this service's complete configured AAAA RRset with `sibling_aaaa`.
+  fn family_aaaa_ts(
+    &self,
+    records: &ServiceRecords,
+    family: crate::transmit::Family,
+    sibling_aaaa: [Option<I>; 2],
+  ) -> Option<I> {
+    let mut pair = self.latest_aaaa_rrset(records.aaaa_addrs_slice());
+    if !records.aaaa_addrs_slice().is_empty() {
+      merge_family_times(&mut pair, sibling_aaaa);
+    }
+    family.pick(pair)
+  }
+
+  /// Partition `need` on `family` at `now` against `min_gap` per RRset,
+  /// returning `(ready_subset, earliest_blocked_floor, latest_blocked_floor)`.
+  ///
+  /// Each RRset is evaluated independently so a newly merged obligation with a
+  /// later spacing floor can never postpone an already-eligible RRset, while
+  /// host A and AAAA are always evaluated as complete distinct RRsets.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn filter_ready_for_family(
     &self,
     records: &ServiceRecords,
     need: &RescueRecords,
-  ) -> [Option<I>; 2] {
-    let mut latest = [None, None];
-    if need.ptr {
-      merge_family_times(&mut latest, self.ptr);
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    min_gap: Duration,
+    now: I,
+  ) -> (RescueRecords, Option<I>, Option<I>) {
+    let mut ready = RescueRecords::default();
+    let mut earliest_floor: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let mut eval = |ts: Option<I>| -> bool {
+      let Some(sent_at) = ts else {
+        return true;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < min_gap);
+      if !is_recent {
+        return true;
+      }
+      if let Some(floor) = sent_at.checked_add_duration(min_gap) {
+        if floor > now {
+          earliest_floor = Some(match earliest_floor {
+            Some(prev) if prev <= floor => prev,
+            _ => floor,
+          });
+        }
+        max_instant_opt(&mut latest_floor, Some(floor));
+      }
+      false
+    };
+    if need.ptr && eval(family.pick(self.ptr)) {
+      ready.ptr = true;
     }
-    if need.srv {
-      merge_family_times(&mut latest, self.srv);
+    if need.srv && eval(family.pick(self.srv)) {
+      ready.srv = true;
     }
-    if need.txt {
-      merge_family_times(&mut latest, self.txt);
+    if need.txt && eval(family.pick(self.txt)) {
+      ready.txt = true;
     }
-    if need.nsec {
-      merge_family_times(&mut latest, self.nsec);
+    if need.nsec && eval(family.pick(self.nsec)) {
+      ready.nsec = true;
     }
     for sub in &need.subtypes {
-      merge_family_times(&mut latest, self.subtypes_all);
-      if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
-        merge_family_times(&mut latest, *each);
+      if eval(family.pick(self.latest_subtype(sub))) {
+        ready.subtypes.push(sub.clone());
       }
     }
-    if need.a {
-      merge_family_times(&mut latest, self.latest_a_rrset(records.a_addrs_slice()));
+    if need.a
+      && !records.a_addrs_slice().is_empty()
+      && eval(self.family_a_ts(records, family, sibling_a))
+    {
+      ready.a = true;
     }
-    if need.aaaa {
-      merge_family_times(
-        &mut latest,
-        self.latest_aaaa_rrset(records.aaaa_addrs_slice()),
-      );
+    if need.aaaa
+      && !records.aaaa_addrs_slice().is_empty()
+      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
+    {
+      ready.aaaa = true;
     }
-    latest
+    (ready, earliest_floor, latest_floor)
+  }
+
+  /// Evaluate a queued ordinary response's `emitted` records on `family` at
+  /// `now` against RFC 6762 §6's 1-second floor:
+  /// - Any RRset already multicast on `family` within the last second AND at or
+  ///   after `query_at` (for example, by a just-confirmed announcement) is
+  ///   coalesced (omitted without deferring).
+  /// - Any RRset multicast within the last second BEFORE `query_at` marks the
+  ///   response deferred and raises `defer_floor` to `ts + 1s`.
+  /// - Every other RRset in `emitted` is returned in `ready_uncovered`.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn filter_response_for_family(
+    &self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    query_at: Option<I>,
+    now: I,
+  ) -> (RescueRecords, bool, Option<I>) {
+    let mut ready = RescueRecords::default();
+    let mut any_deferred = false;
+    let mut defer_floor: Option<I> = None;
+    let mut eval = |ts: Option<I>| -> bool {
+      let Some(sent_at) = ts else {
+        return true;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < Duration::from_secs(1));
+      if !is_recent {
+        return true;
+      }
+      // Confirmed multicast at or after the latest query in this cycle already
+      // answered the question on this family: coalesce without deferring.
+      if query_at.is_some_and(|q| sent_at >= q) {
+        return false;
+      }
+      any_deferred = true;
+      max_instant_opt(&mut defer_floor, sent_at.checked_add_duration(Duration::from_secs(1)));
+      false
+    };
+    if emitted.ptr() && eval(family.pick(self.ptr)) {
+      ready.ptr = true;
+    }
+    if emitted.srv() && eval(family.pick(self.srv)) {
+      ready.srv = true;
+    }
+    if emitted.txt() && eval(family.pick(self.txt)) {
+      ready.txt = true;
+    }
+    if emitted.nsec() && eval(family.pick(self.nsec)) {
+      ready.nsec = true;
+    }
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => {
+        for sub in records.subtype_names() {
+          if eval(family.pick(self.latest_subtype(sub))) {
+            ready.subtypes.push(sub.clone());
+          }
+        }
+      }
+      respond::EmittedSubtypes::Subset(names) => {
+        for sub in names {
+          if eval(family.pick(self.latest_subtype(sub))) {
+            ready.subtypes.push(sub.clone());
+          }
+        }
+      }
+    }
+    if !emitted.a_slice().is_empty()
+      && !records.a_addrs_slice().is_empty()
+      && eval(self.family_a_ts(records, family, sibling_a))
+    {
+      ready.a = true;
+    }
+    if !emitted.aaaa_slice().is_empty()
+      && !records.aaaa_addrs_slice().is_empty()
+      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
+    {
+      ready.aaaa = true;
+    }
+    (ready, any_deferred, defer_floor)
+  }
+
+  /// Filter a [`ProbeDefenseRecords`] on `family` at `now` against RFC 6762
+  /// §6's 250 ms probe-defense minimum interval, returning
+  /// `(ready_subset, earliest_blocked_floor)`.
+  pub(super) fn filter_probe_defense_for_family(
+    &self,
+    records: &ServiceRecords,
+    need: ProbeDefenseRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    now: I,
+  ) -> (ProbeDefenseRecords, Option<I>) {
+    let min_gap = schedule::rfc::PROBE_INTERVAL;
+    let mut ready = ProbeDefenseRecords::default();
+    let mut earliest_floor: Option<I> = None;
+    let mut eval = |ts: Option<I>| -> bool {
+      let Some(sent_at) = ts else {
+        return true;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < min_gap);
+      if !is_recent {
+        return true;
+      }
+      if let Some(floor) = sent_at.checked_add_duration(min_gap)
+        && floor > now
+      {
+        earliest_floor = Some(match earliest_floor {
+          Some(prev) if prev <= floor => prev,
+          _ => floor,
+        });
+      }
+      false
+    };
+    if need.srv && eval(family.pick(self.srv)) {
+      ready.srv = true;
+    }
+    if need.txt && eval(family.pick(self.txt)) {
+      ready.txt = true;
+    }
+    if need.nsec && eval(family.pick(self.nsec)) {
+      ready.nsec = true;
+    }
+    if need.a
+      && !records.a_addrs_slice().is_empty()
+      && eval(self.family_a_ts(records, family, sibling_a))
+    {
+      ready.a = true;
+    }
+    if need.aaaa
+      && !records.aaaa_addrs_slice().is_empty()
+      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
+    {
+      ready.aaaa = true;
+    }
+    (ready, earliest_floor)
   }
 
   /// Check whether any record present in `emitted` was recorded inside RFC

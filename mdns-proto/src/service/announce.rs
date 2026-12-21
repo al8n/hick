@@ -381,12 +381,19 @@ where
         self.mcast_freshness.record(&emitted, accepted_at);
         self.mcast_spacing.record(&emitted, spaced_at);
         withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
+        self.settle_pending_probe_defense_after_mcast(
+          post_now,
+          &emitted,
+          delivery.delivered_on(),
+          no_socket,
+          None,
+        );
         self.settle_pending_rescue_after_mcast(
           post_now,
           &emitted,
           delivery.delivered_on(),
           no_socket,
-          false,
+          None,
         );
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
@@ -467,7 +474,16 @@ where
         return Some((emitted, false));
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
-        let was_rescue = self.rescue_in_flight.take().is_some();
+        let sub_kind = core::mem::replace(&mut self.mcast_sub_kind, MulticastSubKind::Ordinary);
+        let rescue_attempted = match sub_kind {
+          MulticastSubKind::Rescue { attempted, .. } => Some(attempted),
+          _ => None,
+        };
+        let probe_attempted = match sub_kind {
+          MulticastSubKind::ProbeDefense { attempted } => Some(attempted),
+          _ => None,
+        };
+        let was_rescue = rescue_attempted.is_some();
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let kas_suppressed_count = _kas_suppressed_count;
         // a DELIVERED response (multicast question reply or §6.7
@@ -523,17 +539,30 @@ where
             withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
             if was_rescue {
               self.rescue_mcast_spacing.record(&emitted, spaced_at);
+              self.note_rescue_activity(spaced_at);
             }
+            self.settle_pending_probe_defense_after_mcast(
+              post_now,
+              &emitted,
+              delivery.delivered_on(),
+              no_socket,
+              probe_attempted,
+            );
             self.settle_pending_rescue_after_mcast(
               post_now,
               &emitted,
               delivery.delivered_on(),
               no_socket,
-              was_rescue,
+              rescue_attempted,
             );
             return Some((emitted, was_rescue));
           }
         } else if matches!(class, SendClass::Multicast) {
+          self.settle_pending_probe_defense_after_all_miss(
+            post_now,
+            no_socket,
+            probe_attempted.is_some(),
+          );
           self.settle_pending_rescue_after_all_miss(post_now, no_socket, any_gate_shut, was_rescue);
         }
       }
@@ -693,20 +722,158 @@ where
     None
   }
 
+  /// Update `pending_probe_defense` after any delivered multicast transmit.
+  fn settle_pending_probe_defense_after_mcast(
+    &mut self,
+    now: I,
+    emitted: &respond::EmittedRecords,
+    delivered_on: [bool; 2],
+    no_socket: [bool; 2],
+    attempted: Option<[bool; 2]>,
+  ) {
+    let was_defense = attempted.is_some();
+    let (shrank, defense_copy) = {
+      let Some(ref mut defense) = self.pending_probe_defense else {
+        return;
+      };
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let [p4, p6] = &mut defense.per_family;
+      let s4 = if ns4 && !p4.is_empty() {
+        *p4 = withdraw::ProbeDefenseRecords::default();
+        true
+      } else if d4 {
+        p4.subtract_emitted(&self.records, emitted)
+      } else {
+        false
+      };
+      let s6 = if ns6 && !p6.is_empty() {
+        *p6 = withdraw::ProbeDefenseRecords::default();
+        true
+      } else if d6 {
+        p6.subtract_emitted(&self.records, emitted)
+      } else {
+        false
+      };
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+        return;
+      }
+      if !was_defense && defense.due > now {
+        return;
+      }
+      (s4 || s6, *defense)
+    };
+    let [d4, d6] = delivered_on;
+    let [allow_v4, allow_v6] = match attempted {
+      Some([a4, a6]) => [d4 || !a4, d6 || !a6],
+      None => [true, true],
+    };
+    let [p4, p6] = defense_copy.per_family;
+    let imm_v4 = allow_v4
+      && !p4.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p4,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let imm_v6 = allow_v6
+      && !p6.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p6,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let until = defense_copy.until;
+    if (shrank || !was_defense) && (imm_v4 || imm_v6) {
+      if let Some(ref mut d) = self.pending_probe_defense {
+        d.due = now;
+      }
+      return;
+    }
+    let (any_ready, earliest_floor) = self.probe_defense_schedule_bounds(&defense_copy, now);
+    let next_due = if !any_ready {
+      earliest_floor.filter(|&f| f <= until)
+    } else {
+      next_strict_deadline(now, Duration::from_millis(50), until)
+    };
+    match next_due {
+      Some(due) => {
+        if let Some(ref mut d) = self.pending_probe_defense {
+          d.due = due;
+        }
+      }
+      None => self.pending_probe_defense = None,
+    }
+  }
+
+  /// Update `pending_probe_defense` after a multicast all-miss.
+  fn settle_pending_probe_defense_after_all_miss(
+    &mut self,
+    now: I,
+    no_socket: [bool; 2],
+    was_defense: bool,
+  ) {
+    let until = {
+      let Some(ref mut defense) = self.pending_probe_defense else {
+        return;
+      };
+      if !was_defense && defense.due > now {
+        return;
+      }
+      let [ns4, ns6] = no_socket;
+      let [p4, p6] = &mut defense.per_family;
+      if ns4 {
+        *p4 = withdraw::ProbeDefenseRecords::default();
+      }
+      if ns6 {
+        *p6 = withdraw::ProbeDefenseRecords::default();
+      }
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+        return;
+      }
+      defense.until
+    };
+    match next_strict_deadline(now, Duration::from_millis(50), until) {
+      Some(due) => {
+        if let Some(ref mut d) = self.pending_probe_defense {
+          d.due = due;
+        }
+      }
+      None => self.pending_probe_defense = None,
+    }
+  }
+
   /// Update `pending_rescue` after any delivered multicast transmit
-  /// (announcement, ordinary response, or rescue), keeping bucket selection
-  /// and RFC 6762 §6 post-handoff pacing aligned to the exact records selected
-  /// for the next packet so a blocked family's positives never strand a
-  /// healthy family's compact follow-up.
+  /// (announcement, ordinary response, probe defense, or rescue), keeping
+  /// bucket selection and RFC 6762 §6 post-handoff pacing aligned per RRset
+  /// and per family so a blocked family's or RRset's floor never strands an
+  /// already-eligible follow-up.
   fn settle_pending_rescue_after_mcast(
     &mut self,
     now: I,
     emitted: &respond::EmittedRecords,
     delivered_on: [bool; 2],
     no_socket: [bool; 2],
-    was_rescue: bool,
+    attempted: Option<[bool; 2]>,
   ) {
-    let (shrank, should_repace, selected, bucket, until) = {
+    let was_rescue = attempted.is_some();
+    let (shrank, should_repace, rescue_copy) = {
       let Some(ref mut rescue) = self.pending_rescue else {
         return;
       };
@@ -734,70 +901,36 @@ where
         };
       }
       let should_repace = was_rescue || rescue.due <= now;
-      let (selected, bucket) = rescue.select_packet();
-      (shrank, should_repace, selected, bucket, rescue.until)
+      (shrank, should_repace, rescue.clone())
     };
     if !should_repace {
       return;
     }
-    let [e4, e6] = self.spacing_for_rescue_need(&selected);
-    let floor_v4 = e4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-    let floor_v6 = e6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
     let [d4, d6] = delivered_on;
-    let Some(ref mut rescue) = self.pending_rescue else {
+    let can_immediate = match attempted {
+      Some([a4, a6]) => [d4 || !a4, d6 || !a6],
+      None => [true, true],
+    };
+    if (shrank || !was_rescue) && self.rescue_has_ready_on(&rescue_copy, now, can_immediate) {
+      if let Some(ref mut rescue) = self.pending_rescue {
+        rescue.due = now;
+      }
       return;
-    };
-    let [ref p4, ref p6] = rescue.per_family;
-    let only_v4 = rescue.any_family.is_empty() && p6.is_empty() && !p4.is_empty();
-    let only_v6 = rescue.any_family.is_empty() && p4.is_empty() && !p6.is_empty();
-    let bucket_delivered = match bucket {
-      SelectedBucket::PerV4 => d4,
-      SelectedBucket::PerV6 => d6,
-      SelectedBucket::AnyFamily => d4 || d6,
-      SelectedBucket::Union => {
-        if only_v4 {
-          d4
-        } else if only_v6 {
-          d6
-        } else if !p4.is_empty() && !p6.is_empty() {
-          d4 && d6
-        } else {
-          d4 || d6
-        }
-      }
-    };
-    let target_floor = match bucket {
-      SelectedBucket::PerV4 => floor_v4,
-      SelectedBucket::PerV6 => floor_v6,
-      SelectedBucket::AnyFamily => min_instant_both(floor_v4, floor_v6),
-      SelectedBucket::Union => {
-        if only_v4 {
-          floor_v4
-        } else if only_v6 {
-          floor_v6
-        } else if rescue.any_family.is_empty() {
-          min_instant_both(
-            (!p4.is_empty()).then_some(floor_v4).flatten(),
-            (!p6.is_empty()).then_some(floor_v6).flatten(),
-          )
-        } else {
-          min_instant_both(floor_v4, floor_v6)
-        }
-      }
-    };
-    if (shrank || !was_rescue) && bucket_delivered && target_floor.is_none_or(|f| f <= now) {
-      rescue.due = now;
+    }
+    let until = rescue_copy.until;
+    let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
+    let next_due = if !any_ready_now {
+      earliest_floor.filter(|&f| f <= until)
     } else {
-      let required_floor = target_floor.filter(|&f| f > now);
-      let min_step = match required_floor {
-        Some(f) if f <= until => Some(f),
-        Some(_) => None,
-        None => next_strict_deadline(now, Duration::from_millis(100), until),
-      };
-      match min_step {
-        Some(next_due) => rescue.due = next_due,
-        None => self.pending_rescue = None,
+      next_strict_deadline(now, Duration::from_millis(100), until)
+    };
+    match next_due {
+      Some(due) => {
+        if let Some(ref mut rescue) = self.pending_rescue {
+          rescue.due = due;
+        }
       }
+      None => self.pending_rescue = None,
     }
   }
 
@@ -811,7 +944,7 @@ where
     any_gate_shut: bool,
     was_rescue: bool,
   ) {
-    let (selected, bucket, only_v4, only_v6, any_empty, p4_non_empty, p6_non_empty, until) = {
+    let rescue_copy = {
       let Some(ref mut rescue) = self.pending_rescue else {
         return;
       };
@@ -841,52 +974,21 @@ where
         // NSEC follow-up is due: allow the NSEC follow-up to proceed now.
         return;
       }
-      let (selected, bucket) = rescue.select_packet();
-      let [ref p4, ref p6] = rescue.per_family;
-      let any_empty = rescue.any_family.is_empty();
-      let p4_non_empty = !p4.is_empty();
-      let p6_non_empty = !p6.is_empty();
-      let only_v4 = any_empty && !p6_non_empty && p4_non_empty;
-      let only_v6 = any_empty && !p4_non_empty && p6_non_empty;
-      (
-        selected,
-        bucket,
-        only_v4,
-        only_v6,
-        any_empty,
-        p4_non_empty,
-        p6_non_empty,
-        rescue.until,
-      )
+      rescue.clone()
     };
+    let until = rescue_copy.until;
     let gate_floor = if was_rescue && any_gate_shut {
-      let [f4, f6] = self.spacing_for_rescue_need(&selected);
-      let floor_v4 = f4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-      let floor_v6 = f6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-      match bucket {
-        SelectedBucket::PerV4 => floor_v4,
-        SelectedBucket::PerV6 => floor_v6,
-        SelectedBucket::AnyFamily => min_instant_both(floor_v4, floor_v6),
-        SelectedBucket::Union => {
-          if only_v4 {
-            floor_v4
-          } else if only_v6 {
-            floor_v6
-          } else if any_empty {
-            min_instant_both(
-              p4_non_empty.then_some(floor_v4).flatten(),
-              p6_non_empty.then_some(floor_v6).flatten(),
-            )
-          } else {
-            min_instant_both(floor_v4, floor_v6)
-          }
-        }
+      let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
+      if any_ready_now {
+        None
+      } else {
+        earliest_floor.filter(|&f| f > now && f <= until)
       }
-      .filter(|&f| f > now && f <= until)
     } else {
       None
     };
-    let next_due = gate_floor.or_else(|| next_strict_deadline(now, Duration::from_millis(100), until));
+    let next_due =
+      gate_floor.or_else(|| next_strict_deadline(now, Duration::from_millis(100), until));
     match next_due {
       Some(due) => {
         if let Some(ref mut rescue) = self.pending_rescue {
@@ -930,7 +1032,7 @@ where
   /// SAME-name capture needs updating when a rename follows it, since the name it
   /// referred to has just been left behind.
   pub(super) fn stale_live_commit_token(&mut self, renamed_from: Option<ServiceRecords>) {
-    self.rescue_in_flight = None;
+    self.mcast_sub_kind = MulticastSubKind::Ordinary;
     let (fact, emitted) = match self.awaiting_confirm.take() {
       None => return,
       Some(AwaitingConfirm::Probe) => (StaleWireFact::Probe, None),
@@ -1111,8 +1213,10 @@ where
   /// is. A datagram that stamped NO token is fire-and-forget and ungated.
   #[inline]
   pub(super) fn stamped_min_family_gap(&self) -> Duration {
-    if let Some(gap) = self.rescue_in_flight {
-      return gap;
+    match self.mcast_sub_kind {
+      MulticastSubKind::Rescue { min_gap, .. } => return min_gap,
+      MulticastSubKind::ProbeDefense { .. } => return Duration::ZERO,
+      MulticastSubKind::Ordinary => {}
     }
     match &self.awaiting_confirm {
       Some(token) => token.min_family_gap(),

@@ -701,6 +701,22 @@ cfg_heap! {
 
 
   }
+
+  /// Bounded recent confirmed host A / AAAA post-handoff spacing timestamps
+  /// keyed by host owner name so a sibling registered immediately after
+  /// another sibling confirmed a host multicast or goodbye rescue — even if
+  /// the predecessor has since retired — inherits its RFC 6762 §6 timestamps.
+  struct RecentHostSpacing<I> {
+    host: Name,
+    a_spaced: [Option<I>; 2],
+    aaaa_spaced: [Option<I>; 2],
+    a_rescue: [Option<I>; 2],
+    aaaa_rescue: [Option<I>; 2],
+    updated_at: I,
+  }
+
+  /// Maximum retained entries in [`Endpoint::recent_host_spacing`].
+  const MAX_RECENT_HOST_SPACING: usize = 16;
 }
 
 /// Internal queued endpoint event.
@@ -856,6 +872,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// degrades HERE, per identity, rather than endpoint-wide.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   relinquished_identities: std::vec::Vec<RelinquishedIdentity<I>>,
+  /// Bounded recent confirmed host A / AAAA post-handoff spacing cache so
+  /// newly registered same-host siblings inherit recent multicast and rescue
+  /// timestamps even when probing is disabled or the predecessor just retired.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  recent_host_spacing: std::vec::Vec<RecentHostSpacing<I>>,
   #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: std::sync::Arc<hick_trace::stats::Stats>,
   /// Real time to burn inside the next [`Self::poll_query_transmit`], between
@@ -916,6 +937,8 @@ where
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished_identities: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      recent_host_spacing: std::vec::Vec::new(),
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats,
       #[cfg(all(test, feature = "std"))]

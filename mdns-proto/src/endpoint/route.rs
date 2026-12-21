@@ -891,22 +891,27 @@ where
             } else {
               None
             };
+            let mut probe_defense = false;
             let unique_name_match = match questioned_unique_name {
               None => false,
-              // Answering is enabled, so the question routes on the name alone.
-              Some(_) if !defence_only => true,
-              // Passive: only a datagram that actually PROPOSES to take this
-              // name gets the §8.1 exemption. A discovery query carrying an
-              // unrelated Authority record, or one that only declares a nonzero
-              // NSCOUNT, is an ordinary query and stays suppressed.
-              Some(name) => match is_a_probe {
-                Some(known) => known,
-                None => {
-                  let probe = self.is_probe_for(reader, name);
-                  is_a_probe = Some(probe);
-                  probe
+              Some(name) => {
+                // Evaluate RFC 6762 §8.1/§8.2 probe intent whenever the query
+                // carries an Authority Section from port 5353, even when normal
+                // answering is enabled, so the service can defend the challenged
+                // unique RRsets promptly under RFC 6762 §6's 250 ms rule without
+                // being deferred behind unrelated recently multicast records.
+                if could_be_a_probe {
+                  probe_defense = match is_a_probe {
+                    Some(known) => known,
+                    None => {
+                      let probe = self.is_probe_for(reader, name);
+                      is_a_probe = Some(probe);
+                      probe
+                    }
+                  };
                 }
-              },
+                !defence_only || probe_defense
+              }
             };
             if unique_name_match
               || (!defence_only
@@ -937,7 +942,8 @@ where
                     // RFC 6762 §7.2: a TC-bit query spreads its known answers
                     // across multiple packets — the responder delays longer so
                     // the follow-up packets accumulate before it suppresses.
-                    .with_truncated(reader.header().flags().is_truncated()),
+                    .with_truncated(reader.header().flags().is_truncated())
+                    .with_probe_defense(probe_defense),
                 ),
               ));
               break;

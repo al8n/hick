@@ -603,20 +603,41 @@ cfg_heap! {
     }
   }
 
+  /// Pending RFC 6762 §8.1 / §8.2 unique-name probe defense, tracked per
+  /// address family so incoming probes are answered promptly with ONLY the
+  /// challenged unique RRsets under RFC 6762 §6's 250 ms interval.
+  #[derive(Debug, Clone, Copy)]
+  struct PendingProbeDefense<I> {
+    per_family: [withdraw::ProbeDefenseRecords; 2],
+    due: I,
+    until: I,
+  }
+
+  impl<I> PendingProbeDefense<I> {
+    fn is_empty(&self) -> bool {
+      let [p4, p6] = self.per_family;
+      p4.is_empty() && p6.is_empty()
+    }
+  }
+
+  /// Sub-kind of the currently in-flight multicast `AwaitingConfirm::Response`.
+  #[derive(Debug, Clone, Copy)]
+  enum MulticastSubKind {
+    Ordinary,
+    Rescue {
+      min_gap: Duration,
+      attempted: [bool; 2],
+    },
+    ProbeDefense {
+      attempted: [bool; 2],
+    },
+  }
+
   /// Return the later of two optional instants.
   pub(super) fn max_instant_pair<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
     match (a, b) {
       (Some(x), Some(y)) => Some(x.max(y)),
       (x, y) => x.or(y),
-    }
-  }
-
-  /// Return the earlier of two optional instants (only when BOTH are `Some`;
-  /// `None` means that side has no floor and is already ready).
-  pub(super) fn min_instant_both<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
-    match (a, b) {
-      (Some(x), Some(y)) => Some(x.min(y)),
-      _ => None,
     }
   }
 
@@ -798,14 +819,28 @@ cfg_heap! {
   sibling_host_aaaa_rescue_spaced: [Option<I>; 2],
   /// Targeted RFC 6762 §10.1 goodbye rescue waiting to be emitted.
   pending_rescue: Option<PendingRescue<I>>,
+  /// Pending RFC 6762 §8.1 / §8.2 unique-name probe defense waiting to be
+  /// emitted under RFC 6762 §6's 250 ms probe-defense interval.
+  pending_probe_defense: Option<PendingProbeDefense<I>>,
   /// One-shot handoff of pending host-level (A / AAAA) rescue obligations
   /// stashed whenever `clear_response_cycle_state` drops `pending_rescue` so
   /// the endpoint can transfer them to a surviving eligible same-host sibling.
   host_rescue_handoff: Option<HostRescueHandoff<I>>,
-  /// Per-family minimum gap stamped on the currently in-flight rescue
-  /// `AwaitingConfirm::Response`, or `None` when the in-flight transmit is not
-  /// a goodbye rescue.
-  rescue_in_flight: Option<Duration>,
+  /// Sub-kind of the currently in-flight multicast `AwaitingConfirm::Response`.
+  mcast_sub_kind: MulticastSubKind,
+  /// Arrival timestamp of the latest ordinary multicast query in the current
+  /// response cycle, used to coalesce records already answered by a confirmed
+  /// announcement at or after that instant.
+  response_cycle_latest_query: Option<I>,
+  /// Whether the current response cycle or lifecycle announcement was deferred
+  /// by a recent goodbye rescue, activating full-multicast §6 recheck and
+  /// announcement-response coalescing.
+  rescue_deferred_response: bool,
+  rescue_deferred_announce: bool,
+  /// Latest post-handoff timestamp of any confirmed goodbye rescue affecting
+  /// this service (its own rescues or same-host sibling rescues on a published
+  /// host RRtype).
+  last_rescue_activity: Option<I>,
   probe_count: u8,
   announce_count: u8,
   rename_attempt: u32,
@@ -1197,8 +1232,13 @@ where
       sibling_host_a_rescue_spaced: [None, None],
       sibling_host_aaaa_rescue_spaced: [None, None],
       pending_rescue: None,
+      pending_probe_defense: None,
       host_rescue_handoff: None,
-      rescue_in_flight: None,
+      mcast_sub_kind: MulticastSubKind::Ordinary,
+      response_cycle_latest_query: None,
+      rescue_deferred_response: false,
+      rescue_deferred_announce: false,
+      last_rescue_activity: None,
       probe_count: 0,
       announce_count: 0,
       rename_attempt: 0,
@@ -1516,31 +1556,386 @@ where
     latest
   }
 
-  /// Post-handoff spacing timestamps (`[v4, v6]`) for ONLY the records in
-  /// `need`, combining this service's own `mcast_spacing` with bounded O(1)
-  /// same-host sibling timestamps for host A / AAAA RRsets.
-  pub(super) fn spacing_for_rescue_need(&self, need: &RescueRecords) -> [Option<I>; 2] {
-    let mut spacing = self.mcast_spacing.last_sent_for_need(&self.records, need);
-    if need.a && !self.records.a_addrs_slice().is_empty() {
-      withdraw::merge_family_times(&mut spacing, self.sibling_host_a_spaced);
+  /// Latest post-handoff goodbye-rescue spacing timestamps (`[v4, v6]`) across
+  /// this service's complete configured host A RRset.
+  #[inline]
+  pub(crate) fn latest_rescue_a_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .rescue_mcast_spacing
+      .latest_a_rrset(self.records.a_addrs_slice());
+    if !self.records.a_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_a_rescue_spaced);
     }
-    if need.aaaa && !self.records.aaaa_addrs_slice().is_empty() {
-      withdraw::merge_family_times(&mut spacing, self.sibling_host_aaaa_spaced);
-    }
-    spacing
+    latest
   }
 
-  /// Check whether any record in `emitted` overlaps a rescue sent within RFC
-  /// 6762 §6's 1-second post-handoff floor (either by this service or by a
-  /// same-host sibling for host A / AAAA).
-  fn rescue_overlap_floor(&self, emitted: &respond::EmittedRecords, now: I) -> RescueOverlap<I> {
+  /// Latest post-handoff goodbye-rescue spacing timestamps (`[v4, v6]`) across
+  /// this service's complete configured host AAAA RRset.
+  #[inline]
+  pub(crate) fn latest_rescue_aaaa_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .rescue_mcast_spacing
+      .latest_aaaa_rrset(self.records.aaaa_addrs_slice());
+    if !self.records.aaaa_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_aaaa_rescue_spaced);
+    }
+    latest
+  }
+
+  pub(super) fn note_rescue_activity(&mut self, times: [Option<I>; 2]) {
+    let [t4, t6] = times;
+    withdraw::max_instant_opt(&mut self.last_rescue_activity, t4);
+    withdraw::max_instant_opt(&mut self.last_rescue_activity, t6);
+  }
+
+  /// Whether full-multicast §6 spacing and announcement-response coalescing
+  /// are active on this service (during or immediately after a goodbye rescue
+  /// or rescue-driven deferral).
+  fn rescue_spacing_active(&self, now: I) -> bool {
+    self.rescue_deferred_response
+      || self.rescue_deferred_announce
+      || self.last_rescue_activity.is_some_and(|at| {
+        now
+          .checked_duration_since(at)
+          .is_none_or(|age| age <= Duration::from_secs(2))
+      })
+  }
+
+  /// Initialize bounded shared-host spacing and rescue timestamps at
+  /// registration from existing same-host siblings and recent host history.
+  /// When probing is disabled (`!probe`), defers the initial announcement past
+  /// any active 1-second host-rescue floor so a newly registered sibling never
+  /// repeats a recently rescued shared host A / AAAA record inside one second.
+  pub(crate) fn seed_sibling_host_spacing(
+    &mut self,
+    now: I,
+    probe: bool,
+    a_spaced: [Option<I>; 2],
+    aaaa_spaced: [Option<I>; 2],
+    a_rescue: [Option<I>; 2],
+    aaaa_rescue: [Option<I>; 2],
+  ) {
+    let mut max_floor: Option<I> = None;
+    let mut fold_floor = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      for ts in [t4, t6].into_iter().flatten() {
+        let is_recent = now
+          .checked_duration_since(ts)
+          .is_none_or(|age| age < Duration::from_secs(1));
+        if is_recent
+          && let Some(floor) = ts.checked_add_duration(Duration::from_secs(1))
+          && floor > now
+        {
+          withdraw::max_instant_opt(&mut max_floor, Some(floor));
+        }
+      }
+    };
+    if !self.records.a_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, a_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, a_rescue);
+      self.note_rescue_activity(a_rescue);
+      fold_floor(a_rescue);
+    }
+    if !self.records.aaaa_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, aaaa_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, aaaa_rescue);
+      self.note_rescue_activity(aaaa_rescue);
+      fold_floor(aaaa_rescue);
+    }
+    if !probe && let Some(defer_to) = max_floor {
+      self.lifecycle_deadline = Some(match self.lifecycle_deadline {
+        Some(prev) if prev >= defer_to => prev,
+        _ => defer_to,
+      });
+      self.rescue_deferred_announce = true;
+    }
+  }
+
+  /// Evaluate per-RRset, per-family §6 spacing for every bucket in `rescue` at
+  /// `at`, returning `(any_ready_at, earliest_blocked_floor, latest_blocked_floor)`.
+  pub(super) fn rescue_schedule_bounds(
+    &self,
+    rescue: &PendingRescue<I>,
+    at: I,
+  ) -> (bool, Option<I>, Option<I>) {
+    let mut any_ready = false;
+    let mut earliest_floor: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
+    };
+    let [ref p4, ref p6] = rescue.per_family;
+    if !p4.is_empty() {
+      let (r4, e4, l4) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        p4,
+        crate::transmit::Family::V4,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r4.is_empty() {
+        any_ready = true;
+      }
+      fold_min(&mut earliest_floor, e4);
+      withdraw::max_instant_opt(&mut latest_floor, l4);
+    }
+    if !p6.is_empty() {
+      let (r6, e6, l6) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        p6,
+        crate::transmit::Family::V6,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r6.is_empty() {
+        any_ready = true;
+      }
+      fold_min(&mut earliest_floor, e6);
+      withdraw::max_instant_opt(&mut latest_floor, l6);
+    }
+    if !rescue.any_family.is_empty() {
+      let (r4, _, _) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        &rescue.any_family,
+        crate::transmit::Family::V4,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      let (r6, _, _) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        &rescue.any_family,
+        crate::transmit::Family::V6,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r4.is_empty() || !r6.is_empty() {
+        any_ready = true;
+      }
+      let mut still_blocked = rescue.any_family.clone();
+      still_blocked.subtract_set(&r4);
+      still_blocked.subtract_set(&r6);
+      if !still_blocked.is_empty() {
+        let (_, e4, l4) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &still_blocked,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          at,
+        );
+        let (_, e6, l6) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &still_blocked,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          at,
+        );
+        fold_min(&mut earliest_floor, e4);
+        fold_min(&mut earliest_floor, e6);
+        withdraw::max_instant_opt(&mut latest_floor, max_instant_pair(l4, l6));
+      }
+    }
+    (any_ready, earliest_floor, latest_floor)
+  }
+
+  /// Whether at least one pending RRset in `rescue` is ready at `at` on a
+  /// transport `f` allowed by `allow_family`.
+  pub(super) fn rescue_has_ready_on(&self, rescue: &PendingRescue<I>, at: I, allow_family: [bool; 2]) -> bool {
+    let [allow_v4, allow_v6] = allow_family;
+    let [ref p4, ref p6] = rescue.per_family;
+    let check = |need: &RescueRecords, family: crate::transmit::Family| {
+      !need.is_empty()
+        && !self
+          .mcast_spacing
+          .filter_ready_for_family(
+            &self.records,
+            need,
+            family,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            Duration::from_secs(1),
+            at,
+          )
+          .0
+          .is_empty()
+    };
+    (allow_v4 && (check(p4, crate::transmit::Family::V4) || check(&rescue.any_family, crate::transmit::Family::V4)))
+      || (allow_v6 && (check(p6, crate::transmit::Family::V6) || check(&rescue.any_family, crate::transmit::Family::V6)))
+  }
+
+  /// Select the next eligible rescue packet `(records, target_families)` at
+  /// `now`, evaluating RFC 6762 §6 eligibility per RRset and per family so a
+  /// newly merged RRset with a later floor never delays an already-eligible
+  /// RRset. Returns `(None, earliest_blocked_floor)` if every pending RRset on
+  /// every wanted transport is inside its 1-second floor.
+  fn select_ready_rescue_packet(
+    &self,
+    rescue: &PendingRescue<I>,
+    now: I,
+  ) -> (Option<(RescueRecords, [bool; 2])>, Option<I>) {
+    let mut earliest_blocked_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
+    };
+    let cursors = match rescue.bucket_cursor {
+      0 => [0u8, 1, 2],
+      1 => [1u8, 2, 0],
+      _ => [2u8, 0, 1],
+    };
+    for cursor in cursors {
+      let (cand, bucket) = rescue.select_packet_from(cursor);
+      if cand.is_empty() {
+        continue;
+      }
+      let [want_v4, want_v6] = rescue.wanted_families(bucket);
+      let (ready_v4, floor_v4) = if want_v4 {
+        let (r, e, _) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &cand,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          now,
+        );
+        (r, e)
+      } else {
+        (RescueRecords::default(), None)
+      };
+      let (ready_v6, floor_v6) = if want_v6 {
+        let (r, e, _) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &cand,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          now,
+        );
+        (r, e)
+      } else {
+        (RescueRecords::default(), None)
+      };
+      match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+        (true, true) => {
+          if ready_v4.same_set(&ready_v6) {
+            return (Some((ready_v4, [true, true])), None);
+          }
+          let pick_v4 = match bucket {
+            SelectedBucket::PerV4 => true,
+            SelectedBucket::PerV6 => false,
+            SelectedBucket::AnyFamily | SelectedBucket::Union => {
+              let c4 = ready_v4.rrset_count();
+              let c6 = ready_v6.rrset_count();
+              c4 > c6 || (c4 == c6 && rescue.bucket_cursor != 1)
+            }
+          };
+          if pick_v4 {
+            let also_v6 = ready_v4.is_subset_of(&ready_v6);
+            return (Some((ready_v4, [true, also_v6])), None);
+          }
+          let also_v4 = ready_v6.is_subset_of(&ready_v4);
+          return (Some((ready_v6, [also_v4, true])), None);
+        }
+        (true, false) => return (Some((ready_v4, [true, false])), None),
+        (false, true) => return (Some((ready_v6, [false, true])), None),
+        (false, false) => {
+          fold_min(&mut earliest_blocked_floor, floor_v4);
+          fold_min(&mut earliest_blocked_floor, floor_v6);
+        }
+      }
+      if matches!(bucket, SelectedBucket::Union) {
+        break;
+      }
+    }
+    (None, earliest_blocked_floor)
+  }
+
+  /// Evaluate per-RRset, per-family 250 ms probe-defense spacing across
+  /// `defense`, returning `(any_ready_at, earliest_blocked_floor)`.
+  pub(super) fn probe_defense_schedule_bounds(
+    &self,
+    defense: &PendingProbeDefense<I>,
+    at: I,
+  ) -> (bool, Option<I>) {
+    let [p4, p6] = defense.per_family;
+    let mut any_ready = false;
+    let mut earliest: Option<I> = None;
+    for (need, family) in [
+      (p4, crate::transmit::Family::V4),
+      (p6, crate::transmit::Family::V6),
+    ] {
+      if need.is_empty() {
+        continue;
+      }
+      let (ready, floor) = self.mcast_spacing.filter_probe_defense_for_family(
+        &self.records,
+        need,
+        family,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        at,
+      );
+      if !ready.is_empty() {
+        any_ready = true;
+      }
+      if let Some(f) = floor {
+        earliest = Some(match earliest {
+          Some(prev) if prev <= f => prev,
+          _ => f,
+        });
+      }
+    }
+    (any_ready, earliest)
+  }
+
+  /// Check whether any record in `emitted` overlaps a recent multicast within
+  /// RFC 6762 §6's 1-second post-handoff floor. During active rescue spacing /
+  /// deferral, checks ALL confirmed multicast timestamps (`mcast_spacing` and
+  /// `sibling_host_*_spaced`); otherwise checks only rescue timestamps.
+  fn ordinary_mcast_overlap_floor(
+    &self,
+    emitted: &respond::EmittedRecords,
+    now: I,
+  ) -> RescueOverlap<I> {
+    let full = self.rescue_spacing_active(now);
+    let table = if full {
+      &self.mcast_spacing
+    } else {
+      &self.rescue_mcast_spacing
+    };
+    let (sib_a, sib_aaaa) = if full {
+      (self.sibling_host_a_spaced, self.sibling_host_aaaa_spaced)
+    } else {
+      (
+        self.sibling_host_a_rescue_spaced,
+        self.sibling_host_aaaa_rescue_spaced,
+      )
+    };
     let mut any_recent = false;
     let mut max_floor: Option<I> = None;
-    if let RescueOverlap::Recent { floor } =
-      self
-        .rescue_mcast_spacing
-        .overlap_floor(&self.records, emitted, now)
-    {
+    if let RescueOverlap::Recent { floor } = table.overlap_floor(&self.records, emitted, now) {
       any_recent = true;
       withdraw::max_instant_opt(&mut max_floor, floor);
     }
@@ -1557,10 +1952,10 @@ where
       }
     };
     if !emitted.a_slice().is_empty() && !self.records.a_addrs_slice().is_empty() {
-      check_pair(self.sibling_host_a_rescue_spaced);
+      check_pair(sib_a);
     }
     if !emitted.aaaa_slice().is_empty() && !self.records.aaaa_addrs_slice().is_empty() {
-      check_pair(self.sibling_host_aaaa_rescue_spaced);
+      check_pair(sib_aaaa);
     }
     if any_recent {
       RescueOverlap::Recent { floor: max_floor }
@@ -1569,72 +1964,78 @@ where
     }
   }
 
-  /// Coordinate a same-host sibling's confirmed complete host A multicast
-  /// (announcement, ordinary response, or rescue): updates bounded O(1)
-  /// spacing timestamps (only when this service actually publishes A) and
-  /// settles any matching pending host-A rescue obligations per family.
-  pub(crate) fn note_sibling_host_mcast_a(
+  /// Coordinate a same-host sibling's confirmed complete host A (`is_a == true`)
+  /// or AAAA (`is_a == false`) multicast (announcement, ordinary response, or
+  /// rescue): updates bounded O(1) spacing timestamps (only when this service
+  /// actually publishes that RRtype) and settles matching pending rescues and
+  /// probe defenses per family.
+  pub(crate) fn note_sibling_host_mcast(
     &mut self,
+    is_a: bool,
     post_now: I,
     spaced_at: [Option<I>; 2],
     delivered_on: [bool; 2],
     was_rescue: bool,
   ) {
-    if self.records.a_addrs_slice().is_empty() {
+    let publishes = if is_a {
+      !self.records.a_addrs_slice().is_empty()
+    } else {
+      !self.records.aaaa_addrs_slice().is_empty()
+    };
+    if !publishes {
       return;
     }
-    withdraw::merge_family_times(&mut self.sibling_host_a_spaced, spaced_at);
-    if was_rescue {
-      withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, spaced_at);
+    if is_a {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, spaced_at);
+      if was_rescue {
+        withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, spaced_at);
+        self.note_rescue_activity(spaced_at);
+      }
+    } else {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, spaced_at);
+      if was_rescue {
+        withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, spaced_at);
+        self.note_rescue_activity(spaced_at);
+      }
     }
     let [d4, d6] = delivered_on;
+    if let Some(ref mut defense) = self.pending_probe_defense {
+      let [p4, p6] = &mut defense.per_family;
+      if d4 {
+        if is_a {
+          p4.a = false;
+        } else {
+          p4.aaaa = false;
+        }
+      }
+      if d6 {
+        if is_a {
+          p6.a = false;
+        } else {
+          p6.aaaa = false;
+        }
+      }
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+      }
+    }
     if let Some(ref mut rescue) = self.pending_rescue {
+      let clear = |r: &mut RescueRecords| {
+        if is_a {
+          r.a = false;
+        } else {
+          r.aaaa = false;
+        }
+      };
       if d4 || d6 {
-        rescue.any_family.a = false;
+        clear(&mut rescue.any_family);
       }
       let [p4, p6] = &mut rescue.per_family;
       if d4 {
-        p4.a = false;
+        clear(p4);
       }
       if d6 {
-        p6.a = false;
-      }
-      if rescue.is_empty() {
-        self.pending_rescue = None;
-      } else {
-        self.re_pace_pending_rescue_if_blocked(post_now);
-      }
-    }
-  }
-
-  /// Coordinate a same-host sibling's confirmed complete host AAAA multicast
-  /// (announcement, ordinary response, or rescue): symmetric to
-  /// [`Self::note_sibling_host_mcast_a`].
-  pub(crate) fn note_sibling_host_mcast_aaaa(
-    &mut self,
-    post_now: I,
-    spaced_at: [Option<I>; 2],
-    delivered_on: [bool; 2],
-    was_rescue: bool,
-  ) {
-    if self.records.aaaa_addrs_slice().is_empty() {
-      return;
-    }
-    withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, spaced_at);
-    if was_rescue {
-      withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, spaced_at);
-    }
-    let [d4, d6] = delivered_on;
-    if let Some(ref mut rescue) = self.pending_rescue {
-      if d4 || d6 {
-        rescue.any_family.aaaa = false;
-      }
-      let [p4, p6] = &mut rescue.per_family;
-      if d4 {
-        p4.aaaa = false;
-      }
-      if d6 {
-        p6.aaaa = false;
+        clear(p6);
       }
       if rescue.is_empty() {
         self.pending_rescue = None;
@@ -1660,50 +2061,49 @@ where
     out
   }
 
-  /// Adopt a transferred shared-host (A / AAAA) rescue handoff from a retiring
+  /// Adopt a transferred shared-host (A or AAAA) rescue handoff from a retiring
   /// or restarting sibling, preserving the original `due`, `until`, and
   /// per-family obligations while merging bounded post-handoff spacing
   /// timestamps.
   #[allow(clippy::too_many_arguments)]
   pub(crate) fn adopt_host_rescue_handoff(
     &mut self,
-    any_a: bool,
-    v4_a: bool,
-    v6_a: bool,
-    any_aaaa: bool,
-    v4_aaaa: bool,
-    v6_aaaa: bool,
+    is_a: bool,
+    any_rr: bool,
+    v4_rr: bool,
+    v6_rr: bool,
     due: I,
     until: I,
-    peer_a_spaced: [Option<I>; 2],
-    peer_aaaa_spaced: [Option<I>; 2],
+    peer_spaced: [Option<I>; 2],
+    peer_rescue: [Option<I>; 2],
   ) {
     if !self.can_send_goodbye_rescue() {
       return;
     }
-    let has_a = !self.records.a_addrs_slice().is_empty();
-    let has_aaaa = !self.records.aaaa_addrs_slice().is_empty();
-    if has_a {
-      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, peer_a_spaced);
+    let publishes = if is_a {
+      !self.records.a_addrs_slice().is_empty()
+    } else {
+      !self.records.aaaa_addrs_slice().is_empty()
+    };
+    if !publishes {
+      return;
     }
-    if has_aaaa {
-      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, peer_aaaa_spaced);
+    if is_a {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, peer_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, peer_rescue);
+    } else {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, peer_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, peer_rescue);
     }
-    let any_need = RescueRecords {
-      a: any_a && has_a,
-      aaaa: any_aaaa && has_aaaa,
+    self.note_rescue_activity(peer_rescue);
+    let make = |flag: bool| RescueRecords {
+      a: is_a && flag,
+      aaaa: !is_a && flag,
       ..RescueRecords::default()
     };
-    let v4_need = RescueRecords {
-      a: v4_a && has_a,
-      aaaa: v4_aaaa && has_aaaa,
-      ..RescueRecords::default()
-    };
-    let v6_need = RescueRecords {
-      a: v6_a && has_a,
-      aaaa: v6_aaaa && has_aaaa,
-      ..RescueRecords::default()
-    };
+    let any_need = make(any_rr);
+    let v4_need = make(v4_rr);
+    let v6_need = make(v6_rr);
     if any_need.is_empty() && v4_need.is_empty() && v6_need.is_empty() {
       return;
     }
@@ -1738,40 +2138,24 @@ where
     self.re_pace_pending_rescue_if_blocked(merged_due);
   }
 
-  /// Ensure `pending_rescue.due` respects the earliest eligible transport's
-  /// current post-handoff §6 floor when all desired transports would otherwise
-  /// be blocked at `at`.
+  /// Ensure `pending_rescue.due` respects the earliest eligible RRset and
+  /// transport floor when NO pending RRset is eligible at `rescue.due.max(at)`.
   fn re_pace_pending_rescue_if_blocked(&mut self, at: I) {
-    let Some(ref rescue) = self.pending_rescue else {
+    let Some(rescue) = self.pending_rescue.clone() else {
       return;
     };
     let check_at = rescue.due.max(at);
-    let (selected, bucket) = rescue.select_packet();
-    let [want_v4, want_v6] = rescue.wanted_families(bucket);
-    let [s4, s6] = self.spacing_for_rescue_need(&selected);
-    let floor_v4 = s4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-    let floor_v6 = s6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-    let allow_v4 = want_v4 && floor_v4.is_none_or(|f| f <= check_at);
-    let allow_v6 = want_v6 && floor_v6.is_none_or(|f| f <= check_at);
-    if allow_v4 || allow_v6 {
+    let (any_ready, earliest_floor, _) = self.rescue_schedule_bounds(&rescue, check_at);
+    if any_ready {
       return;
     }
-    let next_floor = match (want_v4, want_v6) {
-      (true, false) => floor_v4,
-      (false, true) => floor_v6,
-      (true, true) => match (floor_v4, floor_v6) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-      },
-      (false, false) => None,
-    };
-    if let Some(ref mut rescue) = self.pending_rescue
-      && let Some(f) = next_floor
-      && f > rescue.due
+    if let Some(ref mut r) = self.pending_rescue
+      && let Some(f) = earliest_floor
+      && f > r.due
     {
-      rescue.due = f;
-      if f > rescue.until {
-        rescue.until = f;
+      r.due = f;
+      if f > r.until {
+        r.until = f;
       }
     }
   }
@@ -1893,17 +2277,10 @@ where
           None,
         ),
       };
-    any_family.merge(any_need);
+    any_family.merge(any_need.clone());
     let [p4, p6] = &mut per_family;
-    p4.merge(pf_v4);
-    p6.merge(pf_v6);
-
-    let union = {
-      let mut u = any_family.clone();
-      u.merge(p4.clone());
-      u.merge(p6.clone());
-      u
-    };
+    p4.merge(pf_v4.clone());
+    p6.merge(pf_v6.clone());
 
     use rand_core::Rng as _;
     let jitter_ms = 20u32.saturating_add(self.rng.next_u32() % 101); // [20, 120]
@@ -1913,41 +2290,46 @@ where
     let clamp_margin = now
       .checked_add_duration(Duration::from_millis(950))
       .unwrap_or(now);
-    let [last_v4, last_v6] = self.spacing_for_rescue_need(&union);
-    let floor_v4 = last_v4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-    let floor_v6 = last_v6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t));
-    let max_floor = max_instant_pair(floor_v4, floor_v6);
-    let min_floor = min_instant_both(floor_v4, floor_v6);
 
-    let only_v4 = any_family.is_empty() && p6.is_empty() && !p4.is_empty();
-    let only_v6 = any_family.is_empty() && p4.is_empty() && !p6.is_empty();
-    let due = if only_v4 {
-      floor_v4.map_or(jittered, |f| f.max(jittered))
-    } else if only_v6 {
-      floor_v6.map_or(jittered, |f| f.max(jittered))
+    // Evaluate per-RRset and per-family §6 eligibility for the newly added
+    // obligations first, then combine with any existing earlier deadline so a
+    // later-floored newly merged RRset NEVER postpones an already-eligible
+    // earlier rescue past cache expiry.
+    let new_bundle = PendingRescue {
+      any_family: any_need,
+      per_family: [pf_v4, pf_v6],
+      bucket_cursor: 0,
+      due: jittered,
+      until: clamp_margin,
+    };
+    let (new_ready_at_jittered, new_earliest_floor, new_latest_floor) =
+      self.rescue_schedule_bounds(&new_bundle, jittered);
+    let new_due = if new_ready_at_jittered {
+      jittered
     } else {
-      match max_floor {
-        None => jittered,
-        Some(f) if f <= jittered => jittered,
-        Some(f) if f <= clamp_margin => f,
-        Some(_) => match min_floor {
-          Some(earliest) if earliest > jittered => earliest,
-          _ => jittered,
-        },
-      }
+      new_earliest_floor.map_or(jittered, |f| f.max(jittered))
     };
-    let pace_floor = if only_v4 {
-      floor_v4
-    } else if only_v6 {
-      floor_v6
+
+    let merged_probe = PendingRescue {
+      any_family,
+      per_family,
+      bucket_cursor: prev_cursor,
+      due: new_due,
+      until: clamp_margin,
+    };
+    let candidate_due = match existing_due {
+      Some(prev) if prev <= new_due => prev,
+      _ => new_due,
+    };
+    let (ready_at_candidate, merged_earliest_floor, merged_latest_floor) =
+      self.rescue_schedule_bounds(&merged_probe, candidate_due);
+    let merged_due = if ready_at_candidate {
+      candidate_due
     } else {
-      max_floor
+      merged_earliest_floor.map_or(candidate_due, |f| f.max(candidate_due))
     };
-    let merged_due = match existing_due {
-      Some(prev) if prev <= due && pace_floor.is_none_or(|f| prev >= f) => prev,
-      _ => due,
-    };
-    let until = match pace_floor {
+    let until_floor = max_instant_pair(new_latest_floor, merged_latest_floor);
+    let until = match until_floor {
       Some(f) => clamp_margin.max(f),
       None => clamp_margin,
     }
@@ -1957,8 +2339,8 @@ where
       _ => until,
     };
     self.pending_rescue = Some(PendingRescue {
-      any_family,
-      per_family,
+      any_family: merged_probe.any_family,
+      per_family: merged_probe.per_family,
       bucket_cursor: prev_cursor,
       due: merged_due,
       until: merged_until,
@@ -2015,6 +2397,7 @@ where
       self.lifecycle_deadline,
       self.response_deadline,
       self.meta_response_deadline,
+      self.pending_probe_defense.as_ref().map(|d| d.due),
       self.pending_rescue.as_ref().map(|r| r.due),
     ]
     .into_iter()
@@ -2265,7 +2648,10 @@ where
       }
     }
     self.pending_rescue = None;
-    self.rescue_in_flight = None;
+    self.pending_probe_defense = None;
+    self.mcast_sub_kind = MulticastSubKind::Ordinary;
+    self.response_cycle_latest_query = None;
+    self.rescue_deferred_response = false;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -2288,6 +2674,8 @@ where
     self.mcast_freshness.reset_instance();
     self.mcast_spacing.reset_instance();
     self.rescue_mcast_spacing.reset_instance();
+    self.rescue_deferred_announce = false;
+    self.rescue_deferred_response = false;
     // The NEW name has announced nothing, so it cannot yet supersede the old
     // name's in-flight goodbye — the reclaim-cancel gate must re-earn its `true`.
     self.fully_announced = false;
@@ -2796,6 +3184,65 @@ where
           return;
         }
 
+        // RFC 6762 §8.1 / §6 prompt probe defense: a genuine uniqueness probe
+        // from port 5353 challenges ONLY the questioned unique owner's RRsets
+        // (instance SRV/TXT/NSEC and/or host A/AAAA) and MUST be answered
+        // promptly under §6's 250 ms probe-defense interval, omitting
+        // unrelated recently multicast records so an unrelated host rescue
+        // cannot suppress a distinct instance's defense.
+        if sq.is_probe_defense() {
+          let mut need = withdraw::ProbeDefenseRecords::default();
+          if crate::endpoint::names_match(self.records.instance(), &qname) {
+            need.srv = true;
+            need.txt = true;
+            need.nsec = true;
+          }
+          if crate::endpoint::names_match(self.records.host(), &qname) {
+            need.a = !self.records.a_addrs_slice().is_empty();
+            need.aaaa = !self.records.aaaa_addrs_slice().is_empty();
+          }
+          if need.is_empty() {
+            return;
+          }
+          let family = crate::transmit::Family::of(src);
+          let new_until = now
+            .checked_add_duration(Duration::from_secs(1))
+            .unwrap_or(now);
+          let mut defense = match self.pending_probe_defense.take() {
+            Some(prev) => PendingProbeDefense {
+              per_family: prev.per_family,
+              due: prev.due,
+              until: prev.until.max(new_until),
+            },
+            None => PendingProbeDefense {
+              per_family: [withdraw::ProbeDefenseRecords::default(); 2],
+              due: now,
+              until: new_until,
+            },
+          };
+          let [p4, p6] = &mut defense.per_family;
+          match family {
+            crate::transmit::Family::V4 => p4.merge(need),
+            crate::transmit::Family::V6 => p6.merge(need),
+          }
+          let (any_ready, earliest_floor) = self.probe_defense_schedule_bounds(&defense, now);
+          defense.due = if any_ready {
+            now
+          } else {
+            match earliest_floor {
+              Some(f) => {
+                if f > defense.until {
+                  defense.until = f;
+                }
+                f
+              }
+              None => now,
+            }
+          };
+          self.pending_probe_defense = Some(defense);
+          return;
+        }
+
         // Item 2: schedule a jittered MULTICAST response (RFC 6762 §6 — 20–120
         // ms for shared records). QU-bit queriers (§5.4) are group members, so
         // this multicast reply serves them too. The deadline uses `now` so it
@@ -2822,6 +3269,7 @@ where
           Some(existing) if existing <= new_rd => existing,
           _ => new_rd,
         });
+        withdraw::max_instant_opt(&mut self.response_cycle_latest_query, Some(now));
         // record the questioner's source so KAS hints from this same
         // source can be accepted in the current response cycle (bounded).
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
@@ -3817,7 +4265,7 @@ where
           // goodbye ownership — but still counts responses_tx on delivery.
           // Legacy replies are not KAS-filtered, so the partial-suppression
           // count is always 0.
-          self.rescue_in_flight = None;
+          self.mcast_sub_kind = MulticastSubKind::Ordinary;
           self.awaiting_confirm = match emitted {
             // §6.7 LEGACY UNICAST: one resolver's ephemeral port, never the
             // group — so these bytes can produce no multicast echo, and the
@@ -3844,6 +4292,109 @@ where
         Err(_) => {
           let _ = self.pending_legacy.remove(0);
           // Fall through to the normal (announce/probe/response) queue.
+        }
+      }
+    }
+    // RFC 6762 §8.1 / §6 prompt probe defense: drained BEFORE ordinary queued
+    // transmits and rescues so an active uniqueness defense for a challenged
+    // owner is never held behind unrelated recently multicast records.
+    if !self.conflict_classified_unresolved()
+      && let Some(defense) = self.pending_probe_defense
+      && now >= defense.due
+    {
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+      } else {
+        let [p4, p6] = defense.per_family;
+        let (ready_v4, floor_v4) = if !p4.is_empty() {
+          self.mcast_spacing.filter_probe_defense_for_family(
+            &self.records,
+            p4,
+            crate::transmit::Family::V4,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            now,
+          )
+        } else {
+          (withdraw::ProbeDefenseRecords::default(), None)
+        };
+        let (ready_v6, floor_v6) = if !p6.is_empty() {
+          self.mcast_spacing.filter_probe_defense_for_family(
+            &self.records,
+            p6,
+            crate::transmit::Family::V6,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            now,
+          )
+        } else {
+          (withdraw::ProbeDefenseRecords::default(), None)
+        };
+        let chosen = match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+          (true, true) => {
+            if ready_v4 == ready_v6 {
+              Some((ready_v4, [true, true]))
+            } else {
+              Some((ready_v4, [true, ready_v4.is_subset_of(ready_v6)]))
+            }
+          }
+          (true, false) => Some((ready_v4, [true, false])),
+          (false, true) => Some((ready_v6, [false, true])),
+          (false, false) => None,
+        };
+        if let Some((selected, target_families)) = chosen {
+          let (n, emitted) = respond::write_rescue(
+            &self.records,
+            buf,
+            false,
+            selected.srv,
+            selected.txt,
+            &[],
+            selected.a,
+            selected.aaaa,
+            selected.nsec,
+          )
+          .map_err(|_| {
+            TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+              buf.len(),
+              buf.len(),
+            ))
+          })?;
+          if emitted.is_empty() {
+            self.pending_probe_defense = None;
+          } else {
+            self.mcast_sub_kind = MulticastSubKind::ProbeDefense {
+              attempted: target_families,
+            };
+            self.awaiting_confirm = Some(AwaitingConfirm::Response(
+              emitted,
+              0,
+              SendClass::Multicast,
+            ));
+            return Ok(Some(
+              Transmit::new(
+                respond::multicast_dst(),
+                None,
+                n,
+                TransmitObligation::OneShot,
+                Duration::ZERO,
+              )
+              .with_target_families(target_families),
+            ));
+          }
+        } else {
+          let earliest = match (floor_v4, floor_v6) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+          };
+          match earliest.filter(|&f| f <= defense.until) {
+            Some(next_due) => {
+              if let Some(ref mut d) = self.pending_probe_defense {
+                d.due = next_due;
+              }
+            }
+            None => self.pending_probe_defense = None,
+          }
         }
       }
     }
@@ -4045,7 +4596,9 @@ where
       // Map the queued kind to the commit token the driver resolves via
       // `note_transmit_outcome` — the SOLE place probe/announce progression
       // AND goodbye-ownership latching happen, and only on a confirmed send.
-      self.rescue_in_flight = None;
+      self.mcast_sub_kind = MulticastSubKind::Ordinary;
+      let mut out_len = n;
+      let mut out_target_families = [true, true];
       self.awaiting_confirm = match kind {
         Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
         Some(PendingTransmitKind::Announcement) => {
@@ -4063,13 +4616,14 @@ where
             !self.records.subtype_names().is_empty(),
             announce_nsec,
           );
-          // RFC 6762 §6: if any record of this announcement overlaps a rescue
-          // confirmed within the last second (on this service or on a
-          // same-host sibling for shared host A / AAAA), defer the
+          // RFC 6762 §6: if any record of this announcement overlaps a recent
+          // rescue (or any recent multicast while rescue spacing is active,
+          // including a same-host sibling's host A / AAAA), defer the
           // announcement until that post-handoff 1-second floor expires.
           if let RescueOverlap::Recent { floor } =
-            self.rescue_overlap_floor(&announce_emitted, now)
+            self.ordinary_mcast_overlap_floor(&announce_emitted, now)
           {
+            self.rescue_deferred_announce = true;
             if let Some(defer_to) = floor
               && defer_to > now
             {
@@ -4077,6 +4631,7 @@ where
             }
             continue;
           }
+          self.rescue_deferred_announce = false;
           Some(AwaitingConfirm::Announcement(announce_emitted))
         }
         Some(PendingTransmitKind::Response) => {
@@ -4092,6 +4647,8 @@ where
           if resp_emitted.is_empty() {
             self.kas_hints = [None; KAS_RING_SIZE];
             self.questioner_srcs.clear();
+            self.response_cycle_latest_query = None;
+            self.rescue_deferred_response = false;
             #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
             if let Some(s) = self.stat() {
               let suppressed = kas_suppressed;
@@ -4101,33 +4658,129 @@ where
             }
             continue;
           }
-          // RFC 6762 §6: if any record this ordinary multicast response would
-          // emit was already multicast by a goodbye rescue within the last
-          // second (post-handoff, on this service or a same-host sibling),
-          // defer the response until that 1-second floor expires (preserving
-          // KAS hints and questioners) instead of repeating the record
-          // immediately on the same interface.
-          if let RescueOverlap::Recent { floor } = self.rescue_overlap_floor(&resp_emitted, now) {
-            match floor {
-              Some(defer_to) if defer_to > now => {
+          // RFC 6762 §6: while rescue spacing / deferral is active, recheck
+          // ALL confirmed multicast timestamps (`mcast_spacing` and
+          // `sibling_host_*_spaced`) per RRset and per family. Records already
+          // multicast at or after the latest query in this cycle (e.g. by a
+          // just-confirmed announcement) are coalesced on the covered family,
+          // while records sent before the query inside the 1-second floor
+          // defer cleanly. Any outstanding uncovered records on an unserved
+          // family (or omitted by a tight announcement buffer) still emit.
+          let mut keep_response_cycle = false;
+          if self.rescue_spacing_active(now) {
+            let (ready_v4, def_v4, floor_v4) = self.mcast_spacing.filter_response_for_family(
+              &self.records,
+              &resp_emitted,
+              crate::transmit::Family::V4,
+              self.sibling_host_a_spaced,
+              self.sibling_host_aaaa_spaced,
+              self.response_cycle_latest_query,
+              now,
+            );
+            let (ready_v6, def_v6, floor_v6) = self.mcast_spacing.filter_response_for_family(
+              &self.records,
+              &resp_emitted,
+              crate::transmit::Family::V6,
+              self.sibling_host_a_spaced,
+              self.sibling_host_aaaa_spaced,
+              self.response_cycle_latest_query,
+              now,
+            );
+            if def_v4 || def_v6 {
+              self.rescue_deferred_response = true;
+              let floor = max_instant_pair(floor_v4, floor_v6);
+              match floor {
+                Some(defer_to) if defer_to > now => {
+                  self.response_deadline = Some(match self.response_deadline {
+                    Some(prev) if prev >= defer_to => prev,
+                    _ => defer_to,
+                  });
+                }
+                _ => {
+                  self.kas_hints = [None; KAS_RING_SIZE];
+                  self.questioner_srcs.clear();
+                  self.response_cycle_latest_query = None;
+                  self.rescue_deferred_response = false;
+                }
+              }
+              continue;
+            }
+            if ready_v4.is_empty() && ready_v6.is_empty() {
+              self.kas_hints = [None; KAS_RING_SIZE];
+              self.questioner_srcs.clear();
+              self.response_cycle_latest_query = None;
+              self.rescue_deferred_response = false;
+              continue;
+            }
+            let full_set = RescueRecords::from_emitted(&self.records, &resp_emitted);
+            if !(ready_v4.same_set(&full_set) && ready_v6.same_set(&full_set)) {
+              let (subset, target, other_remaining) = match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+                (true, true) if ready_v4.same_set(&ready_v6) => (ready_v4, [true, true], false),
+                (true, true) => {
+                  if ready_v4.rrset_count() >= ready_v6.rrset_count() {
+                    let also_v6 = ready_v4.is_subset_of(&ready_v6);
+                    (ready_v4, [true, also_v6], true)
+                  } else {
+                    let also_v4 = ready_v6.is_subset_of(&ready_v4);
+                    (ready_v6, [also_v4, true], true)
+                  }
+                }
+                (true, false) => (ready_v4, [true, false], false),
+                (false, true) => (ready_v6, [false, true], false),
+                (false, false) => {
+                  self.kas_hints = [None; KAS_RING_SIZE];
+                  self.questioner_srcs.clear();
+                  self.response_cycle_latest_query = None;
+                  self.rescue_deferred_response = false;
+                  continue;
+                }
+              };
+              out_target_families = target;
+              if !subset.same_set(&full_set) {
+                let (re_len, re_emitted) = respond::write_rescue(
+                  &self.records,
+                  buf,
+                  subset.ptr,
+                  subset.srv,
+                  subset.txt,
+                  &subset.subtypes,
+                  subset.a,
+                  subset.aaaa,
+                  subset.nsec,
+                )
+                .map_err(|_| {
+                  TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+                    buf.len(),
+                    buf.len(),
+                  ))
+                })?;
+                if re_emitted.is_empty() {
+                  self.kas_hints = [None; KAS_RING_SIZE];
+                  self.questioner_srcs.clear();
+                  self.response_cycle_latest_query = None;
+                  self.rescue_deferred_response = false;
+                  continue;
+                }
+                out_len = re_len;
+                resp_emitted = re_emitted;
+              }
+              if other_remaining && let Some(next_tick) = now.checked_add_duration(Duration::from_millis(1)) {
+                keep_response_cycle = true;
                 self.response_deadline = Some(match self.response_deadline {
-                  Some(prev) if prev >= defer_to => prev,
-                  _ => defer_to,
+                  Some(prev) if prev <= next_tick => prev,
+                  _ => next_tick,
                 });
               }
-              _ => {
-                // Clock saturation: cannot represent a future floor; drop fail
-                // closed rather than repeating inside §6's window or spinning.
-                self.kas_hints = [None; KAS_RING_SIZE];
-                self.questioner_srcs.clear();
-              }
             }
-            continue;
           }
-          // KAS state is per-response-cycle — clear the hint ring and
-          // questioner set now that this Response consumed it.
-          self.kas_hints = [None; KAS_RING_SIZE];
-          self.questioner_srcs.clear();
+          if !keep_response_cycle {
+            // KAS state is per-response-cycle — clear the hint ring and
+            // questioner set now that this Response consumed it.
+            self.kas_hints = [None; KAS_RING_SIZE];
+            self.questioner_srcs.clear();
+            self.response_cycle_latest_query = None;
+            self.rescue_deferred_response = false;
+          }
           // Partial suppression: carry the suppressed count in the
           // AwaitingConfirm token and defer the answers_suppressed_kas bump to
           // note_transmit_outcome so a socket failure does NOT inflate the
@@ -4148,13 +4801,16 @@ where
       };
       // Multicast response — serves QM and QU (§5.4) group members. Legacy
       // unicast queriers are handled separately via `pending_legacy`.
-      return Ok(Some(Transmit::new(
-        respond::multicast_dst(),
-        None,
-        n,
-        self.stamped_obligation(),
-        self.stamped_min_family_gap(),
-      )));
+      return Ok(Some(
+        Transmit::new(
+          respond::multicast_dst(),
+          None,
+          out_len,
+          self.stamped_obligation(),
+          self.stamped_min_family_gap(),
+        )
+        .with_target_families(out_target_families),
+      ));
     }
     // Targeted RFC 6762 §10.1 goodbye rescue reassertion: drained once due
     // (after any already-due ordinary transmits so those coalesce first)
@@ -4173,58 +4829,9 @@ where
               .is_none_or(|age| age < Duration::from_secs(1))
           })
         };
-        // Evaluate per-family post-handoff eligibility separately for IPv4 and
-        // IPv6. If the focused bucket's desired transports are all inside §6's
-        // 1-second floor, probe up to 2 rotated buckets so another ready bucket
-        // is never stalled behind a §6-gated one.
-        let mut chosen: Option<(RescueRecords, [bool; 2])> = None;
-        let mut earliest_blocked_floor: Option<I> = None;
-        let base_cursor = rescue.bucket_cursor;
-        let cursors = match base_cursor {
-          0 => [0u8, 1, 2],
-          1 => [1u8, 2, 0],
-          _ => [2u8, 0, 1],
-        };
-        for cursor in cursors {
-          let (cand, bucket) = rescue.select_packet_from(cursor);
-          if cand.is_empty() {
-            continue;
-          }
-          let [want_v4, want_v6] = rescue.wanted_families(bucket);
-          let [s4, s6] = self.spacing_for_rescue_need(&cand);
-          let allow_v4 = !recent(s4);
-          let allow_v6 = !recent(s6);
-          let target = [want_v4 && allow_v4, want_v6 && allow_v6];
-          if target != [false, false] {
-            chosen = Some((cand, target));
-            break;
-          }
-          if want_v4
-            && let Some(f) = s4
-              .and_then(|t| t.checked_add_duration(Duration::from_secs(1)))
-              .filter(|&f| f > now)
-          {
-            earliest_blocked_floor = Some(match earliest_blocked_floor {
-              Some(prev) if prev <= f => prev,
-              _ => f,
-            });
-          }
-          if want_v6
-            && let Some(f) = s6
-              .and_then(|t| t.checked_add_duration(Duration::from_secs(1)))
-              .filter(|&f| f > now)
-          {
-            earliest_blocked_floor = Some(match earliest_blocked_floor {
-              Some(prev) if prev <= f => prev,
-              _ => f,
-            });
-          }
-          if matches!(bucket, SelectedBucket::Union) {
-            break;
-          }
-        }
+        let (chosen, earliest_blocked_floor) = self.select_ready_rescue_packet(rescue, now);
         let Some((selected, target_families)) = chosen else {
-          // Every desired transport for every pending bucket is still inside
+          // Every pending RRset on every wanted transport is still inside
           // RFC 6762 §6's 1-second post-handoff floor: re-arm to the earliest
           // floor within `rescue.until` or retire if past ceiling.
           let until = rescue.until;
@@ -4275,7 +4882,10 @@ where
         } else {
           Duration::from_secs(1)
         };
-        self.rescue_in_flight = Some(min_gap);
+        self.mcast_sub_kind = MulticastSubKind::Rescue {
+          min_gap,
+          attempted: target_families,
+        };
         self.awaiting_confirm = Some(AwaitingConfirm::Response(
           emitted,
           0,

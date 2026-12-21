@@ -1452,7 +1452,7 @@ where
     /// service at `key` (after withdrawal quiescing, rename, or conflict
     /// revert) and transfer it to a surviving eligible same-host sibling.
     pub(crate) fn drain_host_rescue_handoff(&mut self, key: usize) {
-      let Some((host, handoff, a_spaced, aaaa_spaced)) =
+      let Some((host, handoff, a_spaced, aaaa_spaced, a_rescue, aaaa_rescue)) =
         self.services.get_mut(key).and_then(|route| {
           route.proto.take_host_rescue_handoff().map(|h| {
             (
@@ -1460,18 +1460,29 @@ where
               h,
               route.proto.latest_multicast_a_spacing(),
               route.proto.latest_multicast_aaaa_spacing(),
+              route.proto.latest_rescue_a_spacing(),
+              route.proto.latest_rescue_aaaa_spacing(),
             )
           })
         })
       else {
         return;
       };
-      self.transfer_host_rescue_handoff(Some(key), &host, handoff, a_spaced, aaaa_spaced);
+      self.transfer_host_rescue_handoff(
+        Some(key),
+        &host,
+        handoff,
+        a_spaced,
+        aaaa_spaced,
+        a_rescue,
+        aaaa_rescue,
+      );
     }
 
     /// Transfer a [`crate::service::HostRescueHandoff`] to the best eligible
     /// surviving same-host sibling(s), preserving the original `due`, `until`,
     /// per-family masks, and post-handoff §6 spacing across all siblings.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn transfer_host_rescue_handoff(
       &mut self,
       exclude_key: Option<usize>,
@@ -1479,6 +1490,8 @@ where
       handoff: crate::service::HostRescueHandoff<I>,
       retiring_a_spaced: [Option<I>; 2],
       retiring_aaaa_spaced: [Option<I>; 2],
+      retiring_a_rescue: [Option<I>; 2],
+      retiring_aaaa_rescue: [Option<I>; 2],
     ) {
       let merge_times = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
         let [d4, d6] = dst;
@@ -1496,15 +1509,28 @@ where
           });
         }
       };
-      if handoff.has_a() {
+      for is_a in [true, false] {
+        let has_rr = if is_a {
+          handoff.has_a()
+        } else {
+          handoff.has_aaaa()
+        };
+        if !has_rr {
+          continue;
+        }
         let mut chosen_key: Option<usize> = None;
         let mut chosen_has_rescue = false;
         let mut chosen_raw = u32::MAX;
         for (k, r) in self.services.iter() {
+          let publishes = if is_a {
+            !r.proto.records().a_addrs_slice().is_empty()
+          } else {
+            !r.proto.records().aaaa_addrs_slice().is_empty()
+          };
           if Some(k) == exclude_key
             || r.withdrawing
             || !r.host().same_owner(host)
-            || r.proto.records().a_addrs_slice().is_empty()
+            || !publishes
             || !r.proto.can_send_goodbye_rescue()
           {
             continue;
@@ -1521,83 +1547,48 @@ where
           }
         }
         if let Some(key) = chosen_key {
-          let mut peer_a = retiring_a_spaced;
+          let mut peer_spaced = if is_a {
+            retiring_a_spaced
+          } else {
+            retiring_aaaa_spaced
+          };
+          let mut peer_rescue = if is_a {
+            retiring_a_rescue
+          } else {
+            retiring_aaaa_rescue
+          };
           for (k, r) in self.services.iter() {
+            let publishes = if is_a {
+              !r.proto.records().a_addrs_slice().is_empty()
+            } else {
+              !r.proto.records().aaaa_addrs_slice().is_empty()
+            };
             if k == key
               || Some(k) == exclude_key
               || r.withdrawing
               || !r.host().same_owner(host)
-              || r.proto.records().a_addrs_slice().is_empty()
+              || !publishes
             {
               continue;
             }
-            merge_times(&mut peer_a, r.proto.latest_multicast_a_spacing());
-          }
-          if let Some(r) = self.services.get_mut(key) {
-            r.proto.adopt_host_rescue_handoff(
-              handoff.any_a,
-              handoff.v4_a,
-              handoff.v6_a,
-              false,
-              false,
-              false,
-              handoff.due,
-              handoff.until,
-              peer_a,
-              [None, None],
-            );
-          }
-        }
-      }
-      if handoff.has_aaaa() {
-        let mut chosen_key: Option<usize> = None;
-        let mut chosen_has_rescue = false;
-        let mut chosen_raw = u32::MAX;
-        for (k, r) in self.services.iter() {
-          if Some(k) == exclude_key
-            || r.withdrawing
-            || !r.host().same_owner(host)
-            || r.proto.records().aaaa_addrs_slice().is_empty()
-            || !r.proto.can_send_goodbye_rescue()
-          {
-            continue;
-          }
-          let has_rescue = r.proto.has_pending_rescue();
-          let raw = r.handle().raw();
-          let better = chosen_key.is_none()
-            || (has_rescue && !chosen_has_rescue)
-            || (has_rescue == chosen_has_rescue && raw < chosen_raw);
-          if better {
-            chosen_key = Some(k);
-            chosen_has_rescue = has_rescue;
-            chosen_raw = raw;
-          }
-        }
-        if let Some(key) = chosen_key {
-          let mut peer_aaaa = retiring_aaaa_spaced;
-          for (k, r) in self.services.iter() {
-            if k == key
-              || Some(k) == exclude_key
-              || r.withdrawing
-              || !r.host().same_owner(host)
-              || r.proto.records().aaaa_addrs_slice().is_empty()
-            {
-              continue;
+            if is_a {
+              merge_times(&mut peer_spaced, r.proto.latest_multicast_a_spacing());
+              merge_times(&mut peer_rescue, r.proto.latest_rescue_a_spacing());
+            } else {
+              merge_times(&mut peer_spaced, r.proto.latest_multicast_aaaa_spacing());
+              merge_times(&mut peer_rescue, r.proto.latest_rescue_aaaa_spacing());
             }
-            merge_times(&mut peer_aaaa, r.proto.latest_multicast_aaaa_spacing());
           }
           if let Some(r) = self.services.get_mut(key) {
             r.proto.adopt_host_rescue_handoff(
-              false,
-              false,
-              false,
-              handoff.any_aaaa,
-              handoff.v4_aaaa,
-              handoff.v6_aaaa,
+              is_a,
+              if is_a { handoff.any_a } else { handoff.any_aaaa },
+              if is_a { handoff.v4_a } else { handoff.v4_aaaa },
+              if is_a { handoff.v6_a } else { handoff.v6_aaaa },
               handoff.due,
               handoff.until,
-              [None, None],
-              peer_aaaa,
+              peer_spaced,
+              peer_rescue,
             );
           }
         }

@@ -20,6 +20,7 @@ pub struct ServiceQuestion<'a> {
   src: SocketAddr,
   query_id: u16,
   truncated: bool,
+  probe_defense: bool,
 }
 impl<'a> ServiceQuestion<'a> {
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
@@ -30,7 +31,23 @@ impl<'a> ServiceQuestion<'a> {
       src,
       query_id,
       truncated: false,
+      probe_defense: false,
     }
+  }
+  /// Marks whether this question came from an RFC 6762 §8.1 / §8.2 uniqueness
+  /// probe proposing records for this service's unique name.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn with_probe_defense(mut self, probe_defense: bool) -> Self {
+    self.probe_defense = probe_defense;
+    self
+  }
+  /// `true` if this question is a genuine RFC 6762 §8.1 / §8.2 uniqueness
+  /// probe for a unique name owned by this service.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn is_probe_defense(&self) -> bool {
+    self.probe_defense
   }
   /// Marks whether the query packet carrying this question had the TC
   /// (truncated) bit set — i.e. the querier is spreading its known-answer list

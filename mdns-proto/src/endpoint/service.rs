@@ -679,8 +679,6 @@ where
     let subtypes = spec.records().subtype_names().to_vec();
 
     let proto = {
-      // `mut` is only used below when the `stats` feature is enabled.
-      #[allow(unused_mut)]
       let mut s = Service::try_new(
         handle,
         spec.into_records(),
@@ -692,6 +690,59 @@ where
       );
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       s.set_stats(self.stats.clone());
+      // Initialize shared-host post-handoff spacing and rescue timestamps from
+      // all existing same-host routes (including withdrawing ones) and bounded
+      // recent host spacing history so a newly registered sibling — even with
+      // probing disabled or right after a rescuer retired — respects RFC 6762
+      // §6's 1-second floor for shared host A / AAAA records.
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      {
+        let mut a_spaced = [None, None];
+        let mut aaaa_spaced = [None, None];
+        let mut a_rescue = [None, None];
+        let mut aaaa_rescue = [None, None];
+        let merge_pair = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+          let [d4, d6] = dst;
+          let [s4, s6] = src;
+          if let Some(c) = s4 {
+            *d4 = Some(match *d4 {
+              Some(p) if p >= c => p,
+              _ => c,
+            });
+          }
+          if let Some(c) = s6 {
+            *d6 = Some(match *d6 {
+              Some(p) if p >= c => p,
+              _ => c,
+            });
+          }
+        };
+        for (_, r) in self.services.iter() {
+          if !r.host().same_owner(&host) {
+            continue;
+          }
+          merge_pair(&mut a_spaced, r.proto.latest_multicast_a_spacing());
+          merge_pair(&mut aaaa_spaced, r.proto.latest_multicast_aaaa_spacing());
+          merge_pair(&mut a_rescue, r.proto.latest_rescue_a_spacing());
+          merge_pair(&mut aaaa_rescue, r.proto.latest_rescue_aaaa_spacing());
+        }
+        for entry in &self.recent_host_spacing {
+          if entry.host.same_owner(&host) {
+            merge_pair(&mut a_spaced, entry.a_spaced);
+            merge_pair(&mut aaaa_spaced, entry.aaaa_spaced);
+            merge_pair(&mut a_rescue, entry.a_rescue);
+            merge_pair(&mut aaaa_rescue, entry.aaaa_rescue);
+          }
+        }
+        s.seed_sibling_host_spacing(
+          now,
+          self.config.probe_unique_names(),
+          a_spaced,
+          aaaa_spaced,
+          a_rescue,
+          aaaa_rescue,
+        );
+      }
       s
     };
 
@@ -1331,11 +1382,17 @@ where
             continue;
           }
           if full_a {
-            r.proto
-              .note_sibling_host_mcast_a(now, mcast.spaced_at, delivered_on, mcast.was_rescue);
+            r.proto.note_sibling_host_mcast(
+              true,
+              now,
+              mcast.spaced_at,
+              delivered_on,
+              mcast.was_rescue,
+            );
           }
           if full_aaaa {
-            r.proto.note_sibling_host_mcast_aaaa(
+            r.proto.note_sibling_host_mcast(
+              false,
               now,
               mcast.spaced_at,
               delivered_on,
@@ -1343,6 +1400,14 @@ where
             );
           }
         }
+        self.record_recent_host_spacing(
+          &host,
+          now,
+          full_a,
+          full_aaaa,
+          mcast.spaced_at,
+          mcast.was_rescue,
+        );
       }
       if !self.withdrawals.is_empty() {
         self.reclaim_detached_goodbyes(
@@ -1560,6 +1625,8 @@ where
           h,
           route.proto.latest_multicast_a_spacing(),
           route.proto.latest_multicast_aaaa_spacing(),
+          route.proto.latest_rescue_a_spacing(),
+          route.proto.latest_rescue_aaaa_spacing(),
         )
       })
     });
@@ -1575,8 +1642,16 @@ where
       self.retain_relinquished(snapshot.records, snapshot.multicast, now);
     }
     let removed = self.services.try_remove(key).is_some();
-    if let Some((host, h, a_spaced, aaaa_spaced)) = handoff {
-      self.transfer_host_rescue_handoff(None, &host, h, a_spaced, aaaa_spaced);
+    if let Some((host, h, a_spaced, aaaa_spaced, a_rescue, aaaa_rescue)) = handoff {
+      self.transfer_host_rescue_handoff(
+        None,
+        &host,
+        h,
+        a_spaced,
+        aaaa_spaced,
+        a_rescue,
+        aaaa_rescue,
+      );
     }
     // Force-remove is a NO-goodbye primitive: also drop any ROUTE-attached
     // withdrawal item for this handle. Otherwise removing the route (and thus
@@ -1609,5 +1684,81 @@ where
       self.stats.decr_services_active(1);
     }
     removed
+  }
+
+  /// Record a confirmed complete host A / AAAA post-handoff multicast (and
+  /// rescue) timestamp in the bounded per-host cache so siblings registered
+  /// right after inherit it even if the sender retires before registration.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn record_recent_host_spacing(
+    &mut self,
+    host: &Name,
+    now: I,
+    full_a: bool,
+    full_aaaa: bool,
+    spaced_at: [Option<I>; 2],
+    was_rescue: bool,
+  ) {
+    let merge_pair = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+      let [d4, d6] = dst;
+      let [s4, s6] = src;
+      if let Some(c) = s4 {
+        *d4 = Some(match *d4 {
+          Some(p) if p >= c => p,
+          _ => c,
+        });
+      }
+      if let Some(c) = s6 {
+        *d6 = Some(match *d6 {
+          Some(p) if p >= c => p,
+          _ => c,
+        });
+      }
+    };
+    self.recent_host_spacing.retain(|entry| {
+      now
+        .checked_duration_since(entry.updated_at)
+        .is_none_or(|age| age < core::time::Duration::from_secs(2))
+    });
+    if let Some(entry) = self
+      .recent_host_spacing
+      .iter_mut()
+      .find(|e| e.host.same_owner(host))
+    {
+      if full_a {
+        merge_pair(&mut entry.a_spaced, spaced_at);
+        if was_rescue {
+          merge_pair(&mut entry.a_rescue, spaced_at);
+        }
+      }
+      if full_aaaa {
+        merge_pair(&mut entry.aaaa_spaced, spaced_at);
+        if was_rescue {
+          merge_pair(&mut entry.aaaa_rescue, spaced_at);
+        }
+      }
+      entry.updated_at = entry.updated_at.max(now);
+      return;
+    }
+    if self.recent_host_spacing.len() >= MAX_RECENT_HOST_SPACING {
+      let _ = self.recent_host_spacing.remove(0);
+    }
+    let none = [None, None];
+    self.recent_host_spacing.push(RecentHostSpacing {
+      host: host.clone(),
+      a_spaced: if full_a { spaced_at } else { none },
+      aaaa_spaced: if full_aaaa { spaced_at } else { none },
+      a_rescue: if full_a && was_rescue {
+        spaced_at
+      } else {
+        none
+      },
+      aaaa_rescue: if full_aaaa && was_rescue {
+        spaced_at
+      } else {
+        none
+      },
+      updated_at: now,
+    });
   }
 }
