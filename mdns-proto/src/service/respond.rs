@@ -380,16 +380,17 @@ fn push_service_nsec<const COMP_N: usize>(
 /// (RFC 6763 §4).
 ///
 /// The SEED of [`instance_rrset_types`], and only that. An instance name does
-/// not always hold just these two, so nothing may treat this constant as the
-/// answer to "what is at that name" — ask [`instance_rrset_types`] for what this
-/// record set puts there, and [`emitted_nsec_types`] for how far that may be
-/// asserted.
+/// not always hold just these two — the host name may BE the instance name — so
+/// nothing may treat this constant as the answer to "what is at that name": ask
+/// [`instance_rrset_types`] for what this record set puts there, and
+/// [`emitted_nsec_types`] for the warrant that lets it be asserted.
 pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
   [ResourceType::Srv, ResourceType::Txt];
 
-/// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — this record set's
-/// view of that name, which is not the same thing as the name's contents; see
-/// [`emitted_nsec_types`] for the limits of what it may be used to assert.
+/// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — which, because the
+/// endpoint admits one role per owner name, is every rrtype the endpoint puts
+/// there at all. See [`emitted_nsec_types`] for the warrant that makes those two
+/// the same set, and for the two limits that survive it.
 ///
 /// [`INSTANCE_NSEC_TYPES`] — plus A and/or AAAA when the HOST name IS the
 /// instance name and the corresponding address slice is non-empty, because then
@@ -434,32 +435,39 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType>
 /// The RFC 6762 §6.1 type bitmap this crate asserts at `records`' instance name:
 /// [`instance_rrset_types`], every time.
 ///
-/// # What one record set can vouch for, and what it cannot
+/// # The warrant: nothing else this endpoint publishes can land here
 ///
-/// The bitmap is what THIS RECORD SET publishes at that name, and that is the
-/// whole of its warrant. It is NOT a statement that the name holds nothing else
-/// on the link, because a `ServiceRecords` cannot see another route's records
-/// and the endpoint admits routes that can publish at this very name:
+/// §6.1 lets a responder emit a negative answer only where it "can legitimately
+/// assert that no record with that name, rrtype, and rrclass exists". This
+/// bitmap is built from ONE record set, which cannot see a sibling — so the
+/// warrant is not in this function. It is in the endpoint's registration guard:
+/// ONE OWNER NAME, ONE ROLE, endpoint-wide. `Endpoint::name_role_taken` refuses
+/// any registration whose instance, host, service type or RFC 6763 §7.1 subtype
+/// browse name is a name this endpoint already publishes at in another role, and
+/// `Endpoint::collect_names_in_use` holds a §8.1 rename to the same set. So at
+/// an instance name:
 ///
-/// * a sibling sharing the HOST name, which `Endpoint::host_addresses_disagree`
-///   admits whenever the two publish disjoint address families — where that host
-///   name is also this instance name, the sibling's family is denied here
-///   (#147);
-/// * a route whose HOST name is this INSTANCE name: registration compares
-///   instance names to instance names and host names to host names, and never
-///   across the two roles (#147);
-/// * a PTR record at an instance name, which this bitmap never names — the
-///   DNS-SD meta PTR, or another route's service-type or subtype name (#145);
-/// * an NSEC outliving the owner that emitted it (#146).
+/// * no OTHER route's A/AAAA can land, because no other route may hold this name
+///   as its host — bar the one admitted case, a shared host name where every
+///   host-only sibling publishes a subset of the instance owner's address
+///   FAMILIES, which this bitmap already names (#147);
+/// * no PTR can land: neither another route's service type or subtype browse
+///   name, nor the DNS-SD meta-query name, may BE an instance name (#145);
+/// * within this record set, A and AAAA land only when the host name IS the
+///   instance name, which is exactly what [`instance_rrset_types`] tests.
 ///
-/// What this bitmap DOES buy is the filed defect and only it: the §6.1 negative
-/// answer no longer denies records the SAME record set publishes at that name. A
-/// fixed `{SRV, TXT}` denied the A and AAAA records sitting in its own datagram
-/// every time the host name was the instance name — cache-flush bit set, so a
-/// querier stopped asking for addresses it had just been handed. The cross-route
-/// cases above are left to the endpoint-wide owner state the proto layer is not
-/// handed; #144 through #147 all wait on it. A reader must not take this bitmap
-/// as authoritative for the whole link.
+/// The bitmap did not widen to earn that; the guard made it TRUE. It is pinned
+/// as a property over arbitrary admitted endpoint states by
+/// `every_record_at_an_instance_name_is_named_by_its_nsec` in
+/// `endpoint/tests/owner_role.rs`, which collects what every encoder in this
+/// file would put on the wire and requires the rrtypes landing at each instance
+/// name to equal this list exactly.
+///
+/// TWO LIMITS REMAIN, and neither is this function's to fix. A PTR another HOST
+/// on the link publishes at our instance name is unknowable to any responder,
+/// and denying it is the RFC's own limit on a name probed as unique. And an NSEC
+/// can outlive the owner that emitted it (#146), which is about the record's
+/// lifetime rather than its contents.
 ///
 /// # Why the answer is not to withhold the record
 ///
@@ -473,17 +481,10 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType>
 /// nonexistence of that record using a DNS NSEC record"* and says nothing about
 /// which section carries it.
 ///
-/// Withholding does not reach the residuals it would be traded for, either. They
-/// turn on what a SECOND route publishes, and
-/// `records.instance().same_owner(records.host())` — the only test one record
-/// set can run — cannot see one: the route whose HOST name is our INSTANCE name
-/// is invisible to that test, at a name this encoder writes at either way. So
-/// withholding suppresses accurate negatives where nothing is shared, and leaves
-/// the cross-route false negatives standing.
-///
-/// Of the two bitmaps available at a shared name, this is also the narrower
-/// denial: `{SRV, TXT, A}` denies one address family where `{SRV, TXT}` denied
-/// both.
+/// And there is nothing left for withholding to buy: what a SECOND route
+/// publishes at this name is what the registration guard refuses, so the
+/// cross-route false negative this would have traded a real negative answer for
+/// no longer exists.
 pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
   instance_rrset_types(records)
 }

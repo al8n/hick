@@ -214,6 +214,24 @@ impl ServiceRecords {
   /// Returns a [`NameError`](crate::name::NameError) if the derived
   /// `<subtype>._sub.<service_type>` is not a valid DNS name (e.g. an over-long
   /// label or total length).
+  ///
+  /// # SPEC-TIME ONLY, and it must stay that way
+  ///
+  /// A browse name is a PTR owner, and
+  /// [`Endpoint::try_register_service`](crate::endpoint::Endpoint::try_register_service)
+  /// checks every one of them against the endpoint's owner set — one owner name,
+  /// one role — before the registration is admitted. That check is what lets the
+  /// RFC 6762 §6.1 bitmap emitted at an instance name deny PTR (see
+  /// [`RegisterServiceError::NameRoleTaken`](crate::RegisterServiceError)), and
+  /// it can only be run where the endpoint is.
+  ///
+  /// So this stays a builder on the spec, taken by value into the state machine
+  /// at registration. **Any future mutation of a LIVE route's subtypes must be an
+  /// `Endpoint` method that re-runs the owner-set check — never a
+  /// `ServiceRecords` method reachable after registration**, which would let a
+  /// caller add a browse name equal to a sibling's instance name and put a PTR
+  /// under an NSEC that denies it. `retain_subtypes` below is not that door: it
+  /// only NARROWS, and only on a detached goodbye.
   pub fn add_subtype(&mut self, subtype: &str) -> Result<&mut Self, crate::name::NameError> {
     let browse = std::format!(
       "{}._sub.{}",

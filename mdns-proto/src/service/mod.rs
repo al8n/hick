@@ -13,7 +13,10 @@ cfg_heap! {
   mod conflict;
   mod probe;
   pub(crate) mod proposal;
-  mod respond;
+  // `pub(crate)`: `endpoint/tests/owner_role.rs` derives the RFC 6762 §6.1
+  // invariant from these encoders rather than restating which owner name each
+  // record lands at — see `every_record_at_an_instance_name_is_named_by_its_nsec`.
+  pub(crate) mod respond;
   pub(crate) mod schedule;
   mod withdraw;
 }
@@ -142,7 +145,7 @@ cfg_heap! {
 
 cfg_heap! {
   pub(crate) use conflict::NamesInUse;
-  use conflict::{PeerRdata, rename_with_suffix};
+  use conflict::{PeerRdata, existing_rename_suffix, rename_with_suffix};
   pub(crate) use withdraw::{RenameGoodbyeHandoff, WithdrawalSnapshot};
   use withdraw::{GoodbyeOwnership, SendClass, any_family};
   #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
@@ -2410,6 +2413,15 @@ where
         );
       }
       if defeated_by_owner {
+        // SEED THE COUNTER PAST THE SUFFIX THE NAME ALREADY CARRIES. Without
+        // this an instance already named `base-1` regenerates `base-1` on its
+        // first defeat — the generator strips the suffix and the counter starts
+        // at zero — and `NamesInUse` cannot catch it, because a route never
+        // holds its own instance name against itself. See
+        // [`existing_rename_suffix`].
+        self.rename_attempt = self
+          .rename_attempt
+          .max(existing_rename_suffix(self.records.instance().as_str()));
         // if the OLD name had been announced, peers have its
         // PTR/SRV/TXT cached — withdraw them with a TTL=0 goodbye BEFORE
         // switching names, or they linger as a ghost/duplicate until TTL.
@@ -2490,6 +2502,15 @@ where
             let candidate =
               rename_with_suffix(self.records.instance().as_str(), self.rename_attempt);
             match crate::Name::try_from_str(&candidate) {
+              // THE ONE NAME THIS RENAME EXISTS TO GIVE UP. The seeding above
+              // makes this unreachable except at the `u32` ceiling, where
+              // `saturating_add` stops advancing and every attempt repeats one
+              // candidate — and accepting it is worse than finding nothing:
+              // `set_instance` becomes a no-op, so `drain_rename_goodbye` sees a
+              // route still on the handoff's name and marks it `holds_name`, and
+              // that detached goodbye then emits TTL=0 for the PTR/SRV/TXT the
+              // live service is at that moment re-probing and re-announcing.
+              Ok(name) if name.same_owner(self.records.instance()) => continue,
               Ok(name) if taken.holds(&name) => continue,
               Ok(name) => {
                 found = Some(name);

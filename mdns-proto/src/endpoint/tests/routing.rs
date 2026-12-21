@@ -3266,10 +3266,13 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
     631,
     120,
   );
-  let _non_owner = e
+  let non_owner = e
     .try_register_service(ServiceSpec::new(non_owner_recs), now)
     .unwrap();
 
+  // One owner name, one role: registering `_services._dns-sd._udp.local.` as a
+  // host name is refused because the endpoint unconditionally reserves it as a
+  // PTR owner for RFC 6763 §9 service-type enumeration.
   let mut overlap_recs = ServiceRecords::new(
     Name::try_from_str("_http._tcp.local.").unwrap(),
     Name::try_from_str("Overlap._http._tcp.local.").unwrap(),
@@ -3278,10 +3281,20 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
     120,
   );
   overlap_recs.add_a(Ipv4Addr::new(192, 0, 2, 42));
-  let overlap = e
+  let err = e
     .try_register_service(ServiceSpec::new(overlap_recs), now)
-    .unwrap();
+    .unwrap_err();
+  assert!(
+    matches!(
+      &err,
+      RegisterServiceError::NameRoleTaken(d)
+        if d.name().same_owner(&meta) && d.held_as() == crate::NameRole::PtrOwner
+    ),
+    "expected NameRoleTaken(meta, PtrOwner), got {err:?}"
+  );
 
+  // A/IN query for `_services._dns-sd._udp.local.` must NOT fan out to
+  // non-owner services (only PTR and ANY fan out as §9 meta-queries).
   let mut pkt = [0u8; 256];
   let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
     MessageBuilder::try_new(&mut pkt, Header::new().with_id(0x42).with_flags(Flags::new()))
@@ -3299,11 +3312,33 @@ fn non_ptr_meta_query_routes_only_to_overlapping_owner() {
       _ => None,
     })
     .collect();
-  assert_eq!(
-    dispatched,
-    std::vec![overlap],
-    "A/IN query for _services._dns-sd._udp.local. must route only to the service owning that host"
+  assert!(
+    dispatched.is_empty(),
+    "A/IN query for _services._dns-sd._udp.local. must not route to non-owner services; got {dispatched:?}"
   );
+
+  // Control: PTR/IN query for `_services._dns-sd._udp.local.` still fans out
+  // to registered services.
+  let mut ptr_pkt = [0u8; 256];
+  let mut b2: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut ptr_pkt, Header::new().with_id(0x43).with_flags(Flags::new()))
+      .unwrap();
+  b2.push_question(&meta, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  let ptr_len = b2.finish().unwrap();
+  let ptr_events = route_events(
+    &mut e,
+    now,
+    Received::new(src, &ptr_pkt[..ptr_len], Provenance::Unknown),
+  );
+  let ptr_dispatched: std::vec::Vec<_> = ptr_events
+    .iter()
+    .filter_map(|ev| match ev {
+      Ok(TestRoute::ToService(d)) if d.kind == DispatchedKind::Question => Some(d.handle),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(ptr_dispatched, std::vec![non_owner]);
 }
 
 #[test]

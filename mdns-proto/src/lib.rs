@@ -109,7 +109,10 @@ pub use error::{
 };
 
 cfg_heap! {
-  pub use error::{CancelQueryError, RegisterServiceError, ServiceTypeNotParentDetail};
+  pub use error::{
+    CancelQueryError, NameRole, NameRoleTakenDetail, RegisterServiceError,
+    ServiceTypeNotParentDetail,
+  };
 }
 
 /// mDNS wire format — panic-free parser and encoder.

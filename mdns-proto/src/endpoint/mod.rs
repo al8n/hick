@@ -38,8 +38,9 @@ use crate::{
   cache::Cache,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
   error::{
-    CancelQueryError, HandleError, HandleTimeoutError, RegisterServiceError,
-    ServiceTypeNotParentDetail, StartQueryError, StorageFullError, TransmitError,
+    CancelQueryError, HandleError, HandleTimeoutError, NameRole, NameRoleTakenDetail,
+    RegisterServiceError, ServiceTypeNotParentDetail, StartQueryError, StorageFullError,
+    TransmitError,
   },
   event::{
     ConflictHistory, ConflictOrigin, ConflictRole, EndpointEvent, HostConflict, KnownAnswer,
