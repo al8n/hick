@@ -11,10 +11,55 @@
 /// holding a borrow of the pool across pauses and without re-walking earlier
 /// entries. A cursor is valid only while the pool is not mutated structurally
 /// (no inserts or removals) between steps.
+///
+/// External [`Pool`] implementations can use [`PoolCursor::new`],
+/// [`PoolCursor::pos`], [`PoolCursor::remaining`], [`PoolCursor::set_pos`],
+/// [`PoolCursor::advance_remaining`], and [`PoolCursor::finish`] to implement
+/// `O(1)` amortized overrides of [`Pool::cursor`], [`Pool::next_entry`], and
+/// [`Pool::next_entry_mut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolCursor {
   pos: usize,
   remaining: usize,
+}
+
+impl PoolCursor {
+  /// Create a cursor positioned at `pos` with `remaining` live entries left to
+  /// visit.
+  #[inline]
+  pub const fn new(pos: usize, remaining: usize) -> Self {
+    Self { pos, remaining }
+  }
+
+  /// Current backend-defined cursor position (slot index, list head, or offset).
+  #[inline]
+  pub const fn pos(self) -> usize {
+    self.pos
+  }
+
+  /// Number of live entries remaining to be visited.
+  #[inline]
+  pub const fn remaining(self) -> usize {
+    self.remaining
+  }
+
+  /// Update the backend-defined cursor position.
+  #[inline]
+  pub const fn set_pos(&mut self, pos: usize) {
+    self.pos = pos;
+  }
+
+  /// Decrement the remaining live-entry count by one (saturating at zero).
+  #[inline]
+  pub const fn advance_remaining(&mut self) {
+    self.remaining = self.remaining.saturating_sub(1);
+  }
+
+  /// Mark this cursor exhausted (`remaining == 0`).
+  #[inline]
+  pub const fn finish(&mut self) {
+    self.remaining = 0;
+  }
 }
 
 /// Pre-allocated storage for a uniform data type.

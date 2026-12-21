@@ -142,6 +142,33 @@ where
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
   ) -> TransmitConfirm {
+    self.note_transmit_outcome_inner(now, v4, v6, [false, false], None)
+  }
+
+  /// Like [`Self::note_transmit_outcome`], and additionally returns the
+  /// [`ExposureTransition`] of multicast records newly confirmed (or forced by
+  /// `force_families`) in-place with zero allocations when nothing transitions.
+  pub(crate) fn note_transmit_outcome_with_transition(
+    &mut self,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+    force_families: [bool; 2],
+  ) -> (TransmitConfirm, ExposureTransition) {
+    let mut transition = ExposureTransition::default();
+    let confirm =
+      self.note_transmit_outcome_inner(now, v4, v6, force_families, Some(&mut transition));
+    (confirm, transition)
+  }
+
+  fn note_transmit_outcome_inner(
+    &mut self,
+    now: I,
+    v4: FamilyAttempt<I>,
+    v6: FamilyAttempt<I>,
+    force_families: [bool; 2],
+    transition: Option<&mut ExposureTransition>,
+  ) -> TransmitConfirm {
     let kind = match self.awaiting_confirm.take() {
       Some(k) => k,
       None => return TransmitConfirm::NOTHING,
@@ -170,7 +197,7 @@ where
       delivery.any_delivered(),
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
-    self.settle_confirm(now, kind, delivery);
+    self.settle_confirm(now, kind, delivery, force_families, transition);
     confirm
   }
 
@@ -196,7 +223,14 @@ where
   /// and the attempts are projected. Split out so the projection, the anchor fold
   /// and the retirement decision read as one block above the lifecycle arms they
   /// feed.
-  pub(super) fn settle_confirm(&mut self, now: I, kind: AwaitingConfirm, delivery: TransmitDelivery) {
+  pub(super) fn settle_confirm(
+    &mut self,
+    now: I,
+    kind: AwaitingConfirm,
+    delivery: TransmitDelivery,
+    force_families: [bool; 2],
+    transition: Option<&mut ExposureTransition>,
+  ) {
     match kind {
       AwaitingConfirm::Probe => {
         // §8.1's conflict window opens at the FIRST probe packet that is sent,
@@ -314,10 +348,27 @@ where
         // invariant pair and happens BEFORE the all-delivered phase check below:
         // partial delivery owns what it exposed even though it advances nothing
         // — and owns it only where it exposed it.
-        self
-          .goodbye
-          // §8.3's unsolicited announcement is §6 multicast by construction.
-          .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        let on = delivery.delivered_on();
+        match transition {
+          Some(out) => {
+            // §8.3's unsolicited announcement is §6 multicast by construction.
+            self.goodbye.record_emitted_with_transition(
+              &emitted,
+              on,
+              SendClass::Multicast,
+              self.records.subtype_names(),
+              force_families,
+              out,
+            );
+            out.multicast_announcement_on = on;
+          }
+          None => {
+            self
+              .goodbye
+              // §8.3's unsolicited announcement is §6 multicast by construction.
+              .record_emitted(&emitted, on, SendClass::Multicast);
+          }
+        }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -423,9 +474,22 @@ where
               s.answers_suppressed_kas(kas_suppressed_count);
             }
           }
-          self
-            .goodbye
-            .record_emitted(&emitted, delivery.delivered_on(), class);
+          let on = delivery.delivered_on();
+          match transition {
+            Some(out) => {
+              self.goodbye.record_emitted_with_transition(
+                &emitted,
+                on,
+                class,
+                self.records.subtype_names(),
+                force_families,
+                out,
+              );
+            }
+            None => {
+              self.goodbye.record_emitted(&emitted, on, class);
+            }
+          }
           // …and this generation has claimed the name only if a record the
           // INSTANCE owns reached the wire. The two lines above and below are
           // deliberately different questions over the same report: goodbye
@@ -506,9 +570,22 @@ where
           // probing has claimed nothing, and §9 puts it back through §8's
           // startup steps regardless.
           StaleRecords::SameName { emitted, class } => {
-            self
-              .goodbye
-              .record_emitted(&emitted, delivery.delivered_on(), class);
+            let on = delivery.delivered_on();
+            match transition {
+              Some(out) => {
+                self.goodbye.record_emitted_with_transition(
+                  &emitted,
+                  on,
+                  class,
+                  self.records.subtype_names(),
+                  force_families,
+                  out,
+                );
+              }
+              None => {
+                self.goodbye.record_emitted(&emitted, on, class);
+              }
+            }
           }
           StaleRecords::OldName {
             records,
@@ -518,9 +595,21 @@ where
             // The host name is invariant across an instance rename, so the
             // addresses this datagram carried are cached under a name the service
             // still holds: they latch into the live goodbye as usual.
-            self
-              .goodbye
-              .record_host_emitted(&emitted, delivery.delivered_on(), class);
+            let on = delivery.delivered_on();
+            match transition {
+              Some(out) => {
+                self.goodbye.record_host_emitted_with_transition(
+                  &emitted,
+                  on,
+                  class,
+                  force_families,
+                  out,
+                );
+              }
+              None => {
+                self.goodbye.record_host_emitted(&emitted, on, class);
+              }
+            }
             // The instance records are not. `self.records` names the NEW
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached

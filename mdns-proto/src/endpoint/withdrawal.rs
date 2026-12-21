@@ -490,6 +490,14 @@ where
               *wf4 |= fin4;
               *wf6 |= fin6;
             }
+            let [off4, off6] = offer;
+            let [seq4, seq6] = &mut self.goodbye_seq;
+            if off4 {
+              *seq4 = seq4.wrapping_add(1);
+            }
+            if off6 {
+              *seq6 = seq6.wrapping_add(1);
+            }
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
               len,

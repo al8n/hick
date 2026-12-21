@@ -1030,8 +1030,10 @@ impl<I: Instant> Multicaster<I> {
   /// core; every other outcome — a busy socket, and now a permanently-too-large
   /// datagram alike — KEEPS its debt and is re-armed, with the item's own anti-pin
   /// ceiling as the backstop. Maintains `failing_since` so the prioritisation
-  /// favours whichever family is behind. Not fingerprinted (a goodbye loopback is
-  /// harmless — it withdraws records already being withdrawn).
+  /// favours whichever family is behind. Accepted sends are recorded in
+  /// `self.recent` per accepted family so loopback echoes are recognised and
+  /// targeted [`Self::supersede_where`] invalidation can demote stale goodbye
+  /// credits if a live service later confirms an affected record.
   ///
   /// Returns a [`Fanout`] with the per-family outcome so the caller can derive
   /// EXACT stats: `packets_tx`/`bytes_tx` for `Sent`, `send_errors` for `Failed`,
@@ -1047,6 +1049,7 @@ impl<I: Instant> Multicaster<I> {
   fn burst<T: UdpIo>(&mut self, io: &mut T, data: &[u8], debt: FamilyDebt, now: I) -> Fanout<I> {
     let owed = [debt.v4_owed(), debt.v6_owed()];
     let mut results = [FamilySend::NotOwed; 2];
+    let mut accepted_by = [false; 2];
     for (idx, group) in family_order(&self.failing_since) {
       if !owed.get(idx).copied().unwrap_or(false) {
         // This family has already retracted everything the item withdraws — no
@@ -1057,6 +1060,9 @@ impl<I: Instant> Multicaster<I> {
       let outcome = match io.try_send(data, group) {
         Ok(()) => {
           self.failing_since[idx] = None;
+          if let Some(slot) = accepted_by.get_mut(idx) {
+            *slot = true;
+          }
           FamilySend::Sent {
             bytes: data.len(),
             at: now,
@@ -1077,6 +1083,10 @@ impl<I: Instant> Multicaster<I> {
         }
       };
       results[idx] = outcome;
+    }
+    let [accepted_v4, accepted_v6] = accepted_by;
+    if accepted_v4 || accepted_v6 {
+      self.record(data, now, accepted_by);
     }
     Fanout {
       v4: results[0],

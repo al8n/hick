@@ -3,6 +3,32 @@
 use super::*;
 use crate::pool::PoolCursor;
 
+/// Visit every live service route mutably in a single linear pass.
+///
+/// Pools that preserve insertion order (`Pool::preserves_insertion_order() == true`,
+/// such as [`ArrayPool`](crate::ArrayPool)) step via [`Pool::next_entry_mut`] so
+/// routes are visited in strict FIFO order without allocating. All other pools
+/// (including `slab::Slab` and external `Pool` implementations that keep the
+/// default cursor methods) walk via [`Pool::iter_mut`], guaranteeing an `O(N)`
+/// single pass without quadratic fallback walks.
+#[inline]
+fn for_each_service_mut<V, S, F>(services: &mut S, mut visit: F)
+where
+  S: Pool<V>,
+  F: FnMut(&mut V),
+{
+  if services.preserves_insertion_order() {
+    let mut cursor = services.cursor();
+    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+      visit(route);
+    }
+  } else {
+    for (_, route) in services.iter_mut() {
+      visit(route);
+    }
+  }
+}
+
 /// Iterator over routing decisions for a single incoming datagram.
 ///
 /// Borrows the endpoint mutably for the duration of iteration, and DISPATCHES —
@@ -352,13 +378,12 @@ where
       dispatched,
       ..
     } = &mut *self.endpoint;
-    let mut cursor = services.cursor();
-    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+    for_each_service_mut(services, |route| {
       // A withdrawing route's service is being torn down — never route a
       // known-answer to it either, matching the question-dispatch and conflict
       // skips (no dispatch after retirement).
       if route.withdrawing {
-        continue;
+        return;
       }
       if is_meta_ptr
         || names_match_record(route.name(), r)
@@ -370,7 +395,7 @@ where
         dispatched.push(super::Dispatched::new(route.handle(), &ev));
         route.proto.handle_event(ev, now, flood);
       }
-    }
+    });
   }
 
   /// The HOST half of the conflict fan-out, for the QR=0 authority path whose
@@ -405,10 +430,9 @@ where
       dispatched,
       ..
     } = &mut *self.endpoint;
-    let mut cursor = services.cursor();
-    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+    for_each_service_mut(services, |route| {
       if route.withdrawing {
-        continue;
+        return;
       }
       if names_match_record(route.host(), r)
         && is_host_conflict_rtype(r.rtype())
@@ -419,7 +443,7 @@ where
         dispatched.push(super::Dispatched::new(route.handle(), &ev));
         route.proto.handle_event(ev, now, flood);
       }
-    }
+    });
   }
 
   /// The ONE conflict-routing decision for a record `r`, shared by the Answers,
@@ -540,8 +564,7 @@ where
       stats,
       ..
     } = &mut *self.endpoint;
-    let mut cursor = services.cursor();
-    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+    for_each_service_mut(services, |route| {
       // A withdrawing route's service is being torn down (only its goodbye is still
       // draining) — never route a conflict to it. The route is retained for the
       // name guard, but dispatching ProbeConflict/HostConflict here would feed
@@ -550,7 +573,7 @@ where
       // of a retiring service until GC — a bounded-time but unbounded-size
       // growth path. Mirrors the question-dispatch and known-answer skips.
       if route.withdrawing {
-        continue;
+        return;
       }
       // HOST first, INSTANCE second, which is only observable when one service's
       // instance and host names are the SAME name. The instance test below does
@@ -591,7 +614,7 @@ where
           #[cfg(all(test, feature = "std", feature = "slab"))]
           dispatched.push(super::Dispatched::new(route.handle(), &ev));
           route.proto.handle_event(ev, now, flood);
-          continue;
+          return;
         }
         // THE LABELLED RECORD RAISES NO `HostConflict`: the terminal
         // consequence is the one a history match still suppresses outright.
@@ -602,7 +625,7 @@ where
         // service is probing with, and §8.1's "any conflicting Multicast DNS
         // response" covers every type at a name being probed. Role precedence
         // decides which EVENT a record becomes; it may not decide that the
-        // record is no conflict at all. An unconditional `continue` here — the
+        // record is no conflict at all. An unconditional `return` here — the
         // obvious way to stop a suppressed `HostConflict` sliding into the
         // instance arm — discards a live incumbent's defence of a name we are
         // actively probing, and the successor then completes probing and
@@ -626,7 +649,7 @@ where
           );
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
           stats.relinquished_host_conflicts_suppressed(1);
-          continue;
+          return;
         }
         // AND IT FALLS THROUGH WEARING BOTH ROLES. Suppressing the host
         // CONSEQUENCE does not unprove the host AUTHORITY: this route publishes
@@ -669,7 +692,7 @@ where
         dispatched.push(super::Dispatched::new(route.handle(), &ev));
         route.proto.handle_event(ev, now, flood);
       }
-    }
+    });
   }
 }
 
@@ -713,6 +736,7 @@ where
               let truncated = reader.header().flags().is_truncated();
               let src = self.src;
               let now = self.now;
+              let datagram = self.datagram;
               for q in reader.questions() {
                 let qname = q.qname();
                 // RFC 6763 §9 service-type enumeration: route the meta-query to
@@ -720,10 +744,10 @@ where
                 let is_meta = !defence_only
                   && is_meta_query_name(&qname)
                   && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any);
-                // The §8.1 defence gate's answer for THIS question, taken at
-                // most once. Every route reached below matched on a name equal
-                // to this question's own QNAME, so the Authority Section
-                // proposes for one of them iff it proposes for all of them.
+                // The §8.1 defence gate's answer for THIS question, shared
+                // across routes with the same unique name and cached per
+                // `(route, [instance, host])` for the whole datagram so
+                // repeated questions scan the Authority section at most once.
                 let mut is_a_probe: Option<bool> = None;
                 let Endpoint {
                   services,
@@ -732,38 +756,57 @@ where
                   dispatched,
                   ..
                 } = &mut *self.endpoint;
-                let mut cursor = services.cursor();
-                while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+                for_each_service_mut(services, |route| {
                   // A withdrawing route's service is gone (only its goodbye is
                   // still draining) — never route an incoming question to it,
                   // or it could emit a positive-TTL answer contradicting its
                   // own TTL=0 goodbye.
                   if route.withdrawing {
-                    continue;
+                    return;
                   }
-                  // The UNIQUE names this route owns, and the only ones a §8.1
-                  // defence covers — which is all `defence_only` mode routes.
-                  let questioned_unique_name = if names_match(route.name(), &qname) {
-                    Some(route.name())
+                  // The UNIQUE names this route owns (slot 0 = instance,
+                  // slot 1 = host), and the only ones a §8.1 defence covers —
+                  // which is all `defence_only` mode routes.
+                  let questioned_unique_slot = if names_match(route.name(), &qname) {
+                    Some(0usize)
                   } else if names_match(route.host(), &qname) {
-                    Some(route.host())
+                    Some(1usize)
                   } else {
                     None
                   };
-                  let unique_name_match = match questioned_unique_name {
+                  let unique_name_match = match questioned_unique_slot {
                     None => false,
                     // Answering is enabled, so the question routes on the name alone.
                     Some(_) if !defence_only => true,
                     // Passive: only a datagram that actually PROPOSES to take
                     // this name gets the §8.1 exemption.
-                    Some(name) => match is_a_probe {
-                      Some(known) => known,
-                      None => {
+                    Some(slot_idx) => {
+                      if route.probe_cache_datagram != Some(datagram) {
+                        route.probe_cache_datagram = Some(datagram);
+                        route.probe_cache = [None, None];
+                      }
+                      if let Some(known) = is_a_probe {
+                        if let Some(slot) = route.probe_cache.get_mut(slot_idx) {
+                          *slot = Some(known);
+                        }
+                        known
+                      } else if let Some(Some(known)) = route.probe_cache.get(slot_idx).copied() {
+                        is_a_probe = Some(known);
+                        known
+                      } else {
+                        let name = if slot_idx == 0 {
+                          route.name()
+                        } else {
+                          route.host()
+                        };
                         let probe = Self::is_probe_for(reader, name);
                         is_a_probe = Some(probe);
+                        if let Some(slot) = route.probe_cache.get_mut(slot_idx) {
+                          *slot = Some(probe);
+                        }
                         probe
                       }
-                    },
+                    }
                   };
                   if unique_name_match
                     || (!defence_only
@@ -783,7 +826,7 @@ where
                     dispatched.push(super::Dispatched::new(route.handle(), &ev));
                     route.proto.handle_event(ev, now, flood);
                   }
-                }
+                });
               }
             }
           }
@@ -897,10 +940,9 @@ where
               dispatched,
               ..
             } = &mut *self.endpoint;
-            let mut cursor = services.cursor();
-            while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+            for_each_service_mut(services, |route| {
               if route.withdrawing {
-                continue;
+                return;
               }
               if Self::authority_proposes_for(reader, route.name()) {
                 let ev = ServiceEvent::ProbeProposal(ProbeProposal::new(src, reader, datagram));
@@ -908,7 +950,7 @@ where
                 dispatched.push(super::Dispatched::new(route.handle(), &ev));
                 route.proto.handle_event(ev, now, flood);
               }
-            }
+            });
           }
           self.state = RouteState::Authority;
           continue;

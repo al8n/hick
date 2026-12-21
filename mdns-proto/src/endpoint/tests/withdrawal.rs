@@ -5037,3 +5037,337 @@ fn publication_delta_targets_newly_confirmed_host_and_reclaimed_instance_records
   );
 }
 
+#[test]
+fn partial_announce_intervening_goodbye_drain_invalidates_on_retry() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+  };
+
+  // probe_unique_names(false): replacement immediately announces without probing.
+  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    StdRng::seed_from_u64(1172),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("PartialReclaim._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("partial-reclaim.local.").unwrap();
+
+  let old_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  let full_inst = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    false,
+    false,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: old_recs,
+      owned: [full_inst.clone(), full_inst.clone()],
+      multicast: [full_inst.clone(), full_inst],
+    },
+    t,
+    false,
+  );
+
+  // Replacement registers and sends its first announcement: IPv4 succeeds,
+  // IPv6 transiently fails -> IPv4 exposure latches while `has_fully_announced`
+  // remains false and the detached goodbye stays alive.
+  let new_recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(h).unwrap_or(t).max(t);
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, partial_delta) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::Refused { permanent: false },
+  );
+  assert!(!partial_delta.is_empty());
+  assert!(
+    e.detached_withdrawal_owed_for(&inst).is_some(),
+    "detached goodbye must stay alive after partial IPv4-only announce"
+  );
+
+  // Intervening detached goodbye sends all rounds on IPv4 & IPv6 and drains
+  // completely BEFORE the replacement retries its announcement.
+  let mut captured_goodbye = std::vec::Vec::new();
+  for _ in 0..super::super::WITHDRAWAL_SENDS {
+    let wtx = e
+      .poll_withdrawal_transmit(t, &mut buf)
+      .expect("detached goodbye round due");
+    captured_goodbye = buf[..wtx.len()].to_vec();
+    e.note_withdrawal_result(
+      wtx.token(),
+      t,
+      FamilyAttempt::Accepted { at: t },
+      FamilyAttempt::Accepted { at: t },
+    );
+    t = t
+      .checked_add_duration(super::super::WITHDRAWAL_INTERVAL)
+      .unwrap();
+  }
+  let mut done = std::vec::Vec::new();
+  e.drain_completed_withdrawals(t, &mut done);
+  assert!(
+    e.detached_withdrawal_owed_for(&inst).is_none(),
+    "precondition: detached goodbye drained completely before retry"
+  );
+
+  // Replacement retries and confirms on BOTH IPv4 and IPv6: despite `withdrawals`
+  // being empty and IPv4 exposure already latched, the intervening IPv4 goodbye
+  // MUST be invalidated by the retry delta.
+  t = e.poll_service_timeout(h).expect("retry scheduled").max(t);
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, retry_delta) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::Accepted { at: t },
+  );
+  assert!(
+    retry_delta.invalidates_goodbye_v4(&captured_goodbye),
+    "intervening IPv4 detached goodbye must be invalidated on retry confirm"
+  );
+  assert!(
+    retry_delta.invalidates_goodbye_v6(&captured_goodbye),
+    "IPv6 detached goodbye must also be invalidated on retry confirm"
+  );
+
+  // Subsequent announcement with no intervening goodbye emits an empty delta.
+  t = e.poll_service_timeout(h).expect("next announce scheduled").max(t);
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, steady_delta) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::Accepted { at: t },
+  );
+  assert!(
+    steady_delta.is_empty(),
+    "steady-state announcement after catching up with goodbye_seq must emit an empty delta"
+  );
+}
+
+#[test]
+fn single_stack_reclaim_does_not_invalidate_unpublished_family() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    StdRng::seed_from_u64(1173),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("SingleStack._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("single-stack.local.").unwrap();
+
+  let mut old_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  old_recs.add_subtype("_color").unwrap();
+  let sub = old_recs.subtype_names()[0].clone();
+  let full_inst = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec::Vec::new(),
+    std::vec::Vec::new(),
+    true,
+    false,
+  );
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff {
+      records: old_recs,
+      owned: [full_inst.clone(), full_inst.clone()],
+      multicast: [full_inst.clone(), full_inst],
+    },
+    t,
+    false,
+  );
+
+  let mut new_recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  new_recs.add_subtype("_color").unwrap();
+  let h = e.try_register_service(ServiceSpec::new(new_recs), t).unwrap();
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(h).unwrap_or(t).max(t);
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+
+  // Single-stack IPv4 announce (`v6 = NoSocket`): satisfies `has_fully_announced`
+  // and reclaims the detached goodbye, yet IPv6 never published anything.
+  let (_, delta) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+  assert!(e.detached_withdrawal_owed_for(&inst).is_none());
+
+  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let mut gbuf = [0u8; 512];
+  let glen = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut gbuf, resp_hdr).unwrap();
+    b.push_ptr_answer(&stype, 0, &inst).unwrap();
+    b.push_ptr_answer(&sub, 0, &inst).unwrap();
+    b.push_srv_answer(&inst, 0, 0, 0, 631, &host, true).unwrap();
+    b.push_txt_answer(&inst, 0, core::iter::empty::<&[u8]>(), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  assert!(
+    delta.invalidates_goodbye_v4(&gbuf[..glen]),
+    "IPv4 published and reclaimed the instance records"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v6(&gbuf[..glen]),
+    "IPv6 had NoSocket and published nothing, so IPv6 goodbye credits must stay untouched"
+  );
+}
+
+#[test]
+fn publication_delta_requires_matching_canonical_rdata_for_srv_and_txt() {
+  use crate::{
+    transmit::FamilyAttempt,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  let mut e: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    StdRng::seed_from_u64(1174),
+  );
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("RdataCheck._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("target-host.local.").unwrap();
+  let host_upper = Name::try_from_str("TARGET-HOST.LOCAL.").unwrap();
+  let other_host = Name::try_from_str("other-host.local.").unwrap();
+
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host.clone(), 631, 120);
+  recs.add_txt_segment(b"ver=2".to_vec());
+  let h = e.try_register_service(ServiceSpec::new(recs), t).unwrap();
+  let mut buf = [0u8; 1500];
+  t = e.poll_service_timeout(h).unwrap_or(t).max(t);
+  e.handle_service_timeout(h, t).unwrap();
+  assert!(e.poll_service_transmit(h, t, &mut buf).unwrap().is_some());
+  let (_, delta) = e.note_service_transmit_outcome_with_delta(
+    h,
+    t,
+    FamilyAttempt::Accepted { at: t },
+    FamilyAttempt::NoSocket,
+  );
+
+  let resp_hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+  let encode_srv = |port: u16, target: &Name| {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_srv_answer(&inst, 0, 0, 0, port, target, true).unwrap();
+    let len = b.finish().unwrap();
+    bbuf.truncate(len);
+    bbuf
+  };
+  let encode_txt = |seg: &[u8]| {
+    let mut bbuf = std::vec![0u8; 256];
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut bbuf, resp_hdr).unwrap();
+    b.push_txt_answer(&inst, 0, core::iter::once(seg), true)
+      .unwrap();
+    let len = b.finish().unwrap();
+    bbuf.truncate(len);
+    bbuf
+  };
+
+  assert!(
+    delta.invalidates_goodbye_v4(&encode_srv(631, &host)),
+    "exact SRV rdata match must invalidate"
+  );
+  assert!(
+    delta.invalidates_goodbye_v4(&encode_srv(631, &host_upper)),
+    "case-folded SRV target host must match canonically"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&encode_srv(632, &host)),
+    "SRV goodbye with different port must NOT be invalidated"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&encode_srv(631, &other_host)),
+    "SRV goodbye with different target host must NOT be invalidated"
+  );
+
+  assert!(
+    delta.invalidates_goodbye_v4(&encode_txt(b"ver=2")),
+    "exact TXT rdata match must invalidate"
+  );
+  assert!(
+    !delta.invalidates_goodbye_v4(&encode_txt(b"ver=1")),
+    "TXT goodbye with different value must NOT be invalidated"
+  );
+}
+
+#[test]
+fn probes_and_single_stack_refreshes_with_subtypes_emit_empty_delta() {
+  use crate::transmit::FamilyAttempt;
+
+  let mut e = build_endpoint();
+  let mut t = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Subtypes._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("subtypes.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst, host, 631, 120);
+  recs.add_subtype("_duplex").unwrap();
+  recs.add_subtype("_color").unwrap();
+  recs.add_a(Ipv4Addr::new(10, 0, 0, 7));
+
+  let h = e.try_register_service(ServiceSpec::new(recs), t).unwrap();
+  let mut buf = [0u8; 1500];
+  let mut saw_probe = false;
+  let mut first_announce_delta = None;
+  let mut refresh_delta = None;
+  for _ in 0..32 {
+    e.handle_service_timeout(h, t).unwrap();
+    while let Ok(Some(_)) = e.poll_service_transmit(h, t, &mut buf) {
+      let probing = matches!(e.service(h).unwrap().state(), crate::ServiceState::Probing(_));
+      let (_, delta) = e.note_service_transmit_outcome_with_delta(
+        h,
+        t,
+        FamilyAttempt::Accepted { at: t },
+        FamilyAttempt::NoSocket,
+      );
+      if probing {
+        saw_probe = true;
+        assert!(delta.is_empty(), "accepted probe must emit an empty delta");
+      } else if first_announce_delta.is_none() {
+        first_announce_delta = Some(delta);
+      } else if e.service(h).unwrap().state() == crate::ServiceState::Established {
+        refresh_delta = Some(delta);
+      }
+    }
+    if refresh_delta.is_some() {
+      break;
+    }
+    t = e.poll_service_timeout(h).expect("scheduled").max(t);
+  }
+  assert!(saw_probe, "must exercise accepted probe path");
+  assert!(
+    !first_announce_delta.expect("first announce").is_empty(),
+    "first single-stack announce must emit a non-empty delta"
+  );
+  assert!(
+    refresh_delta.expect("second announce").is_empty(),
+    "steady-state single-stack refresh with subtypes must emit an empty delta"
+  );
+}
+

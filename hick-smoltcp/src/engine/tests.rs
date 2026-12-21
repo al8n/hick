@@ -5113,10 +5113,51 @@ fn multicaster_supersede_where_is_per_family_and_preserves_unrelated_and_questio
 }
 
 #[test]
+fn multicaster_burst_records_goodbye_on_accepted_families_only() {
+  use mdns_proto::wire::MessageReader;
+
+  let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(122));
+  let handle = engine.register_service(sample_spec(), at(0)).unwrap();
+  let mut io = MockUdp::default();
+  let mut scratch = [0u8; 1500];
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, handle, 0, 40);
+  assert!(established, "service must establish before withdrawal");
+
+  // IPv4 accepts, IPv6 unsupported -> burst must record the goodbye on IPv4 only.
+  io.sent.clear();
+  io.v6_fail = Some(SendError::Unsupported);
+  t += 10_000;
+  engine.unregister_service(handle, at(t));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+
+  let goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("unregister_service + pump must emit a TTL=0 goodbye via burst");
+
+  assert_eq!(
+    engine.tx.claim(Family::V4, &goodbye, at(t + 1_000)),
+    SelfLog::Current
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V4, &goodbye, at(t + 2_000)),
+    SelfLog::None
+  );
+  assert_eq!(
+    engine.tx.claim(Family::V6, &goodbye, at(t + 3_000)),
+    SelfLog::None
+  );
+}
+
+#[test]
 fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
   use mdns_proto::{
-    Name, ServiceRecords, ServiceSpec,
-    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+    EndpointEvent, Name, ServiceRecords, ServiceSpec,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder, MessageReader},
   };
 
   let mut engine: TestEngine = Engine::new(EndpointConfig::new(), StdRng::seed_from_u64(117));
@@ -5125,6 +5166,7 @@ fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
   let x = Ipv4Addr::new(10, 0, 0, 1);
   let y = Ipv4Addr::new(10, 0, 0, 2);
   let z = Ipv4Addr::new(10, 0, 0, 3);
+  let peer = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 99), 5353));
 
   let resp_hdr =
     Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
@@ -5140,38 +5182,83 @@ fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
     buf
   };
 
-  let g_xy = encode_a(&[(x, 0), (y, 0)]);
-  let g_y = encode_a(&[(y, 0)]);
-
-  // Record both goodbye credits on IPv4 before the sibling confirms X.
-  engine.tx.record(&g_xy, at(0), [true, true]);
-  engine.tx.record(&g_y, at(0), [true, false]);
-
-  let mut recs = ServiceRecords::new(
-    stype,
-    Name::try_from_str("Sib._ipp._tcp.local.").unwrap(),
-    host,
+  // Register S1 on host H with {X, Y} and drive it to Established on [v4, v6].
+  let mut recs1 = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("S1._ipp._tcp.local.").unwrap(),
+    host.clone(),
     631,
     120,
   );
-  recs.add_a(x);
-  recs.add_a(z);
-  let sib = engine
-    .register_service(ServiceSpec::new(recs), at(0))
+  recs1.add_a(x);
+  recs1.add_a(y);
+  let s1 = engine
+    .register_service(ServiceSpec::new(recs1), at(0))
     .unwrap();
 
-  let mut io = MockUdp {
-    v6_fail: Some(SendError::Unsupported),
-    ..MockUdp::default()
-  };
+  let mut io = MockUdp::default();
   let mut scratch = [0u8; 1500];
-  let mut announced_at = 0i64;
-  for micros in pump_schedule() {
-    engine.pump(|| at(micros), &mut io, &mut scratch);
-    announced_at = micros;
+  let (established, mut t) = pump_for(&mut engine, &mut io, &mut scratch, s1, 0, 40);
+  assert!(established, "S1 must establish on both families");
+
+  // Populate passive cache with positive-TTL H/X (120s) from a peer so any
+  // observed TTL=0 goodbye for H/X would clamp it to 1s and emit CacheExpired.
+  let pos_x = encode_a(&[(x, 120)]);
+  t += 10_000;
+  io.inbound.push_back(inbound_from(peer, pos_x));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  while engine.poll_endpoint_event().is_some() {}
+
+  // Unregister S1 and pump so Multicaster::burst transmits and records S1's
+  // real TTL=0 goodbye for {H/X, H/Y} on both IPv4 and IPv6.
+  io.sent.clear();
+  t += 10_000;
+  engine.unregister_service(s1, at(t));
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  let real_goodbye = io
+    .sent
+    .iter()
+    .find_map(|(_, bytes)| {
+      let r = MessageReader::try_parse(bytes).ok()?;
+      r.answers().any(|rr| rr.ttl() == 0).then(|| bytes.clone())
+    })
+    .expect("unregister_service + pump must emit S1's real TTL=0 goodbye via Multicaster::burst");
+  assert!(
+    engine
+      .tx
+      .recent
+      .iter()
+      .any(|entry| entry.data.as_slice() == real_goodbye.as_slice()),
+    "Multicaster::burst must record S1's real goodbye in self-send log"
+  );
+
+  // Also record an unrelated IPv4 goodbye for {H/Y} alone (unaffected by S2).
+  let g_y = encode_a(&[(y, 0)]);
+  engine.tx.record(&g_y, at(t), [true, false]);
+
+  // Register sibling S2 on host H with {X, Z} and drive it to announce on IPv4
+  // only (v6 Unsupported). Note: S2 probes (~750ms) and announces well inside
+  // the 5s self-send recency window.
+  let mut recs2 = ServiceRecords::new(
+    stype,
+    Name::try_from_str("S2._ipp._tcp.local.").unwrap(),
+    host,
+    632,
+    120,
+  );
+  recs2.add_a(x);
+  recs2.add_a(z);
+  let s2 = engine
+    .register_service(ServiceSpec::new(recs2), at(t))
+    .unwrap();
+  io.v6_fail = Some(SendError::Unsupported);
+
+  for _ in 0..32 {
+    t += 100_000;
+    engine.pump(|| at(t), &mut io, &mut scratch);
     if engine
       .endpoint
-      .service(sib)
+      .service(s2)
       .is_some_and(|svc| svc.advertises_host())
     {
       break;
@@ -5180,31 +5267,47 @@ fn sibling_announcement_demotes_stale_goodbye_credit_in_engine() {
   assert!(
     engine
       .endpoint
-      .service(sib)
+      .service(s2)
       .is_some_and(|svc| svc.advertises_host()),
-    "sibling must confirm IPv4 host publication inside pump_schedule"
+    "S2 must confirm IPv4 host publication inside the recency window"
+  );
+  while engine.poll_endpoint_event().is_some() {}
+
+  // Deliver FOUR delayed copies of S1's real goodbye through io.inbound on IPv4
+  // (outrunning S1's 3 withdrawal rounds!). Under take-once credits, copy #4
+  // would be observed and clamp H/X to 1s; with #117 + #122, every copy hits
+  // the standing Superseded tombstone and leaves H/X un-clamped.
+  for _ in 0..4 {
+    t += 10_000;
+    io.inbound
+      .push_back(inbound_from(peer, real_goodbye.clone()));
+    engine.pump(|| at(t), &mut io, &mut scratch);
+  }
+  t += 2_000_000;
+  engine.pump(|| at(t), &mut io, &mut scratch);
+  let mut expired = false;
+  while let Some(ev) = engine.poll_endpoint_event() {
+    if matches!(ev, EndpointEvent::CacheExpired) {
+      expired = true;
+    }
+  }
+  assert!(
+    !expired,
+    "four delayed IPv4 copies of S1's superseded goodbye must NOT clamp H/X to 1s"
   );
 
-  // Two delayed copies of g_xy on IPv4 must both read Superseded, while IPv6
-  // (never announced) and g_y (unaffected address Y) stay take-once Current.
+  // Confirm per-family & per-identity isolation on the self-send log:
+  // - IPv4 real_goodbye stays standing Superseded;
+  // - IPv6 real_goodbye (never announced by S2) stays take-once Current;
+  // - IPv4 g_y (unaffected address Y) stays take-once Current.
   assert_eq!(
-    engine.tx.claim(Family::V4, &g_xy, at(announced_at + 1_000)),
+    engine.tx.claim(Family::V4, &real_goodbye, at(t)),
     SelfLog::Superseded
   );
   assert_eq!(
-    engine.tx.claim(Family::V4, &g_xy, at(announced_at + 2_000)),
-    SelfLog::Superseded
-  );
-  assert_eq!(
-    engine.tx.claim(Family::V6, &g_xy, at(announced_at + 3_000)),
+    engine.tx.claim(Family::V6, &real_goodbye, at(t)),
     SelfLog::Current
   );
-  assert_eq!(
-    engine.tx.claim(Family::V4, &g_y, at(announced_at + 4_000)),
-    SelfLog::Current
-  );
-  assert_eq!(
-    engine.tx.claim(Family::V4, &g_y, at(announced_at + 5_000)),
-    SelfLog::None
-  );
+  assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::Current);
+  assert_eq!(engine.tx.claim(Family::V4, &g_y, at(t)), SelfLog::None);
 }

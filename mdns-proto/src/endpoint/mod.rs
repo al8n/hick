@@ -480,6 +480,22 @@ pub struct ServiceRoute<I, TQ, EvS> {
   /// registration.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   advertised_aaaa: [std::vec::Vec<Ipv6Addr>; 2],
+  /// Per-family snapshot of [`Endpoint::goodbye_seq`] as of this route's last
+  /// complete multicast announcement delta on `[v4, v6]`. When a goodbye is
+  /// emitted on family `f` after an earlier partial announcement, the sequence
+  /// mismatch forces the next confirmed multicast transmit on `f` to re-emit
+  /// its affected records in [`PublicationDelta`] even though exposure was
+  /// already latched.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  last_delta_goodbye_seq: [u64; 2],
+  /// Datagram id for which [`Self::probe_cache`] holds cached RFC 6762 §8.1
+  /// `is_probe_for` results under `Answering::DefenceOnly`.
+  probe_cache_datagram: Option<crate::event::DatagramId>,
+  /// Cached `is_probe_for` answers for `[self.name(), self.host()]` within
+  /// [`Self::probe_cache_datagram`], bounding Authority-section scans to at
+  /// most once per owned unique name per datagram even when a query repeats
+  /// questions.
+  probe_cache: [Option<bool>; 2],
   /// `true` once [`Endpoint::begin_withdrawal`] has been called for this
   /// service.  The route is kept alive (name guard) until the goodbye sequence
   /// completes, so this is what tells a live service from one being torn down.
@@ -774,6 +790,13 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// (or nothing, once that item drained) — there is no ABA on the poll/note key.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   next_withdrawal_token: u64,
+  /// Monotonic per-family counter bumped whenever [`Self::poll_withdrawal_transmit`]
+  /// emits a TTL=0 goodbye datagram for `[v4, v6]`. Compared against
+  /// [`ServiceRoute::last_delta_goodbye_seq`] so a subsequent confirmed multicast
+  /// announcement re-emits its [`PublicationDelta`] on any family that saw an
+  /// intervening goodbye.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  goodbye_seq: [u64; 2],
   /// Record sets this endpoint recently ASSERTED AND RELINQUISHED, screened
   /// against every conflict candidate before it reaches a service so our own
   /// past cannot retire our own present. See the [`relinquished`] module for the
@@ -853,6 +876,8 @@ where
       withdrawals: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       next_withdrawal_token: 0,
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      goodbye_seq: [0, 0],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

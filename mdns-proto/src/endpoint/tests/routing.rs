@@ -3749,3 +3749,272 @@ fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
   assert_eq!(add_seen, ADDITIONALS * qhandles.len());
 }
 
+#[test]
+fn external_default_cursor_pool_uses_single_pass_service_scan() {
+  use core::cell::Cell;
+
+  use crate::{
+    Pool,
+    wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder},
+  };
+
+  struct DefaultCursorPool<V> {
+    inner: slab::Slab<V>,
+    iter_calls: Cell<usize>,
+  }
+
+  impl<V> Pool<V> for DefaultCursorPool<V> {
+    type Error = core::convert::Infallible;
+    type Iter<'a>
+      = slab::Iter<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+    type IterMut<'a>
+      = slab::IterMut<'a, V>
+    where
+      Self: 'a,
+      V: 'a;
+
+    fn new() -> Self {
+      Self {
+        inner: slab::Slab::new(),
+        iter_calls: Cell::new(0),
+      }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+      Ok(Self {
+        inner: slab::Slab::with_capacity(capacity),
+        iter_calls: Cell::new(0),
+      })
+    }
+
+    fn vacant_key(&self) -> Result<usize, Self::Error> {
+      Ok(self.inner.vacant_key())
+    }
+
+    fn is_empty(&self) -> bool {
+      self.inner.is_empty()
+    }
+
+    fn len(&self) -> usize {
+      self.inner.len()
+    }
+
+    fn get(&self, key: usize) -> Option<&V> {
+      self.inner.get(key)
+    }
+
+    fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+      self.inner.get_mut(key)
+    }
+
+    fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+      Ok(self.inner.insert(value))
+    }
+
+    fn try_remove(&mut self, key: usize) -> Option<V> {
+      self.inner.try_remove(key)
+    }
+
+    fn iter(&self) -> Self::Iter<'_> {
+      self.iter_calls.set(self.iter_calls.get() + 1);
+      self.inner.iter()
+    }
+
+    fn iter_mut(&mut self) -> Self::IterMut<'_> {
+      self.inner.iter_mut()
+    }
+    // Deliberately inherits default `preserves_insertion_order() == false` and
+    // default `next_entry_mut` (which would call `self.iter().nth(...)` O(N) times).
+  }
+
+  struct ExternalPools;
+
+  impl EndpointPools<StdInstant> for ExternalPools {
+    type Cache = slab::Slab<crate::cache::CacheEntry<StdInstant>>;
+    type Answers = slab::Slab<crate::query::CollectedAnswer>;
+    type QueryUpdates = slab::Slab<crate::event::QueryUpdate>;
+    type Transmits = slab::Slab<crate::transmit::Transmit>;
+    type ServiceUpdates = slab::Slab<crate::event::ServiceUpdate>;
+    type Services =
+      DefaultCursorPool<ServiceRoute<StdInstant, Self::Transmits, Self::ServiceUpdates>>;
+    type Queries = slab::Slab<crate::query::Query<StdInstant, Self::Answers, Self::QueryUpdates>>;
+    type EndpointEvents = slab::Slab<EndpointEventEntry>;
+  }
+
+  let mut ep: Endpoint<StdInstant, StdRng, ExternalPools> =
+    Endpoint::try_new(EndpointConfig::new(), StdRng::seed_from_u64(606));
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.92:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("ext-pool.local.").unwrap();
+  for i in 0..16 {
+    let inst = Name::try_from_str(&std::format!("Ext{i}._ipp._tcp.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 50));
+    ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+  }
+
+  // Query with Question + KnownAnswer + Authority proposal + Authority host A.
+  let mut qbuf = [0u8; 512];
+  let q_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, Header::new().with_flags(Flags::new())).unwrap();
+    let inst0 = Name::try_from_str("Ext0._ipp._tcp.local.").unwrap();
+    b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+      .unwrap();
+    b.push_question(&inst0, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    b.push_ptr_answer(&stype, 120, &inst0).unwrap();
+    b.push_srv_authority(&inst0, 120, 0, 0, 631, &host).unwrap();
+    b.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 99))
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  // Response with Answer A + Additional A (tests conflict fan-out).
+  let mut rbuf = [0u8; 256];
+  let r_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(
+      &mut rbuf,
+      Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true)),
+    )
+    .unwrap();
+    b.push_a_answer(&host, 120, Ipv4Addr::new(192, 0, 2, 100), true)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.services.iter_calls.set(0);
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert_eq!(
+    ep.services.iter_calls.get(),
+    0,
+    "external Pool with default cursor methods must be walked via iter_mut(), \
+     never via default next_entry_mut() -> iter().nth()"
+  );
+}
+
+#[test]
+fn defence_only_caches_probe_authority_scan_across_repeated_questions() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  #[cfg(miri)]
+  const REPEATED_Q: usize = 32;
+  #[cfg(not(miri))]
+  const REPEATED_Q: usize = 512;
+
+  #[cfg(miri)]
+  const UNRELATED_AUTH: usize = 16;
+  #[cfg(not(miri))]
+  const UNRELATED_AUTH: usize = 256;
+
+  let mut ep: Endpoint<StdInstant, StdRng, SlabPools> = Endpoint::try_new(
+    EndpointConfig::new().with_answer_questions(false),
+    StdRng::seed_from_u64(707),
+  );
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.93:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("Passive._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("passive-host.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host.clone(), 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+  let h = ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // (1) Many repeated questions for our host and instance names alongside many
+  // unrelated authority records: none proposes for our names, so DefenceOnly
+  // must dispatch zero questions (and cache the negative Authority scan across
+  // all repeated questions in the datagram).
+  let unrelated = Name::try_from_str("other.local.").unwrap();
+  let mut non_probe = std::vec![0u8; REPEATED_Q * 16 + UNRELATED_AUTH * 32 + 256];
+  let non_probe_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut non_probe, Header::new().with_flags(Flags::new())).unwrap();
+    for _ in 0..REPEATED_Q {
+      b.push_question(&host, ResourceType::A, ResourceClass::In, false)
+        .unwrap();
+      b.push_question(&inst, ResourceType::Srv, ResourceClass::In, false)
+        .unwrap();
+    }
+    for i in 0..UNRELATED_AUTH {
+      let octet = u8::try_from((i % 250) + 1).unwrap();
+      b.push_a_authority(&unrelated, 120, Ipv4Addr::new(198, 51, 100, octet))
+        .unwrap();
+    }
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &non_probe[..non_probe_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  assert!(
+    ep.dispatched
+      .iter()
+      .all(|d| d.event() != DispatchedKind::Question),
+    "DefenceOnly must suppress repeated non-probe questions"
+  );
+
+  // (2) Real probe repeating questions for our instance name alongside
+  // unrelated authority records AND one authority record proposing our instance:
+  // DefenceOnly must route the questions for defence without stale negative cache.
+  let mut real_probe = std::vec![0u8; 4096];
+  let real_probe_len = {
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut real_probe, Header::new().with_flags(Flags::new())).unwrap();
+    for _ in 0..4 {
+      b.push_question(&inst, ResourceType::Any, ResourceClass::In, true)
+        .unwrap();
+    }
+    for i in 0..8 {
+      let octet = u8::try_from(i + 1).unwrap();
+      b.push_a_authority(&unrelated, 120, Ipv4Addr::new(198, 51, 100, octet))
+        .unwrap();
+    }
+    b.push_srv_authority(&inst, 120, 0, 0, 631, &unrelated)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(
+      now,
+      Received::new(peer, &real_probe[..real_probe_len], Provenance::NotFromUs),
+    )
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let defence_q_count = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.handle() == h && d.event() == DispatchedKind::Question)
+    .count();
+  assert_eq!(
+    defence_q_count, 4,
+    "DefenceOnly must route every probe question on a fresh datagram"
+  );
+}
+

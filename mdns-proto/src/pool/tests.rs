@@ -236,4 +236,185 @@ mod tests_array_pool {
     assert_eq!(p.get(k2), Some(&31));
     assert_eq!(p.get(k0_reused), Some(&41));
   }
+
+  #[test]
+  fn external_pool_can_implement_o1_cursor_using_pool_cursor_ops() {
+    use super::super::PoolCursor;
+
+    struct CustomPool<V> {
+      slots: [Option<V>; 4],
+      len: usize,
+    }
+
+    struct CustomIter<'a, V> {
+      slots: &'a [Option<V>; 4],
+      idx: usize,
+    }
+
+    impl<'a, V> Iterator for CustomIter<'a, V> {
+      type Item = (usize, &'a V);
+
+      fn next(&mut self) -> Option<Self::Item> {
+        while self.idx < self.slots.len() {
+          let i = self.idx;
+          self.idx += 1;
+          if let Some(v) = self.slots[i].as_ref() {
+            return Some((i, v));
+          }
+        }
+        None
+      }
+    }
+
+    struct CustomIterMut<'a, V> {
+      inner: core::iter::Enumerate<core::slice::IterMut<'a, Option<V>>>,
+    }
+
+    impl<'a, V> Iterator for CustomIterMut<'a, V> {
+      type Item = (usize, &'a mut V);
+
+      fn next(&mut self) -> Option<Self::Item> {
+        for (i, slot) in self.inner.by_ref() {
+          if let Some(v) = slot.as_mut() {
+            return Some((i, v));
+          }
+        }
+        None
+      }
+    }
+
+    impl<V> Pool<V> for CustomPool<V> {
+      type Error = super::super::ArrayPoolFull;
+      type Iter<'a>
+        = CustomIter<'a, V>
+      where
+        Self: 'a,
+        V: 'a;
+      type IterMut<'a>
+        = CustomIterMut<'a, V>
+      where
+        Self: 'a,
+        V: 'a;
+
+      fn new() -> Self {
+        Self {
+          slots: [None, None, None, None],
+          len: 0,
+        }
+      }
+
+      fn with_capacity(capacity: usize) -> Result<Self, Self::Error> {
+        if capacity > 4 {
+          Err(super::super::ArrayPoolFull)
+        } else {
+          Ok(Self::new())
+        }
+      }
+
+      fn vacant_key(&self) -> Result<usize, Self::Error> {
+        self
+          .slots
+          .iter()
+          .position(Option::is_none)
+          .ok_or(super::super::ArrayPoolFull)
+      }
+
+      fn is_empty(&self) -> bool {
+        self.len == 0
+      }
+
+      fn len(&self) -> usize {
+        self.len
+      }
+
+      fn get(&self, key: usize) -> Option<&V> {
+        self.slots.get(key)?.as_ref()
+      }
+
+      fn get_mut(&mut self, key: usize) -> Option<&mut V> {
+        self.slots.get_mut(key)?.as_mut()
+      }
+
+      fn insert(&mut self, value: V) -> Result<usize, Self::Error> {
+        let key = self.vacant_key()?;
+        self.slots[key] = Some(value);
+        self.len += 1;
+        Ok(key)
+      }
+
+      fn try_remove(&mut self, key: usize) -> Option<V> {
+        let removed = self.slots.get_mut(key)?.take()?;
+        self.len -= 1;
+        Some(removed)
+      }
+
+      fn iter(&self) -> Self::Iter<'_> {
+        CustomIter {
+          slots: &self.slots,
+          idx: 0,
+        }
+      }
+
+      fn iter_mut(&mut self) -> Self::IterMut<'_> {
+        CustomIterMut {
+          inner: self.slots.iter_mut().enumerate(),
+        }
+      }
+
+      fn cursor(&self) -> PoolCursor {
+        PoolCursor::new(0, self.len)
+      }
+
+      fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
+        if cursor.remaining() == 0 {
+          return None;
+        }
+        while cursor.pos() < self.slots.len() {
+          let idx = cursor.pos();
+          cursor.set_pos(idx + 1);
+          if let Some(v) = self.slots[idx].as_ref() {
+            cursor.advance_remaining();
+            return Some((idx, v));
+          }
+        }
+        cursor.finish();
+        None
+      }
+
+      fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
+        if cursor.remaining() == 0 {
+          return None;
+        }
+        while cursor.pos() < self.slots.len() {
+          let idx = cursor.pos();
+          cursor.set_pos(idx + 1);
+          if self.slots[idx].is_some() {
+            cursor.advance_remaining();
+            return self.slots[idx].as_mut().map(|v| (idx, v));
+          }
+        }
+        cursor.finish();
+        None
+      }
+    }
+
+    let mut p: CustomPool<u32> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!(p.try_remove(k1), Some(20));
+
+    let mut cur = p.cursor();
+    assert_eq!(p.next_entry(&mut cur), Some((k0, &10)));
+    assert_eq!(p.next_entry(&mut cur), Some((k2, &30)));
+    assert_eq!(cur.remaining(), 0);
+    assert_eq!(p.next_entry(&mut cur), None);
+
+    let mut cur = p.cursor();
+    while let Some((_, v)) = p.next_entry_mut(&mut cur) {
+      *v += 5;
+    }
+    assert_eq!(p.get(k0), Some(&15));
+    assert_eq!(p.get(k2), Some(&35));
+  }
 }
