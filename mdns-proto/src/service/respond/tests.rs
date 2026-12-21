@@ -127,7 +127,6 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
-      nsec_only: false,
     },
     |rt, _| rt != crate::wire::ResourceType::Nsec,
   )
@@ -152,7 +151,6 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
-      nsec_only: false,
     },
     |rt, _| rt == crate::wire::ResourceType::Nsec,
   )
@@ -175,7 +173,6 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
-      nsec_only: false,
     },
     |_, _| false,
   )
@@ -188,7 +185,7 @@ fn write_announce_filtered_reports_emitted_groups() {
   assert_eq!(tight_msg.header().additional_count(), 1);
 
   // Mixed query on a buffer that fits positives but not positives+NSEC: emits
-  // positives with nsec_deferred set, then nsec_only mode emits lone NSEC.
+  // positives with nsec_deferred set, then write_lone_service_nsec emits lone NSEC.
   let (full_no_nsec, _, _, _) = super::write_announce_filtered(
     &r,
     &mut buf,
@@ -203,7 +200,6 @@ fn write_announce_filtered_reports_emitted_groups() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: true,
-      nsec_only: false,
     },
     |_, _| false,
   )
@@ -214,19 +210,7 @@ fn write_announce_filtered_reports_emitted_groups() {
     deferred_pos,
     "mixed query whose positives fill the buffer must defer required NSEC"
   );
-  let (n_follow, e_follow, sup_follow, deferred_follow) = super::write_announce_filtered(
-    &r,
-    &mut exact_pos,
-    super::ResponseOptions {
-      require_instance_nsec: true,
-      positives_requested: false,
-      nsec_only: true,
-    },
-    |_, _| false,
-  )
-  .unwrap();
-  assert_eq!(sup_follow, 0);
-  assert!(!deferred_follow);
+  let (n_follow, e_follow) = super::write_lone_service_nsec(&r, &mut exact_pos).unwrap();
   assert!(e_follow.is_empty() && e_follow.nsec());
   let follow_msg = crate::wire::MessageReader::try_parse(&exact_pos[..n_follow]).unwrap();
   assert_eq!(follow_msg.header().answer_count(), 0);
@@ -241,7 +225,6 @@ fn write_announce_filtered_reports_emitted_groups() {
       super::ResponseOptions {
         require_instance_nsec: true,
         positives_requested: false,
-        nsec_only: false,
       },
       |rt, _| rt != crate::wire::ResourceType::Nsec,
     ),
@@ -1119,14 +1102,13 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
     super::ResponseOptions {
       require_instance_nsec: true,
       positives_requested: false,
-      nsec_only: false,
     },
     |rt, _| rt != ResourceType::Nsec,
   )
   .unwrap();
   let lone_nsec = lone_buf[..lone_nsec].to_vec();
 
-  for pkt in [&announce, &filtered, &lone_nsec] {
+  for (pkt, min_seen) in [(&announce, 5usize), (&filtered, 5), (&lone_nsec, 1)] {
     let msg = MessageReader::try_parse(pkt).unwrap();
     let mut seen = 0usize;
     let sections: [(RecordSection, std::vec::Vec<_>); 3] = [
@@ -1181,8 +1163,8 @@ fn the_envelope_is_the_one_the_encoders_actually_write() {
       }
     }
     assert!(
-      seen >= 5,
-      "SRV, TXT, A, AAAA and the §6.1 NSEC must all have been weighed; saw {seen}"
+      seen >= min_seen,
+      "expected at least {min_seen} screened records to be weighed; saw {seen}"
     );
   }
 

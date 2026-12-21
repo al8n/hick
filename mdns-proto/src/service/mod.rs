@@ -46,35 +46,30 @@ cfg_heap! {
   /// `response_deadline` window.
   #[derive(Debug, Clone)]
   struct PendingResponseWindow<I> {
+    active: bool,
     kas_hints: [Option<KasHint<I>>; KAS_RING_SIZE],
-    kas_next_slot: usize,
     questioner_srcs: std::vec::Vec<core::net::SocketAddr>,
     needs_nsec: bool,
     positives_requested: bool,
-    /// `true` after a tight-buffer mixed response emitted its positive records
-    /// and deferred the mandatory §6.1 NSEC to an immediate follow-up datagram.
-    nsec_only: bool,
   }
 
   impl<I: Instant> PendingResponseWindow<I> {
     const fn new() -> Self {
       Self {
+        active: false,
         kas_hints: [None; KAS_RING_SIZE],
-        kas_next_slot: 0,
         questioner_srcs: std::vec::Vec::new(),
         needs_nsec: false,
         positives_requested: false,
-        nsec_only: false,
       }
     }
 
     fn clear(&mut self) {
+      self.active = false;
       self.kas_hints = [None; KAS_RING_SIZE];
-      self.kas_next_slot = 0;
       self.questioner_srcs.clear();
       self.needs_nsec = false;
       self.positives_requested = false;
-      self.nsec_only = false;
     }
 
     fn prune_expired(&mut self, now: I) {
@@ -95,28 +90,61 @@ cfg_heap! {
       needs_nsec: &mut bool,
       positives_requested: &mut bool,
     ) {
+      let armed_needs_nsec = core::mem::take(needs_nsec);
+      let armed_positives = core::mem::take(positives_requested);
+      if !self.active {
+        self.active = true;
+        self.kas_hints = *kas_hints;
+        *kas_hints = [None; KAS_RING_SIZE];
+        *kas_next_slot = 0;
+        core::mem::swap(&mut self.questioner_srcs, questioner_srcs);
+        questioner_srcs.clear();
+        self.needs_nsec = armed_needs_nsec;
+        self.positives_requested = armed_positives;
+        return;
+      }
+      // Merging a second matured response window into an already-queued one:
+      // retain only KAS hints known-fresh in BOTH windows (using the earlier
+      // expiry) and only while a single questioner source owns both windows.
+      // An older window's hint must never suppress a later window's refresh
+      // demand whose own TTL fell below half-TTL (RFC 6762 §7.1).
       for src in questioner_srcs.drain(..) {
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
         {
           self.questioner_srcs.push(src);
         }
       }
-      for slot in kas_hints.iter_mut() {
-        if let Some(hint) = slot.take()
-          && let Some(dst) = self.kas_hints.get_mut(self.kas_next_slot)
-        {
-          *dst = Some(hint);
-          self.kas_next_slot = self.kas_next_slot.saturating_add(1) % KAS_RING_SIZE;
+      if self.questioner_srcs.len() > 1 {
+        self.kas_hints = [None; KAS_RING_SIZE];
+      } else {
+        for slot in self.kas_hints.iter_mut() {
+          let Some(existing) = *slot else {
+            continue;
+          };
+          let mut matched_exp: Option<I> = None;
+          for armed in kas_hints.iter().flatten() {
+            if armed.rtype == existing.rtype && armed.rdata_hash == existing.rdata_hash {
+              matched_exp = Some(match matched_exp {
+                Some(prev) if prev >= armed.expires_at => prev,
+                _ => armed.expires_at,
+              });
+            }
+          }
+          *slot = matched_exp.map(|armed_exp| KasHint {
+            rtype: existing.rtype,
+            rdata_hash: existing.rdata_hash,
+            expires_at: if existing.expires_at <= armed_exp {
+              existing.expires_at
+            } else {
+              armed_exp
+            },
+          });
         }
       }
+      *kas_hints = [None; KAS_RING_SIZE];
       *kas_next_slot = 0;
-      let armed_needs_nsec = core::mem::take(needs_nsec);
-      let armed_positives = core::mem::take(positives_requested);
       self.needs_nsec |= armed_needs_nsec;
       self.positives_requested |= armed_positives;
-      if armed_positives {
-        self.nsec_only = false;
-      }
     }
   }
 
@@ -916,6 +944,12 @@ cfg_heap! {
   /// `PendingTransmitKind::Response`, kept isolated from any newer armed
   /// `response_deadline` window.
   pending_response: PendingResponseWindow<I>,
+  /// Standalone RFC 6762 §6.1 instance NSEC deferred from a mixed tight-buffer
+  /// response whose positive records already went out. Kept separate from
+  /// `pending_response` / `pending_transmits` and drained ahead of newly
+  /// matured positive work so a later query cannot block it or clear its
+  /// immediate `poll_timeout` wakeup.
+  pending_deferred_nsec: bool,
   /// Test-only: silence [`Service::assert_no_live_commit_token`] so a test can
   /// drive the entry points the way a NON-COMPLIANT driver would and pin what
   /// the release-mode backstops actually do. Those backstops only exist for a
@@ -1038,6 +1072,7 @@ where
       response_needs_nsec: false,
       response_positives_requested: false,
       pending_response: PendingResponseWindow::new(),
+      pending_deferred_nsec: false,
       #[cfg(test)]
       contract_assertions_off: false,
     }
@@ -1301,8 +1336,9 @@ where
       return self.last_now;
     }
     // A deferred standalone §6.1 NSEC follow-up (split from a tight-buffer
-    // mixed response) is due immediately once the positive datagram confirms.
-    if self.pending_response.nsec_only && self.awaiting_confirm.is_none() {
+    // mixed response) is due immediately once the positive datagram confirms,
+    // independently of any newly matured positive response work.
+    if self.pending_deferred_nsec && self.awaiting_confirm.is_none() {
       return self.last_now;
     }
     // An unresolved conflict classification is due immediately too, and for a
@@ -1574,6 +1610,7 @@ where
     self.response_needs_nsec = false;
     self.response_positives_requested = false;
     self.pending_response.clear();
+    self.pending_deferred_nsec = false;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -2127,16 +2164,14 @@ where
           Some(existing) if existing <= new_rd => existing,
           _ => new_rd,
         });
-        // RFC 6762 §6.1: track whether this response cycle owes a negative NSEC
-        // for an absent RRtype at our exclusively-owned instance name (excluding
-        // `ANY` and `NSEC` per §6.1(a)).
-        let is_absent_instance_q = crate::endpoint::names_match(self.records.instance(), &qname)
-          && !matches!(
-            qtype,
-            crate::wire::ResourceType::Any | crate::wire::ResourceType::Nsec
-          )
+        // RFC 6762 §6.1: track whether this response cycle owes the synthesized
+        // instance NSEC — either for an absent RRtype at our exclusively-owned
+        // instance name (excluding `ANY`) or for an explicit `QTYPE=NSEC` query
+        // at that name.
+        let is_instance_nsec_q = crate::endpoint::names_match(self.records.instance(), &qname)
+          && qtype != crate::wire::ResourceType::Any
           && !respond::instance_publishes_type(&self.records, qtype);
-        if is_absent_instance_q {
+        if is_instance_nsec_q {
           self.response_needs_nsec = true;
         } else {
           self.response_positives_requested = true;
@@ -2883,14 +2918,27 @@ where
     // preserves both transmits — the old single-slot design would silently drop
     // the lifecycle transmit by overwriting it with Response (fix).
     if response_fired {
-      self.pending_response.merge_armed(
-        &mut self.kas_hints,
-        &mut self.kas_next_slot,
-        &mut self.questioner_srcs,
-        &mut self.response_needs_nsec,
-        &mut self.response_positives_requested,
-      );
-      self.push_pending(PendingTransmitKind::Response);
+      let already_queued = self
+        .pending_transmits
+        .contains(&Some(PendingTransmitKind::Response));
+      if already_queued || self.pending_transmits[1].is_none() {
+        self.pending_response.merge_armed(
+          &mut self.kas_hints,
+          &mut self.kas_next_slot,
+          &mut self.questioner_srcs,
+          &mut self.response_needs_nsec,
+          &mut self.response_positives_requested,
+        );
+        if !already_queued {
+          self.push_pending(PendingTransmitKind::Response);
+        }
+      } else {
+        self.kas_hints = [None; KAS_RING_SIZE];
+        self.kas_next_slot = 0;
+        self.questioner_srcs.clear();
+        self.response_needs_nsec = false;
+        self.response_positives_requested = false;
+      }
     }
     let _ = lifecycle_fired; // used for clarity
 
@@ -3103,276 +3151,299 @@ where
         }
       }
     }
-    // PEEK without removing — if encoding fails the kind stays in the queue so
-    // the caller can retry with a larger buffer.
-    let kind = match self.peek_pending() {
-      Some(k) => k,
-      None => return Ok(None),
-    };
-    // A classified, unresolved conflict withholds EVERY queued datagram of the
-    // generation under adjudication — probe included. The queue is left intact —
-    // this is a pause, not a drop — and `poll_timeout` reports the service due
-    // immediately so the next `handle_timeout` spends the classification and
-    // either renames or defers.
-    //
-    // # Why the probe is no longer excepted
-    //
-    // "A probe is a question and asserts nothing" is true, and it is not the
-    // rule. §8.2 does not tell the loser to stop ASSERTING; it tells it to STOP:
-    // "it defers to the winning host by waiting one second, and then begins
-    // probing for this record again". A probe queued by `handle_timeout` before
-    // the winning proposal arrived is a probe of the generation that just lost,
-    // and this method is the only thing standing between it and the wire —
-    // `handle_timeout` clears `pending_transmits`, but a permitted call order
-    // (queue `Probe`, `handle_event` a winning `ProbeProposal`, `poll_transmit`)
-    // reaches the wire first. The loser then keeps probing through the very
-    // second it owes, and against a real winner that is a race it may win.
-    //
-    // Stated as one rule over the whole queue rather than a list of kinds,
-    // because the list is what went stale: withholding `Announcement` and
-    // `Response` was correct for §8.1's pending rename and simply had no entry
-    // for the deferral §8.2 gained. Enumerating what may pass invites the same
-    // omission; nothing of a superseded generation may pass.
-    //
-    // The two things this does NOT gate are unaffected by construction: a §6.7
-    // legacy reply is withheld by its own filter above (it is drained before the
-    // queue is even peeked), and the §9 meta-PTR is a SHARED record that asserts
-    // nothing about this instance.
-    if self.conflict_classified_unresolved() {
-      trace!(
-        target: "mdns_proto::service",
-        handle = self.handle.raw(),
-        state = ?self.state,
-        kind = ?kind,
-        "service: withholding a datagram of a generation under §8 adjudication"
-      );
-      return Ok(None);
+    // Drain any deferred standalone §6.1 instance NSEC (split from a previous
+    // mixed tight-buffer response) ahead of `pending_transmits` so a newly
+    // matured positive response cannot block or starve it. Withheld while a
+    // conflict is under adjudication, same as `pending_transmits`.
+    if self.pending_deferred_nsec {
+      if self.conflict_classified_unresolved() {
+        return Ok(None);
+      }
+      let (n, emitted) = respond::write_lone_service_nsec(&self.records, buf).map_err(|_| {
+        warn!(
+          target: "mdns_proto::service",
+          handle = self.handle.raw(),
+          "service: poll_transmit deferred NSEC BufferTooSmall"
+        );
+        TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+          buf.len(),
+          buf.len(),
+        ))
+      })?;
+      self.pending_deferred_nsec = false;
+      self.awaiting_confirm = Some(AwaitingConfirm::Response(
+        emitted,
+        0,
+        SendClass::Multicast,
+      ));
+      return Ok(Some(Transmit::new(
+        respond::multicast_dst(),
+        None,
+        n,
+        self.stamped_obligation(),
+        self.stamped_min_family_gap(),
+      )));
     }
-    // which owner groups a Response actually emitted (after KAS).
-    let mut resp_emitted = respond::EmittedRecords::default();
-    // Whether a mixed tight-buffer Response deferred its mandatory §6.1 NSEC
-    // to an immediate standalone follow-up datagram.
-    let mut resp_nsec_deferred = false;
-    // Whether an Announcement's best-effort §6.1 instance NSEC survived into the
-    // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
-    // which is where an announcement's emitted set is built.
-    let mut announce_nsec = false;
-    // Per-response KAS suppression count (derived from records actually
-    // omitted by `write_announce_filtered`, then bumped into stats).
-    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    let mut kas_suppressed = 0u64;
-    let n = match kind {
-      PendingTransmitKind::Probe => {
-        let n = respond::write_probe(&self.records, buf).map_err(|_| {
-          warn!(
-            target: "mdns_proto::service",
-            handle = self.handle.raw(),
-            "service: poll_transmit probe BufferTooSmall"
-          );
-          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
-            buf.len(),
-            buf.len(),
-          ))
-        })?;
-        debug!(
+    // Loop over queued transmits so a fully KAS-suppressed `Response` at slot 0
+    // continues draining any remaining due `Announcement` or `Probe` in slot 1
+    // in the same `poll_transmit` call (bounded by the 2-slot queue).
+    loop {
+      // PEEK without removing — if encoding fails the kind stays in the queue so
+      // the caller can retry with a larger buffer.
+      let kind = match self.peek_pending() {
+        Some(k) => k,
+        None => return Ok(None),
+      };
+      // A classified, unresolved conflict withholds EVERY queued datagram of the
+      // generation under adjudication — probe included. The queue is left intact —
+      // this is a pause, not a drop — and `poll_timeout` reports the service due
+      // immediately so the next `handle_timeout` spends the classification and
+      // either renames or defers.
+      //
+      // # Why the probe is no longer excepted
+      //
+      // "A probe is a question and asserts nothing" is true, and it is not the
+      // rule. §8.2 does not tell the loser to stop ASSERTING; it tells it to STOP:
+      // "it defers to the winning host by waiting one second, and then begins
+      // probing for this record again". A probe queued by `handle_timeout` before
+      // the winning proposal arrived is a probe of the generation that just lost,
+      // and this method is the only thing standing between it and the wire —
+      // `handle_timeout` clears `pending_transmits`, but a permitted call order
+      // (queue `Probe`, `handle_event` a winning `ProbeProposal`, `poll_transmit`)
+      // reaches the wire first. The loser then keeps probing through the very
+      // second it owes, and against a real winner that is a race it may win.
+      //
+      // Stated as one rule over the whole queue rather than a list of kinds,
+      // because the list is what went stale: withholding `Announcement` and
+      // `Response` was correct for §8.1's pending rename and simply had no entry
+      // for the deferral §8.2 gained. Enumerating what may pass invites the same
+      // omission; nothing of a superseded generation may pass.
+      //
+      // The two things this does NOT gate are unaffected by construction: a §6.7
+      // legacy reply is withheld by its own filter above (it is drained before the
+      // queue is even peeked), and the §9 meta-PTR is a SHARED record that asserts
+      // nothing about this instance.
+      if self.conflict_classified_unresolved() {
+        trace!(
           target: "mdns_proto::service",
           handle = self.handle.raw(),
-          bytes = n,
-          "service: poll_transmit emitting probe"
+          state = ?self.state,
+          kind = ?kind,
+          "service: withholding a datagram of a generation under §8 adjudication"
         );
-        // probes_tx is bumped in note_transmit_outcome on confirmed delivery.
-        n
+        return Ok(None);
       }
-      PendingTransmitKind::Announcement => {
-        // Unsolicited announcements (Announcing(_) phase and periodic re-announce
-        // from Established) are sent without KAS filtering. RFC 6762 §7.1
-        // known-answer suppression only applies to question responses.
-        let (n, nsec) = respond::write_announce(&self.records, buf).map_err(|_| {
-          warn!(
-            target: "mdns_proto::service",
-            handle = self.handle.raw(),
-            "service: poll_transmit announcement BufferTooSmall"
-          );
-          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
-            buf.len(),
-            buf.len(),
-          ))
-        })?;
-        // The §6.1 NSEC is best-effort — `write_announce` rolls it back rather
-        // than fail when the buffer is full — so exposure is latched from what
-        // the encoder REPORTS, never from the fact that it was asked for.
-        announce_nsec = nsec;
-        debug!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          bytes = n,
-          "service: poll_transmit emitting announcement"
-        );
-        // announcements_tx is bumped in note_transmit_outcome on confirmed delivery.
-        n
-      }
-      PendingTransmitKind::Response => {
-        // Jittered question responses normally apply KAS filtering
-        // (RFC 6762 §7.1) — skip records the querier already holds.
-        //
-        // when MULTIPLE questioners coalesced in the same
-        // response window, hints from one source must NOT suppress
-        // records that another source needs.  Per-source KAS state
-        // is a deeper refactor; this defensive simplification
-        // disables KAS filtering entirely for coalesced responses.
-        // The cost is sending a few extra records the single hinter
-        // already had; the gain is closing the cross-source DoS
-        // path where peer B's hint suppresses peer A's answer.
-        let single_questioner = self.pending_response.questioner_srcs.len() <= 1;
-        let hints = self.pending_response.kas_hints;
-        let options = respond::ResponseOptions {
-          require_instance_nsec: self.pending_response.needs_nsec,
-          positives_requested: self.pending_response.positives_requested,
-          nsec_only: self.pending_response.nsec_only,
-        };
-        let (encoded, emitted, suppressed, nsec_deferred) =
-          respond::write_announce_filtered(&self.records, buf, options, |rtype, rdata| {
-            if !single_questioner {
-              return false;
-            }
-            let h = hash_rdata(rdata);
-            // Expiry is judged against THIS call's `now`, never a cached one. A
-            // hint suppresses on the claim that the querier still holds the
-            // record, and that claim expires on the clock the caller is holding:
-            // a conforming Sans-I/O caller may queue a response and poll it with
-            // no `handle_event` or `handle_timeout` in between, so any cached
-            // instant can sit arbitrarily far behind the real one and keep an
-            // expired hint alive. Over-suppression is the terminal direction —
-            // §7.1 licenses withholding only a record the querier still has, and
-            // nobody else will send this one — so the parameter is the only
-            // admissible reading.
-            //
-            // A hint may only suppress the RRset it actually names, and a stored
-            // hint was already bound to the owner name its rtype sits at — see
-            // `respond::emitted_owner_name`, which is what admitted it. So
-            // matching the rtype here IS matching the owner, and there is no
-            // second classification left to disagree with the first.
-            hints.iter().any(|slot| match slot {
-              Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
-              None => false,
-            })
-          })
-          .map_err(|_| {
+      // which owner groups a Response actually emitted (after KAS).
+      let mut resp_emitted = respond::EmittedRecords::default();
+      // Whether a mixed tight-buffer Response deferred its mandatory §6.1 NSEC
+      // to an immediate standalone follow-up datagram.
+      let mut resp_nsec_deferred = false;
+      // Whether an Announcement's best-effort §6.1 instance NSEC survived into the
+      // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
+      // which is where an announcement's emitted set is built.
+      let mut announce_nsec = false;
+      // Per-response KAS suppression count (derived from records actually
+      // omitted by `write_announce_filtered`, then bumped into stats).
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      let mut kas_suppressed = 0u64;
+      let n = match kind {
+        PendingTransmitKind::Probe => {
+          let n = respond::write_probe(&self.records, buf).map_err(|_| {
             warn!(
               target: "mdns_proto::service",
               handle = self.handle.raw(),
-              "service: poll_transmit response BufferTooSmall"
+              "service: poll_transmit probe BufferTooSmall"
             );
             TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
               buf.len(),
               buf.len(),
             ))
           })?;
-        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        {
-          kas_suppressed = suppressed;
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = n,
+            "service: poll_transmit emitting probe"
+          );
+          // probes_tx is bumped in note_transmit_outcome on confirmed delivery.
+          n
         }
-        #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
-        let _ = suppressed;
-        resp_emitted = emitted;
-        resp_nsec_deferred = nsec_deferred;
-        debug!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          bytes = encoded,
-          "service: poll_transmit emitting response"
-        );
-        encoded
-      }
-    };
-    // Encoding succeeded — NOW remove from the queue (peek-then-pop), unless
-    // a tight-buffer mixed response still owes an immediate standalone §6.1
-    // NSEC follow-up.
-    let kind = self.peek_pending();
-    if !resp_nsec_deferred {
-      self.pop_pending();
-    }
-    // the datagram has been
-    // ENCODED, but no lifecycle state advances here. Map the queued kind to the
-    // commit token the driver resolves via `note_transmit_outcome` — the SOLE
-    // place probe/announce progression AND goodbye-ownership latching happen,
-    // and only on a confirmed send.
-    self.awaiting_confirm = match kind {
-      Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
-      Some(PendingTransmitKind::Announcement) => {
-        // A full (unfiltered) announcement carries every instance record
-        // (PTR/SRV/TXT) and every host address — §7.1 known-answer suppression
-        // does NOT apply to unsolicited announcements. Latch goodbye ownership
-        // for exactly that record set, same path as a response.
-        Some(AwaitingConfirm::Announcement(respond::EmittedRecords::new(
-          true,
-          true,
-          true,
-          self.records.a_addrs_slice().to_vec(),
-          self.records.aaaa_addrs_slice().to_vec(),
-          !self.records.subtype_names().is_empty(),
-          announce_nsec,
-        )))
-      }
-      Some(PendingTransmitKind::Response) => {
-        // Clear ONLY the consumed queued window (leaving any newly armed
-        // `response_deadline` window's `kas_hints` and `questioner_srcs`
-        // untouched). When a mixed tight-buffer response deferred its required
-        // NSEC, retain the queued window in `nsec_only` mode for the follow-up.
-        if resp_nsec_deferred {
-          self.pending_response.positives_requested = false;
-          self.pending_response.needs_nsec = true;
-          self.pending_response.nsec_only = true;
-        } else {
-          self.pending_response.clear();
+        PendingTransmitKind::Announcement => {
+          // Unsolicited announcements (Announcing(_) phase and periodic re-announce
+          // from Established) are sent without KAS filtering. RFC 6762 §7.1
+          // known-answer suppression only applies to question responses.
+          let (n, nsec) = respond::write_announce(&self.records, buf).map_err(|_| {
+            warn!(
+              target: "mdns_proto::service",
+              handle = self.handle.raw(),
+              "service: poll_transmit announcement BufferTooSmall"
+            );
+            TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+              buf.len(),
+              buf.len(),
+            ))
+          })?;
+          // The §6.1 NSEC is best-effort — `write_announce` rolls it back rather
+          // than fail when the buffer is full — so exposure is latched from what
+          // the encoder REPORTS, never from the fact that it was asked for.
+          announce_nsec = nsec;
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = n,
+            "service: poll_transmit emitting announcement"
+          );
+          // announcements_tx is bumped in note_transmit_outcome on confirmed delivery.
+          n
         }
-        // §7.1: if KAS suppressed EVERY record (and no §6.1 negative NSEC was
-        // emitted) the response is header-only — do not put an empty response
-        // on the wire, and latch nothing.
-        //
-        // Full suppression: no datagram leaves the host, so there is no
-        // delivery to wait for. Count answers_suppressed_kas immediately at
-        // the point of suppression — this is a genuine suppression event, not
-        // a send failure. Document: this is the ONLY counter bump in
-        // poll_transmit that is NOT deferred to note_transmit_outcome, because
-        // Ok(None) means no datagram (and thus no AwaitingConfirm token) is
-        // ever produced.
-        if !resp_emitted.has_wire_records() {
+        PendingTransmitKind::Response => {
+          // Jittered question responses normally apply KAS filtering
+          // (RFC 6762 §7.1) — skip records the querier already holds.
+          //
+          // when MULTIPLE questioners coalesced in the same
+          // response window, hints from one source must NOT suppress
+          // records that another source needs.  Per-source KAS state
+          // is a deeper refactor; this defensive simplification
+          // disables KAS filtering entirely for coalesced responses.
+          // The cost is sending a few extra records the single hinter
+          // already had; the gain is closing the cross-source DoS
+          // path where peer B's hint suppresses peer A's answer.
+          let single_questioner = self.pending_response.questioner_srcs.len() <= 1;
+          let hints = self.pending_response.kas_hints;
+          let options = respond::ResponseOptions {
+            require_instance_nsec: self.pending_response.needs_nsec,
+            positives_requested: self.pending_response.positives_requested,
+          };
+          let (encoded, emitted, suppressed, nsec_deferred) =
+            respond::write_announce_filtered(&self.records, buf, options, |rtype, rdata| {
+              if !single_questioner {
+                return false;
+              }
+              let h = hash_rdata(rdata);
+              // Expiry is judged against THIS call's `now`, never a cached one. A
+              // hint suppresses on the claim that the querier still holds the
+              // record, and that claim expires on the clock the caller is holding:
+              // a conforming Sans-I/O caller may queue a response and poll it with
+              // no `handle_event` or `handle_timeout` in between, so any cached
+              // instant can sit arbitrarily far behind the real one and keep an
+              // expired hint alive. Over-suppression is the terminal direction —
+              // §7.1 licenses withholding only a record the querier still has, and
+              // nobody else will send this one — so the parameter is the only
+              // admissible reading.
+              //
+              // A hint may only suppress the RRset it actually names, and a stored
+              // hint was already bound to the owner name its rtype sits at — see
+              // `respond::emitted_owner_name`, which is what admitted it. So
+              // matching the rtype here IS matching the owner, and there is no
+              // second classification left to disagree with the first.
+              hints.iter().any(|slot| match slot {
+                Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
+                None => false,
+              })
+            })
+            .map_err(|_| {
+              warn!(
+                target: "mdns_proto::service",
+                handle = self.handle.raw(),
+                "service: poll_transmit response BufferTooSmall"
+              );
+              TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+                buf.len(),
+                buf.len(),
+              ))
+            })?;
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-          if let Some(s) = self.stat() {
-            let suppressed = kas_suppressed;
-            if suppressed > 0 {
-              s.answers_suppressed_kas(suppressed);
-            }
+          {
+            kas_suppressed = suppressed;
           }
-          return Ok(None);
+          #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
+          let _ = suppressed;
+          resp_emitted = emitted;
+          resp_nsec_deferred = nsec_deferred;
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = encoded,
+            "service: poll_transmit emitting response"
+          );
+          encoded
         }
-        // Partial suppression: carry the suppressed count in the AwaitingConfirm
-        // token and defer the answers_suppressed_kas bump to note_transmit_outcome
-        // so a socket failure does NOT inflate the counter.
-        // responses_tx is also deferred there.
-        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        let partial_suppressed = kas_suppressed;
-        #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
-        let partial_suppressed = 0u64;
-        // Latch goodbye ownership only for the concrete records actually emitted.
-        Some(AwaitingConfirm::Response(
-          resp_emitted,
-          partial_suppressed,
-          SendClass::Multicast,
-        ))
-      }
-      None => None,
-    };
-    // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
-    // queriers are handled separately via `pending_legacy`.
-    Ok(Some(Transmit::new(
-      respond::multicast_dst(),
-      None,
-      n,
-      self.stamped_obligation(),
-      self.stamped_min_family_gap(),
-    )))
+      };
+      // Encoding succeeded — NOW remove from the queue (peek-then-pop).
+      let kind = self.peek_pending();
+      self.pop_pending();
+      // the datagram has been
+      // ENCODED, but no lifecycle state advances here. Map the queued kind to the
+      // commit token the driver resolves via `note_transmit_outcome` — the SOLE
+      // place probe/announce progression AND goodbye-ownership latching happen,
+      // and only on a confirmed send.
+      self.awaiting_confirm = match kind {
+        Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
+        Some(PendingTransmitKind::Announcement) => {
+          // A full (unfiltered) announcement carries every instance record
+          // (PTR/SRV/TXT) and every host address — §7.1 known-answer suppression
+          // does NOT apply to unsolicited announcements. Latch goodbye ownership
+          // for exactly that record set, same path as a response.
+          Some(AwaitingConfirm::Announcement(respond::EmittedRecords::new(
+            true,
+            true,
+            true,
+            self.records.a_addrs_slice().to_vec(),
+            self.records.aaaa_addrs_slice().to_vec(),
+            !self.records.subtype_names().is_empty(),
+            announce_nsec,
+          )))
+        }
+        Some(PendingTransmitKind::Response) => {
+          // Clear ONLY the consumed queued window (leaving any newly armed
+          // `response_deadline` window's `kas_hints` and `questioner_srcs`
+          // untouched). If positive answers filled `buf` before a mandatory
+          // §6.1 NSEC could fit, park the standalone NSEC in
+          // `pending_deferred_nsec` so it drains first on the next poll.
+          self.pending_response.clear();
+          if resp_nsec_deferred {
+            self.pending_deferred_nsec = true;
+          }
+          // §7.1: if KAS suppressed EVERY record (and no §6.1 negative NSEC was
+          // emitted) the response is header-only — do not put an empty response
+          // on the wire, and continue draining any remaining queued transmit.
+          if !resp_emitted.has_wire_records() {
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+            if let Some(s) = self.stat() {
+              let suppressed = kas_suppressed;
+              if suppressed > 0 {
+                s.answers_suppressed_kas(suppressed);
+              }
+            }
+            continue;
+          }
+          // Partial suppression: carry the suppressed count in the AwaitingConfirm
+          // token and defer the answers_suppressed_kas bump to note_transmit_outcome
+          // so a socket failure does NOT inflate the counter.
+          // responses_tx is also deferred there.
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+          let partial_suppressed = kas_suppressed;
+          #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
+          let partial_suppressed = 0u64;
+          // Latch goodbye ownership only for the concrete records actually emitted.
+          Some(AwaitingConfirm::Response(
+            resp_emitted,
+            partial_suppressed,
+            SendClass::Multicast,
+          ))
+        }
+        None => None,
+      };
+      // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
+      // queriers are handled separately via `pending_legacy`.
+      return Ok(Some(Transmit::new(
+        respond::multicast_dst(),
+        None,
+        n,
+        self.stamped_obligation(),
+        self.stamped_min_family_gap(),
+      )));
+    }
   }
 }
 }

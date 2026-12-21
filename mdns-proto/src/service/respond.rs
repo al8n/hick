@@ -1515,25 +1515,25 @@ impl EmittedRecords {
 pub(crate) struct ResponseOptions {
   /// At least one multicast question in this response cycle queried
   /// `records.instance()` for an absent RRtype (not published at the instance
-  /// name, and neither `ANY` nor `NSEC`), so RFC 6762 §6.1 requires asserting
-  /// nonexistence via an instance NSEC even when §7.1 KAS suppresses every
+  /// name, and not `ANY`) or explicitly for `NSEC`, so RFC 6762 §6.1 requires
+  /// emitting the synthesized instance NSEC even when §7.1 KAS suppresses every
   /// positive record.
   pub(crate) require_instance_nsec: bool,
   /// Whether at least one multicast question in this cycle asked for something
-  /// other than an absent RRtype at `records.instance()` (e.g. PTR, SRV, TXT,
-  /// host A/AAAA, ANY, or NSEC). When `false` and `require_instance_nsec` is
-  /// `true`, a fresh matching NSEC known-answer suppresses the whole response
-  /// up front, and a tight buffer that cannot fit both supplementary positives
-  /// and the required NSEC falls back to encoding the required NSEC alone.
+  /// other than an absent RRtype or `NSEC` at `records.instance()` (e.g. PTR,
+  /// SRV, TXT, host A/AAAA, or ANY). When `false` and `require_instance_nsec`
+  /// is `true`, a fresh matching NSEC known-answer suppresses the whole
+  /// response up front, and a tight buffer that cannot fit both supplementary
+  /// positives and the required NSEC falls back to encoding the required NSEC
+  /// alone.
   pub(crate) positives_requested: bool,
-  /// Emit only the required §6.1 instance NSEC (subject to §7.1 NSEC KAS)
-  /// without positive records — used for the follow-up datagram when a mixed
-  /// query's positive records already went out in a tight buffer that had no
-  /// room for the trailing NSEC.
-  pub(crate) nsec_only: bool,
 }
 
-fn write_lone_service_nsec(
+/// Encode a standalone RFC 6762 §6.1 instance NSEC response (Additional
+/// section, cache-flush set). Used both as the tight-buffer fallback for
+/// absent-only queries and for the immediate follow-up datagram deferred from
+/// a tight-buffer mixed response.
+pub(super) fn write_lone_service_nsec(
   records: &ServiceRecords,
   out: &mut [u8],
 ) -> Result<(usize, EmittedRecords), EncodeError> {
@@ -1562,9 +1562,9 @@ fn write_lone_service_nsec(
 ///
 /// `nsec_deferred` is `true` only for a mixed cycle (`require_instance_nsec`
 /// and `positives_requested`) where positive answers filled `out` and the
-/// mandatory §6.1 NSEC did not fit in the remaining space; the caller keeps the
-/// response queued in `nsec_only` mode so the required negative answer goes out
-/// in the follow-up datagram.
+/// mandatory §6.1 NSEC did not fit in the remaining space; the caller records
+/// the deferred NSEC and emits it via [`write_lone_service_nsec`] in an
+/// immediate follow-up datagram.
 pub(crate) fn write_announce_filtered<F>(
   records: &ServiceRecords,
   out: &mut [u8],
@@ -1579,11 +1579,11 @@ where
   let mut nsec_checked_not_suppressed = false;
   let absent_only = options.require_instance_nsec && !options.positives_requested;
 
-  // For absent-only cycles or split NSEC-only follow-ups, check §7.1 NSEC
-  // known-answer suppression up front before touching supplementary positive
-  // records: if the querier already holds our fresh matching NSEC, the only
-  // requested answer is known and suppression is independent of `out.len()`.
-  if options.nsec_only || absent_only {
+  // For absent-only / explicit-NSEC cycles, check §7.1 NSEC known-answer
+  // suppression up front before touching supplementary positive records: if
+  // the querier already holds our fresh matching NSEC, the only requested
+  // answer is known and suppression is independent of `out.len()`.
+  if absent_only {
     scratch.clear();
     write_emitted_nsec_identity(records, &mut scratch);
     if hint_matches(ResourceType::Nsec, &scratch) {
@@ -1596,10 +1596,6 @@ where
         MessageBuilder::try_new(out, header)?;
       let n = b.finish()?;
       return Ok((n, EmittedRecords::default(), 1, false));
-    }
-    if options.nsec_only {
-      let (n, emitted) = write_lone_service_nsec(records, out)?;
-      return Ok((n, emitted, 0, false));
     }
     nsec_checked_not_suppressed = true;
   }
@@ -1772,7 +1768,7 @@ where
     Ok((n, emitted, nsec_deferred)) => Ok((n, emitted, kas_suppressed, nsec_deferred)),
     Err(EncodeError::BufferTooSmall(_)) if absent_only => {
       let (n, emitted) = write_lone_service_nsec(records, out)?;
-      Ok((n, emitted, kas_suppressed, false))
+      Ok((n, emitted, 0, false))
     }
     Err(e) => Err(e),
   }
