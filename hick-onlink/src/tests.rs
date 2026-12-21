@@ -4055,9 +4055,9 @@ fn a_directed_broadcast_is_refused_under_unenumerated_snapshot_with_ipv4_prefixe
   );
 }
 
-/// A confirmed-empty interface (`LocalAddrs::Known(&[])`) holds zero addresses
-/// and must NOT take the `Unenumerated` fallback arm, whereas a failed
-/// enumeration (`LocalAddrs::Unenumerated`) still takes it for non-IPv4-prefix
+/// A confirmed-empty interface (`LocalAddrs::known(&[])`) holds zero addresses
+/// and must NOT take the unenumerated fallback arm, whereas a failed
+/// enumeration (`LocalAddrs::unenumerated()`) still takes it for non-IPv4-prefix
 /// residuals such as a link-local IPv6 peer on the proven link.
 #[test]
 fn confirmed_empty_local_addrs_refuses_residual_instead_of_deferring() {
@@ -4069,7 +4069,7 @@ fn confirmed_empty_local_addrs_refuses_residual_instead_of_deferring() {
       ll_src,
       DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
       None,
-      BoundLink::from_parts(BOUND, false, LocalAddrs::Known(&EMPTY), &EMPTY),
+      BoundLink::from_parts(BOUND, false, LocalAddrs::known(&EMPTY), &EMPTY),
       witnessed(BOUND),
     ),
     Verdict::Refuse(Refuse::DestinationNotHeld),
@@ -4081,11 +4081,11 @@ fn confirmed_empty_local_addrs_refuses_residual_instead_of_deferring() {
       ll_src,
       DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
       None,
-      BoundLink::from_parts(BOUND, false, LocalAddrs::Unenumerated, &EMPTY),
+      BoundLink::from_parts(BOUND, false, LocalAddrs::unenumerated(), &EMPTY),
       witnessed(BOUND),
     ),
     Verdict::Admit(Admit::UnenumeratedDestination),
-    "failed enumeration (Unenumerated) still defers the non-IPv4 residual to source_arm"
+    "failed enumeration (unenumerated) still defers the non-IPv4 residual to source_arm"
   );
   // Group arm one still admits regardless of whether local addresses are empty.
   assert_eq!(
@@ -4093,10 +4093,92 @@ fn confirmed_empty_local_addrs_refuses_residual_instead_of_deferring() {
       ll_src,
       DestinationWitness::Witnessed(V6_GROUP),
       None,
-      BoundLink::from_parts(BOUND, false, LocalAddrs::Known(&EMPTY), &EMPTY),
+      BoundLink::from_parts(BOUND, false, LocalAddrs::known(&EMPTY), &EMPTY),
       witnessed(BOUND),
     ),
     Verdict::Admit(Admit::MdnsGroup),
+  );
+}
+
+/// Per-family enumeration status isolates IPv4 and IPv6 independently:
+/// failing IPv6 enumeration never discards IPv4's held address, and failing
+/// IPv4 enumeration never lets an unheld IPv6 destination slip into the
+/// link-local unenumerated fallback.
+#[test]
+fn mixed_family_enumeration_isolates_v4_and_v6_independently() {
+  static V4_ONLY: [(IpAddr, u8); 1] = [(OUR_V4_ADDR, 24u8)];
+  static V6_ONLY: [(IpAddr, u8); 1] = [(OUR_V6_ADDR, 64u8)];
+
+  // Case 1: IPv4 enumerated, IPv6 failed.
+  let v4_ok_v6_failed = BoundLink::from_parts(
+    BOUND,
+    false,
+    LocalAddrs::with_family_status(&V4_ONLY, true, false),
+    &V4_ONLY,
+  );
+  assert_eq!(
+    admits_ingress(
+      on_subnet(),
+      DestinationWitness::Witnessed(OUR_V4_ADDR),
+      None,
+      v4_ok_v6_failed,
+      witnessed(BOUND),
+    ),
+    Verdict::Admit(Admit::HeldDestination),
+    "IPv6 enumeration failure must not discard IPv4's held destination"
+  );
+  assert_eq!(
+    admits_ingress(
+      on_subnet(),
+      DestinationWitness::Witnessed(NEIGHBOUR_V4_DST),
+      None,
+      v4_ok_v6_failed,
+      witnessed(BOUND),
+    ),
+    Verdict::Refuse(Refuse::DestinationNotHeld),
+    "IPv4 is enumerated, so an unheld IPv4 destination stays refused"
+  );
+  assert_eq!(
+    admits_ingress(
+      scoped(LINK_LOCAL, BOUND),
+      DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
+      None,
+      v4_ok_v6_failed,
+      witnessed(BOUND),
+    ),
+    Verdict::Admit(Admit::UnenumeratedDestination),
+    "IPv6 failed enumeration, so its link-local residual defers to source_arm"
+  );
+
+  // Case 2: IPv4 failed, IPv6 enumerated.
+  let v4_failed_v6_ok = BoundLink::from_parts(
+    BOUND,
+    false,
+    LocalAddrs::with_family_status(&V6_ONLY, false, true),
+    &V6_ONLY,
+  );
+  assert_eq!(
+    admits_ingress(
+      scoped(LINK_LOCAL, BOUND),
+      DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
+      None,
+      v4_failed_v6_ok,
+      witnessed(BOUND),
+    ),
+    Verdict::Refuse(Refuse::DestinationNotHeld),
+    "IPv6 IS enumerated, so an IPv4 failure must never let an unheld IPv6 \
+     destination fall into the link-local unenumerated fallback"
+  );
+  assert_eq!(
+    admits_ingress(
+      scoped(LINK_LOCAL, BOUND),
+      DestinationWitness::Witnessed(OUR_V6_ADDR),
+      None,
+      v4_failed_v6_ok,
+      witnessed(BOUND),
+    ),
+    Verdict::Admit(Admit::HeldDestination),
+    "IPv6 held destination stays admitted when IPv4 enumeration failed"
   );
 }
 

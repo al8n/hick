@@ -1468,6 +1468,93 @@ impl Refuse {
   }
 }
 
+/// Enumeration status of a bound interface's local addresses.
+///
+/// Tracks IPv4 and IPv6 enumeration status independently so a lookup error in
+/// one address family never discards confirmed addresses in the other family,
+/// while still separating confirmed-empty enumeration from failed or
+/// unavailable enumeration for RFC 6762 §11.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct LocalAddrs<'a> {
+  addrs: &'a [(IpAddr, u8)],
+  v4_enumerated: bool,
+  v6_enumerated: bool,
+}
+
+impl<'a> LocalAddrs<'a> {
+  /// Both IPv4 and IPv6 addresses were successfully enumerated (possibly empty
+  /// when the interface currently carries no addresses).
+  #[inline]
+  #[must_use]
+  pub const fn known(addrs: &'a [(IpAddr, u8)]) -> Self {
+    Self {
+      addrs,
+      v4_enumerated: true,
+      v6_enumerated: true,
+    }
+  }
+
+  /// Neither address family could be enumerated (e.g. an interrupted OS dump
+  /// or interface index `0`).
+  #[inline]
+  #[must_use]
+  pub const fn unenumerated() -> Self {
+    Self {
+      addrs: &[],
+      v4_enumerated: false,
+      v6_enumerated: false,
+    }
+  }
+
+  /// Construct with explicit per-family enumeration status alongside whatever
+  /// addresses were successfully enumerated.
+  #[inline]
+  #[must_use]
+  pub const fn with_family_status(
+    addrs: &'a [(IpAddr, u8)],
+    v4_enumerated: bool,
+    v6_enumerated: bool,
+  ) -> Self {
+    Self {
+      addrs,
+      v4_enumerated,
+      v6_enumerated,
+    }
+  }
+
+  /// Whether IPv4 addresses on this interface were successfully enumerated.
+  #[inline]
+  #[must_use]
+  pub const fn v4_enumerated(self) -> bool {
+    self.v4_enumerated
+  }
+
+  /// Whether IPv6 addresses on this interface were successfully enumerated.
+  #[inline]
+  #[must_use]
+  pub const fn v6_enumerated(self) -> bool {
+    self.v6_enumerated
+  }
+
+  /// Returns `true` when `dst`'s address family was not enumerated and no
+  /// address of that family is present in the snapshot.
+  #[inline]
+  #[must_use]
+  pub fn is_unenumerated_for(self, dst: IpAddr) -> bool {
+    match dst {
+      IpAddr::V4(_) => !self.v4_enumerated && !self.addrs.iter().any(|(a, _)| a.is_ipv4()),
+      IpAddr::V6(_) => !self.v6_enumerated && !self.addrs.iter().any(|(a, _)| a.is_ipv6()),
+    }
+  }
+
+  /// Borrow the enumerated addresses slice.
+  #[inline]
+  #[must_use]
+  pub const fn as_slice(self) -> &'a [(IpAddr, u8)] {
+    self.addrs
+  }
+}
+
 /// The link an endpoint bound, as the RFC 6762 §11 boundary needs to know it.
 ///
 /// This is the CONFIGURATION half of the boundary and it is the driver's: every
@@ -1518,51 +1605,6 @@ impl Refuse {
 /// established the link. Everything a caller puts in these lists is read as
 /// evidence about the BOUND interface; a caller that adds a prefix which is in
 /// fact on every interface weakens that reading, and no gate here can tell.
-/// Whether the bound interface's local addresses were actually enumerated, or
-/// whether enumeration failed / was unavailable.
-///
-/// Separates "enumeration succeeded and confirmed zero addresses"
-/// ([`Self::Known`] with an empty slice) from "enumeration failed or was
-/// unavailable" ([`Self::Unenumerated`]). RFC 6762 §11's destination check
-/// treats the two differently: an interface confirmed to hold no addresses
-/// holds no unicast destination, whereas an unreadable interface falls back
-/// conservatively on the residual.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum LocalAddrs<'a> {
-  /// Enumeration succeeded (possibly empty when the interface currently carries
-  /// no addresses).
-  Known(&'a [(IpAddr, u8)]),
-  /// Enumeration failed or was unavailable (e.g. an interrupted OS dump or
-  /// interface index `0`).
-  Unenumerated,
-}
-
-impl<'a> LocalAddrs<'a> {
-  /// Returns `true` when enumeration succeeded (even if the slice is empty).
-  #[inline]
-  #[must_use]
-  pub const fn is_known(self) -> bool {
-    matches!(self, Self::Known(_))
-  }
-
-  /// Returns `true` when enumeration failed or was unavailable.
-  #[inline]
-  #[must_use]
-  pub const fn is_unenumerated(self) -> bool {
-    matches!(self, Self::Unenumerated)
-  }
-
-  /// Borrow the enumerated addresses, or an empty slice when unenumerated.
-  #[inline]
-  #[must_use]
-  pub const fn as_slice(self) -> &'a [(IpAddr, u8)] {
-    match self {
-      Self::Known(addrs) => addrs,
-      Self::Unenumerated => &[],
-    }
-  }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct BoundLink<'a> {
   iface: u32,
@@ -1578,9 +1620,9 @@ impl<'a> BoundLink<'a> {
   /// and `local_addrs` are the addresses configured on it (see
   /// `hick-udp`'s `collect_local_subnets`).
   ///
-  /// An empty slice is treated as [`LocalAddrs::Unenumerated`] for backward
+  /// An empty slice is treated as [`LocalAddrs::unenumerated`] for backward
   /// compatibility; callers that can distinguish a confirmed-empty interface
-  /// from an enumeration failure should construct via [`Self::from_parts`].
+  /// or per-family failures should construct via [`Self::from_parts`].
   ///
   /// **This constructor ALIASES the two lists**: the addresses this host holds
   /// are also handed to the source arm as if they were the interface's on-link
@@ -1593,9 +1635,9 @@ impl<'a> BoundLink<'a> {
   #[inline]
   pub const fn new(iface: u32, is_loopback: bool, local_addrs: &'a [(IpAddr, u8)]) -> Self {
     let state = if local_addrs.is_empty() {
-      LocalAddrs::Unenumerated
+      LocalAddrs::unenumerated()
     } else {
-      LocalAddrs::Known(local_addrs)
+      LocalAddrs::known(local_addrs)
     };
     Self {
       iface,
@@ -1608,9 +1650,9 @@ impl<'a> BoundLink<'a> {
   /// The two lists from separate sources: `local_addrs` for the destination
   /// test, `onlink_prefixes` for §11's source comparison.
   ///
-  /// An empty `local_addrs` slice is treated as [`LocalAddrs::Unenumerated`];
-  /// use [`Self::from_parts`] to pass a confirmed-empty snapshot
-  /// (`LocalAddrs::Known(&[])`) distinctly from an enumeration failure.
+  /// An empty `local_addrs` slice is treated as [`LocalAddrs::unenumerated`];
+  /// use [`Self::from_parts`] to pass a confirmed-empty or per-family snapshot
+  /// distinctly from an enumeration failure.
   #[inline]
   pub const fn with_onlink_prefixes(
     iface: u32,
@@ -1619,9 +1661,9 @@ impl<'a> BoundLink<'a> {
     onlink_prefixes: &'a [(IpAddr, u8)],
   ) -> Self {
     let state = if local_addrs.is_empty() {
-      LocalAddrs::Unenumerated
+      LocalAddrs::unenumerated()
     } else {
-      LocalAddrs::Known(local_addrs)
+      LocalAddrs::known(local_addrs)
     };
     Self {
       iface,
@@ -1632,10 +1674,9 @@ impl<'a> BoundLink<'a> {
   }
 
   /// Construct a [`BoundLink`] carrying an explicit [`LocalAddrs`] state
-  /// alongside the interface's on-link prefixes, so "enumeration confirmed no
-  /// local addresses" (`LocalAddrs::Known(&[])`) and "could not enumerate local
-  /// addresses" (`LocalAddrs::Unenumerated`) reach [`admits_ingress`] as
-  /// distinct inputs.
+  /// alongside the interface's on-link prefixes, so confirmed-empty
+  /// enumeration, failed enumeration, and mixed per-family enumeration reach
+  /// [`admits_ingress`] as distinct inputs.
   #[inline]
   pub const fn from_parts(
     iface: u32,
@@ -2245,7 +2286,7 @@ pub fn admits_ingress(
     // means the enumeration succeeded, so a destination missing from it is a
     // real "not ours" until the next refresh. That fails closed for at most
     // `SUBNET_REFRESH_INTERVAL` and heals itself; see this module's header.
-    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated() => {
+    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated_for(dst) => {
       match classify_unheld(dst, link) {
         Refuse::DestinationNotHeld => {
           // Subnet-directed broadcast arithmetic is deliberately absent from

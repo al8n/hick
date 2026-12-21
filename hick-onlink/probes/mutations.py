@@ -243,8 +243,8 @@ PROBES: tuple[Probe, ...] = (
             "residual four review rounds spent subtracting classes from."
         ),
         file=LIB,
-        find="    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated() => {",
-        replace="    DestinationWitness::Witnessed(dst) if !link.local_addrs_state().is_unenumerated() => {",
+        find="    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated_for(dst) => {",
+        replace="    DestinationWitness::Witnessed(dst) if !link.local_addrs_state().is_unenumerated_for(dst) => {",
         caught_by="a_destination_this_interface_does_not_hold_has_no_section_11_arm",
     ),
     Probe(
@@ -482,14 +482,26 @@ PROBES: tuple[Probe, ...] = (
     Probe(
         name="confirmed-empty-snapshot-never-defers-to-unenumerated-arm",
         why=(
-            "An interface confirmed to hold zero addresses (`LocalAddrs::Known(&[])`) "
-            "holds no unicast destination and must not enter the `Unenumerated` "
+            "An interface confirmed to hold zero addresses (`LocalAddrs::known(&[])`) "
+            "holds no unicast destination and must not enter the unenumerated "
             "fallback arm reserved for failed enumerations."
         ),
         file=LIB,
-        find="    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated() => {",
+        find="    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated_for(dst) => {",
         replace="    DestinationWitness::Witnessed(dst) if link.local_addrs().is_empty() => {",
         caught_by="confirmed_empty_local_addrs_refuses_residual_instead_of_deferring",
+    ),
+    Probe(
+        name="per-family-unenumerated-does-not-leak-across-families",
+        why=(
+            "A failed enumeration in one address family (e.g. IPv4 EINTR) must "
+            "not mark the other family (IPv6) unenumerated, or an unheld IPv6 "
+            "destination slips into the link-local fallback."
+        ),
+        file=LIB,
+        find="    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated_for(dst) => {",
+        replace="    DestinationWitness::Witnessed(dst) if !link.local_addrs_state().v4_enumerated() || !link.local_addrs_state().v6_enumerated() => {",
+        caught_by="mixed_family_enumeration_isolates_v4_and_v6_independently",
     ),
     Probe(
         name="residual-refusal-counts-only-its-own-arm",

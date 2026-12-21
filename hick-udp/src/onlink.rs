@@ -122,46 +122,166 @@ pub(crate) fn resolve_local_subnets(
   }
 }
 
-/// Enumerate `iface_index`'s configured subnets together with whether
-/// enumeration succeeded (`true` = confirmed addresses, possibly empty;
-/// `false` = enumeration failed or `iface_index == 0`, so [`LocalAddrs::Unenumerated`]).
+/// Per-family outcome of one interface subnet enumeration.
 ///
-/// Logs a warning when a non-zero interface lookup fails so transient `EINTR`
-/// or OS errors are never silently collapsed into absence.
-pub fn collect_local_subnets_checked(iface_index: u32) -> (Vec<(IpAddr, u8)>, bool) {
-  match try_collect_local_subnets(iface_index) {
-    Ok(addrs) => (addrs, true),
-    Err(_e) => {
+/// Tracks IPv4 and IPv6 independently so an enumeration failure in one family
+/// (such as transient `EINTR`) never discards confirmed addresses in the other
+/// family when feeding [`admits_ingress`].
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct FamilyEnumeration {
+  v4: bool,
+  v6: bool,
+}
+
+impl FamilyEnumeration {
+  /// Build a per-family enumeration status.
+  #[inline]
+  #[must_use]
+  pub const fn new(v4: bool, v6: bool) -> Self {
+    Self { v4, v6 }
+  }
+
+  /// Build a uniform status where both families succeeded (`true`) or both
+  /// failed (`false`).
+  #[inline]
+  #[must_use]
+  pub const fn both(enumerated: bool) -> Self {
+    Self {
+      v4: enumerated,
+      v6: enumerated,
+    }
+  }
+
+  /// Whether IPv4 addresses on the interface were successfully enumerated.
+  #[inline]
+  #[must_use]
+  pub const fn v4(self) -> bool {
+    self.v4
+  }
+
+  /// Whether IPv6 addresses on the interface were successfully enumerated.
+  #[inline]
+  #[must_use]
+  pub const fn v6(self) -> bool {
+    self.v6
+  }
+}
+
+/// Enumerate `iface_index`'s configured subnets together with per-family
+/// enumeration status (`FamilyEnumeration`), reading IPv4 and IPv6
+/// independently so a failure in one family never discards confirmed ingress
+/// evidence for the other family.
+///
+/// Logs a warning when a non-zero interface or family lookup fails so
+/// transient `EINTR` or OS errors are never silently collapsed into absence.
+pub fn collect_local_subnets_checked(iface_index: u32) -> (Vec<(IpAddr, u8)>, FamilyEnumeration) {
+  #[cfg(feature = "test-support")]
+  if let Some(forced) = forced_family_enumeration(iface_index) {
+    return resolve_family_subnets(iface_index, forced);
+  }
+  if iface_index == 0 {
+    return (Vec::new(), FamilyEnumeration::both(false));
+  }
+  let observed = lookup_interface(iface_index, |iface| {
+    let v4 = iface.ipv4_addrs().map(|addrs| {
+      addrs
+        .iter()
+        .map(|n| (IpAddr::V4(n.addr()), n.prefix_len()))
+        .collect::<Vec<_>>()
+    });
+    let v6 = iface.ipv6_addrs().map(|addrs| {
+      addrs
+        .iter()
+        .map(|n| (IpAddr::V6(n.addr()), n.prefix_len()))
+        .collect::<Vec<_>>()
+    });
+    Ok(Some((v4, v6)))
+  });
+  resolve_family_subnets(iface_index, observed)
+}
+
+/// Pure resolver mapping an interface lookup carrying independent IPv4 and
+/// IPv6 address results into the combined subnet list and per-family status.
+pub(crate) fn resolve_family_subnets(
+  iface_index: u32,
+  observed: InterfaceLookup<(io::Result<Vec<(IpAddr, u8)>>, io::Result<Vec<(IpAddr, u8)>>)>,
+) -> (Vec<(IpAddr, u8)>, FamilyEnumeration) {
+  match observed {
+    InterfaceLookup::Found((v4_res, v6_res)) => {
+      let mut out = Vec::new();
+      let v4_ok = match v4_res {
+        Ok(addrs) => {
+          out.extend(addrs);
+          true
+        }
+        Err(_e) => {
+          hick_trace::warn!(
+            interface_index = iface_index,
+            family = "IPv4",
+            error = %_e,
+            error_kind = ?_e.kind(),
+            "failed to enumerate IPv4 subnets for RFC 6762 §11 snapshot; \
+             marking IPv4 unenumerated while preserving IPv6"
+          );
+          false
+        }
+      };
+      let v6_ok = match v6_res {
+        Ok(addrs) => {
+          out.extend(addrs);
+          true
+        }
+        Err(_e) => {
+          hick_trace::warn!(
+            interface_index = iface_index,
+            family = "IPv6",
+            error = %_e,
+            error_kind = ?_e.kind(),
+            "failed to enumerate IPv6 subnets for RFC 6762 §11 snapshot; \
+             marking IPv6 unenumerated while preserving IPv4"
+          );
+          false
+        }
+      };
+      (out, FamilyEnumeration::new(v4_ok, v6_ok))
+    }
+    InterfaceLookup::Addressless => (Vec::new(), FamilyEnumeration::both(true)),
+    InterfaceLookup::NoSuchInterface => {
+      if iface_index != 0 {
+        hick_trace::warn!(
+          interface_index = iface_index,
+          "interface index not found when refreshing RFC 6762 §11 snapshot; \
+           marking both families unenumerated"
+        );
+      }
+      (Vec::new(), FamilyEnumeration::both(false))
+    }
+    InterfaceLookup::LookupFailed(_e) => {
       if iface_index != 0 {
         hick_trace::warn!(
           interface_index = iface_index,
           error = %_e,
           error_kind = ?_e.kind(),
-          "failed to enumerate local subnets for RFC 6762 §11 snapshot; \
-           marking interface addresses as unenumerated"
+          "failed to enumerate interface for RFC 6762 §11 snapshot; \
+           marking both families unenumerated"
         );
       }
-      (Vec::new(), false)
+      (Vec::new(), FamilyEnumeration::both(false))
     }
   }
 }
 
 /// Build a [`BoundLink`] from a driver's `(local_subnets, enumerated)`
-/// snapshot pair so a confirmed-empty interface (`LocalAddrs::Known(&[])`) and
-/// a failed enumeration (`LocalAddrs::Unenumerated`) reach [`admits_ingress`]
-/// as distinct inputs.
+/// snapshot pair so confirmed-empty, failed, and mixed per-family enumerations
+/// reach [`admits_ingress`] as distinct inputs.
 #[inline]
 pub const fn bound_link_from_snapshot<'a>(
   iface: u32,
   is_loopback: bool,
   local_subnets: &'a [(IpAddr, u8)],
-  enumerated: bool,
+  enumerated: FamilyEnumeration,
 ) -> BoundLink<'a> {
-  let local_addrs = if !local_subnets.is_empty() || enumerated {
-    LocalAddrs::Known(local_subnets)
-  } else {
-    LocalAddrs::Unenumerated
-  };
+  let local_addrs = LocalAddrs::with_family_status(local_subnets, enumerated.v4(), enumerated.v6());
   BoundLink::from_parts(iface, is_loopback, local_addrs, local_subnets)
 }
 
@@ -236,18 +356,18 @@ fn refresh_subnets_if_stale_at(
   refresh_at_inner(iface_index, subnets, refreshed_at, now)
 }
 
-/// Re-read `iface_index`'s prefixes and enumeration-success flag if
+/// Re-read `iface_index`'s prefixes and per-family enumeration status if
 /// `refreshed_at` has aged past [`SUBNET_REFRESH_INTERVAL`]. Returns whether a
 /// read happened.
 ///
 /// Updates both `subnets` and `enumerated` together via
-/// [`collect_local_subnets_checked`] so a confirmed-empty interface
-/// (`enumerated = true`) and a failed enumeration (`enumerated = false`) reach
-/// [`admits_ingress`] as distinct inputs via [`bound_link_from_snapshot`].
+/// [`collect_local_subnets_checked`] so confirmed-empty, failed, and mixed
+/// per-family enumerations reach [`admits_ingress`] as distinct inputs via
+/// [`bound_link_from_snapshot`].
 pub fn refresh_subnet_snapshot_if_stale(
   iface_index: u32,
   subnets: &mut Vec<(IpAddr, u8)>,
-  enumerated: &mut bool,
+  enumerated: &mut FamilyEnumeration,
   refreshed_at: &mut Instant,
 ) -> bool {
   refresh_subnet_snapshot_at_inner(
@@ -264,7 +384,7 @@ pub fn refresh_subnet_snapshot_if_stale(
 pub fn refresh_subnet_snapshot_if_stale_at(
   iface_index: u32,
   subnets: &mut Vec<(IpAddr, u8)>,
-  enumerated: &mut bool,
+  enumerated: &mut FamilyEnumeration,
   refreshed_at: &mut Instant,
   now: Instant,
 ) -> bool {
@@ -274,16 +394,16 @@ pub fn refresh_subnet_snapshot_if_stale_at(
 fn refresh_subnet_snapshot_at_inner(
   iface_index: u32,
   subnets: &mut Vec<(IpAddr, u8)>,
-  enumerated: &mut bool,
+  enumerated: &mut FamilyEnumeration,
   refreshed_at: &mut Instant,
   now: Instant,
 ) -> bool {
   if now.saturating_duration_since(*refreshed_at) < SUBNET_REFRESH_INTERVAL {
     return false;
   }
-  let (next, ok) = collect_local_subnets_checked(iface_index);
+  let (next, status) = collect_local_subnets_checked(iface_index);
   *subnets = next;
-  *enumerated = ok;
+  *enumerated = status;
   *refreshed_at = now;
   true
 }
@@ -294,7 +414,7 @@ fn refresh_at_inner(
   refreshed_at: &mut Instant,
   now: Instant,
 ) -> bool {
-  let mut enumerated = false;
+  let mut enumerated = FamilyEnumeration::both(false);
   refresh_subnet_snapshot_at_inner(iface_index, subnets, &mut enumerated, refreshed_at, now)
 }
 
@@ -370,14 +490,18 @@ mod tests;
 
 #[cfg(feature = "test-support")]
 mod forced {
-  use super::{ErrorKind, IpAddr, io};
+  use super::{ErrorKind, InterfaceLookup, IpAddr, io};
   use std::cell::RefCell;
 
-  /// The forced answer: either a list of prefixes for `iface_index` or a
-  /// simulated enumeration error kind (e.g. `ErrorKind::Interrupted`).
+  /// The forced answer: full-interface subnets, whole-interface error, or
+  /// independent per-family outcomes (for testing mixed-family failures).
   enum ForcedAnswer {
     Subnets(Vec<(IpAddr, u8)>),
     Error(ErrorKind),
+    PerFamily {
+      v4: Result<Vec<(IpAddr, u8)>, ErrorKind>,
+      v6: Result<Vec<(IpAddr, u8)>, ErrorKind>,
+    },
   }
 
   /// The forced answer: which interface it applies to, and its outcome.
@@ -401,11 +525,11 @@ mod forced {
     LAST.with(|l| l.set(None));
   }
 
-  /// Make [`try_collect_local_subnets`] on this thread return `Err(kind)` for
-  /// `iface_index`, so tests can drive genuine enumeration failures (e.g.
-  /// `ErrorKind::Interrupted`) through the real refresh and §11 gate path.
+  /// Make [`try_collect_local_subnets`] / [`collect_local_subnets_checked`] on
+  /// this thread return a whole-interface error `Err(kind)` for `iface_index`.
   ///
   /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
+  /// [`collect_local_subnets_checked`]: super::collect_local_subnets_checked
   pub fn force_enumeration_error_for_test(forced: Option<(u32, ErrorKind)>) {
     FORCED.with(|f| {
       *f.borrow_mut() = forced.map(|(idx, kind)| (idx, ForcedAnswer::Error(kind)));
@@ -413,11 +537,30 @@ mod forced {
     LAST.with(|l| l.set(None));
   }
 
+  /// Make [`collect_local_subnets_checked`] / [`try_collect_local_subnets`] on
+  /// this thread return independent per-family results for `iface_index`.
+  ///
+  /// [`collect_local_subnets_checked`]: super::collect_local_subnets_checked
+  /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
+  pub fn force_family_enumeration_for_test(
+    forced: Option<(
+      u32,
+      Result<Vec<(IpAddr, u8)>, ErrorKind>,
+      Result<Vec<(IpAddr, u8)>, ErrorKind>,
+    )>,
+  ) {
+    FORCED.with(|f| {
+      *f.borrow_mut() = forced.map(|(idx, v4, v6)| (idx, ForcedAnswer::PerFamily { v4, v6 }));
+    });
+    LAST.with(|l| l.set(None));
+  }
+
   /// The interface index most recently passed to [`try_collect_local_subnets`]
-  /// on this thread, or `None` if it has not been called since the last forced
-  /// setup.
+  /// or [`collect_local_subnets_checked`] on this thread, or `None` if it has
+  /// not been called since the last forced setup.
   ///
   /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
+  /// [`collect_local_subnets_checked`]: super::collect_local_subnets_checked
   pub fn last_enumerated_interface_for_test() -> Option<u32> {
     LAST.with(std::cell::Cell::get)
   }
@@ -430,12 +573,60 @@ mod forced {
           match answer {
             ForcedAnswer::Subnets(subnets) => Ok(subnets.clone()),
             ForcedAnswer::Error(kind) => Err(io::Error::new(*kind, "forced enumeration failure")),
+            ForcedAnswer::PerFamily { v4, v6 } => {
+              let mut out = v4
+                .as_ref()
+                .map_err(|k| io::Error::new(*k, "forced IPv4 enumeration failure"))?
+                .clone();
+              out.extend(
+                v6.as_ref()
+                  .map_err(|k| io::Error::new(*k, "forced IPv6 enumeration failure"))?
+                  .iter()
+                  .copied(),
+              );
+              Ok(out)
+            }
           }
         } else {
-          // A different interface genuinely has different addresses. Answering
-          // the caller's own snapshot here is what would hide a refresh aimed at
-          // the wrong one.
           Ok(Vec::new())
+        }
+      })
+    })
+  }
+
+  pub(super) fn forced_family_enumeration(
+    iface_index: u32,
+  ) -> Option<InterfaceLookup<(io::Result<Vec<(IpAddr, u8)>>, io::Result<Vec<(IpAddr, u8)>>)>> {
+    LAST.with(|l| l.set(Some(iface_index)));
+    FORCED.with(|f| {
+      f.borrow().as_ref().map(|(want, answer)| {
+        if *want == iface_index {
+          match answer {
+            ForcedAnswer::Subnets(subnets) => {
+              let v4 = subnets
+                .iter()
+                .copied()
+                .filter(|(a, _)| a.is_ipv4())
+                .collect();
+              let v6 = subnets
+                .iter()
+                .copied()
+                .filter(|(a, _)| a.is_ipv6())
+                .collect();
+              InterfaceLookup::Found((Ok(v4), Ok(v6)))
+            }
+            ForcedAnswer::Error(kind) => {
+              InterfaceLookup::LookupFailed(io::Error::new(*kind, "forced enumeration failure"))
+            }
+            ForcedAnswer::PerFamily { v4, v6 } => InterfaceLookup::Found((
+              v4.clone()
+                .map_err(|k| io::Error::new(k, "forced IPv4 enumeration failure")),
+              v6.clone()
+                .map_err(|k| io::Error::new(k, "forced IPv6 enumeration failure")),
+            )),
+          }
+        } else {
+          InterfaceLookup::Found((Ok(Vec::new()), Ok(Vec::new())))
         }
       })
     })
@@ -443,8 +634,9 @@ mod forced {
 }
 
 #[cfg(feature = "test-support")]
-use forced::forced_enumeration;
-#[cfg(feature = "test-support")]
 pub use forced::{
-  force_enumeration_error_for_test, force_enumeration_for_test, last_enumerated_interface_for_test,
+  force_enumeration_error_for_test, force_enumeration_for_test, force_family_enumeration_for_test,
+  last_enumerated_interface_for_test,
 };
+#[cfg(feature = "test-support")]
+use forced::{forced_enumeration, forced_family_enumeration};

@@ -263,9 +263,9 @@ pub(crate) struct State {
   /// other NIC's prefix can widen the gate; empty when enumeration failed, which
   /// the arm reads as no on-link evidence and so REFUSES a global source.
   pub(crate) local_subnets: Vec<(IpAddr, u8)>,
-  /// Whether [`Self::local_subnets`] came from a successful enumeration
-  /// (`true`, including confirmed-empty) or an enumeration failure (`false`).
-  pub(crate) local_subnets_known: bool,
+  /// Per-family enumeration status for [`Self::local_subnets`], keeping IPv4
+  /// and IPv6 independent when one family's lookup fails.
+  pub(crate) local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// Max datagram size; used to size the scratch buffer for the encode/send
   /// path. Sourced from [`crate::ServerOptions::max_payload_size`].
   pub(crate) max_payload: usize,
@@ -323,7 +323,7 @@ impl State {
       bound_is_loopback: false,
       subnets_refreshed_at: StdInstant::now(),
       local_subnets: Vec::new(),
-      local_subnets_known: false,
+      local_subnets_known: hick_udp::onlink::FamilyEnumeration::both(false),
       max_payload,
       max_recv,
       #[cfg(feature = "stats")]

@@ -7,9 +7,10 @@ use std::io::{self, ErrorKind};
 use crate::multicast::InterfaceLookup;
 
 use super::{
-  Admit, DestinationWitness, IfaceWitness, LocalAddrs, Refuse, Verdict, admits_ingress,
-  bound_link_from_snapshot, collect_local_subnets, is_loopback_interface, reports_rx_interface,
-  resolve_is_loopback, resolve_local_subnets, try_collect_local_subnets, try_is_loopback_interface,
+  Admit, DestinationWitness, FamilyEnumeration, IfaceWitness, LocalAddrs, Refuse, Verdict,
+  admits_ingress, bound_link_from_snapshot, collect_local_subnets, is_loopback_interface,
+  reports_rx_interface, resolve_family_subnets, resolve_is_loopback, resolve_local_subnets,
+  try_collect_local_subnets, try_is_loopback_interface,
 };
 
 /// `ip` as a port-5353 peer. IPv6 peers built this way carry scope id `0`, the
@@ -138,8 +139,8 @@ fn bound_link_from_snapshot_distinguishes_confirmed_empty_from_unenumerated() {
   ));
   let dst = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
 
-  let confirmed_empty = bound_link_from_snapshot(3, false, &[], true);
-  assert_eq!(confirmed_empty.local_addrs_state(), LocalAddrs::Known(&[]));
+  let confirmed_empty = bound_link_from_snapshot(3, false, &[], FamilyEnumeration::both(true));
+  assert_eq!(confirmed_empty.local_addrs_state(), LocalAddrs::known(&[]));
   assert_eq!(
     admits_ingress(
       src,
@@ -151,8 +152,8 @@ fn bound_link_from_snapshot_distinguishes_confirmed_empty_from_unenumerated() {
     Verdict::Refuse(Refuse::DestinationNotHeld)
   );
 
-  let unenumerated = bound_link_from_snapshot(3, false, &[], false);
-  assert_eq!(unenumerated.local_addrs_state(), LocalAddrs::Unenumerated);
+  let unenumerated = bound_link_from_snapshot(3, false, &[], FamilyEnumeration::both(false));
+  assert_eq!(unenumerated.local_addrs_state(), LocalAddrs::unenumerated());
   assert_eq!(
     admits_ingress(
       src,
@@ -165,6 +166,77 @@ fn bound_link_from_snapshot_distinguishes_confirmed_empty_from_unenumerated() {
   );
 }
 
+#[test]
+fn resolve_family_subnets_preserves_each_family_independently() {
+  let Some(iface) = NonZeroU32::new(3) else {
+    return;
+  };
+  let our_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+  let peer_v4 = peer(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)));
+  let our_v6 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+  let other_v6 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+  let peer_v6 = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 3),
+    5353,
+    0,
+    3,
+  ));
+
+  // IPv4 succeeded while IPv6 returned Interrupted: IPv4 unicast reply stays admitted.
+  let (subnets, status) = resolve_family_subnets(
+    3,
+    InterfaceLookup::Found((
+      Ok(vec![(our_v4, 24)]),
+      Err(io::Error::new(ErrorKind::Interrupted, "EINTR")),
+    )),
+  );
+  assert_eq!(subnets, vec![(our_v4, 24)]);
+  assert_eq!(status, FamilyEnumeration::new(true, false));
+  let link = bound_link_from_snapshot(3, false, &subnets, status);
+  assert_eq!(
+    admits_ingress(
+      peer_v4,
+      DestinationWitness::Witnessed(our_v4),
+      None,
+      link,
+      IfaceWitness::Witnessed(iface),
+    ),
+    Verdict::Admit(Admit::HeldDestination)
+  );
+
+  // IPv4 returned Interrupted while IPv6 succeeded: unheld IPv6 stays refused.
+  let (subnets, status) = resolve_family_subnets(
+    3,
+    InterfaceLookup::Found((
+      Err(io::Error::new(ErrorKind::Interrupted, "EINTR")),
+      Ok(vec![(our_v6, 64)]),
+    )),
+  );
+  assert_eq!(subnets, vec![(our_v6, 64)]);
+  assert_eq!(status, FamilyEnumeration::new(false, true));
+  let link = bound_link_from_snapshot(3, false, &subnets, status);
+  assert_eq!(
+    admits_ingress(
+      peer_v6,
+      DestinationWitness::Witnessed(other_v6),
+      None,
+      link,
+      IfaceWitness::Witnessed(iface),
+    ),
+    Verdict::Refuse(Refuse::DestinationNotHeld)
+  );
+  assert_eq!(
+    admits_ingress(
+      peer_v6,
+      DestinationWitness::Witnessed(our_v6),
+      None,
+      link,
+      IfaceWitness::Witnessed(iface),
+    ),
+    Verdict::Admit(Admit::HeldDestination)
+  );
+}
+
 #[cfg(feature = "test-support")]
 #[test]
 fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
@@ -172,12 +244,13 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
 
   let now = Instant::now();
   let mut subnets = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 24)];
-  let mut known = true;
+  let mut known = FamilyEnumeration::both(true);
   let mut refreshed_at = now;
 
-  // Forced confirmed-empty enumeration keeps `known == true`.
+  // Forced confirmed-empty enumeration keeps both families enumerated.
   super::force_enumeration_for_test(Some((3, Vec::new())));
   let Some(later) = now.checked_add(Duration::from_secs(2)) else {
+    super::force_enumeration_for_test(None);
     return;
   };
   assert!(super::refresh_subnet_snapshot_if_stale_at(
@@ -188,11 +261,32 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
     later,
   ));
   assert!(subnets.is_empty());
-  assert!(known);
+  assert_eq!(known, FamilyEnumeration::both(true));
 
-  // Forced EINTR lookup failure flips `known` to `false` (Unenumerated).
+  // Forced mixed-family failure preserves IPv4 while marking IPv6 unenumerated.
+  let v4_entry = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 24);
+  super::force_family_enumeration_for_test(Some((
+    3,
+    Ok(vec![v4_entry]),
+    Err(ErrorKind::Interrupted),
+  )));
+  let Some(mixed_t) = later.checked_add(Duration::from_secs(2)) else {
+    super::force_enumeration_for_test(None);
+    return;
+  };
+  assert!(super::refresh_subnet_snapshot_if_stale_at(
+    3,
+    &mut subnets,
+    &mut known,
+    &mut refreshed_at,
+    mixed_t,
+  ));
+  assert_eq!(subnets, vec![v4_entry]);
+  assert_eq!(known, FamilyEnumeration::new(true, false));
+
+  // Forced whole-interface EINTR flips both families unenumerated.
   super::force_enumeration_error_for_test(Some((3, ErrorKind::Interrupted)));
-  let Some(even_later) = later.checked_add(Duration::from_secs(2)) else {
+  let Some(even_later) = mixed_t.checked_add(Duration::from_secs(2)) else {
     super::force_enumeration_for_test(None);
     return;
   };
@@ -204,7 +298,7 @@ fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
     even_later,
   ));
   assert!(subnets.is_empty());
-  assert!(!known);
+  assert_eq!(known, FamilyEnumeration::both(false));
 
   super::force_enumeration_for_test(None);
 }
@@ -224,7 +318,7 @@ fn admits_ingress_witness_and_delivery_contract_is_falsifiable() {
   let off_link_src = peer(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)));
   let foreign_group = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 252));
   let subnets = [(our_ip, 24u8)];
-  let link = bound_link_from_snapshot(3, false, &subnets, true);
+  let link = bound_link_from_snapshot(3, false, &subnets, FamilyEnumeration::both(true));
   let on_bound_if = IfaceWitness::Witnessed(bound);
 
   // 1. Witnessed destination: mDNS group admitted regardless of source; held

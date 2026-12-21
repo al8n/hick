@@ -167,9 +167,9 @@ pub struct Mdns {
   /// to the bound interface only, so an unrelated NIC's subnet cannot widen the
   /// trust boundary.
   pub(crate) local_subnets: Vec<(IpAddr, u8)>,
-  /// Whether [`Self::local_subnets`] came from a successful enumeration
-  /// (`true`, including confirmed-empty) or an enumeration failure (`false`).
-  pub(crate) local_subnets_known: bool,
+  /// Per-family enumeration status for [`Self::local_subnets`], keeping IPv4
+  /// and IPv6 independent when one family's lookup fails.
+  pub(crate) local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// The interface both sockets are scoped to, and the link every inbound
   /// datagram is measured against.
   pub(crate) bound_interface: u32,

@@ -289,10 +289,9 @@ struct DriverState<N: Net> {
   /// and so REFUSES a global source — see
   /// [`hick_udp::onlink::collect_local_subnets`].
   local_subnets: Vec<(IpAddr, u8)>,
-  /// Whether `local_subnets` reflects a successful OS enumeration (`true`,
-  /// including a confirmed-empty interface) or an enumeration failure (`false`,
-  /// feeding [`hick_udp::onlink::LocalAddrs::Unenumerated`] to §11).
-  local_subnets_known: bool,
+  /// Per-family enumeration status for `local_subnets`, keeping IPv4 and IPv6
+  /// independent when one family's lookup fails.
+  local_subnets_known: hick_udp::onlink::FamilyEnumeration,
   /// The interface index this endpoint is bound to, and the link every inbound
   /// datagram is measured against: both mDNS sockets are wildcard bound, so on a
   /// multi-homed host every NIC's port-5353 traffic reaches them and only this
