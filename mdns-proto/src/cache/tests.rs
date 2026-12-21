@@ -1891,3 +1891,89 @@ fn zero_capacity_cache_try_insert_skips_rdata_conversion() {
     Ok(None)
   );
 }
+
+/// Regression for #101: caller-supplied `Name`s with or without the optional
+/// trailing root dot (or differing ASCII case) must resolve identically across
+/// every `Cache` API (`contains`, `count_matching`, `try_insert` dedup,
+/// TTL=0 goodbye, cache-flush clamp, and wire-decoded `from_wire_labels`).
+#[test]
+fn cache_apis_treat_trailing_dot_and_bare_names_identically() {
+  let mut c: Cache<Instant, slab::Slab<CacheEntry<Instant>>> = Cache::new();
+  let now = Instant::now();
+  let ttl = Duration::from_secs(120);
+
+  let dotted = Name::try_from_str("printer.local.").unwrap();
+  let bare = Name::try_from_str("printer.local").unwrap();
+  let mixed = Name::try_from_str("PRINTER.LOCAL").unwrap();
+  let from_wire = Name::from_wire_labels::<core::convert::Infallible, _>([
+    Ok(b"Printer".as_slice()),
+    Ok(b"local".as_slice()),
+  ])
+  .unwrap();
+
+  // Insert via wire-decoded name (the path `Endpoint::handle` takes).
+  c.try_insert(
+    from_wire.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 168, 1, 10],
+    ttl,
+    now,
+    false,
+  )
+  .unwrap();
+
+  // All spellings hit `contains` and `count_matching`.
+  for q in [&dotted, &bare, &mixed, &from_wire] {
+    assert!(
+      c.contains(q, ResourceType::A, ResourceClass::In),
+      "cache must contain entry for spelling {q:?}"
+    );
+    assert_eq!(c.count_matching(q, ResourceType::A, ResourceClass::In), 1);
+  }
+
+  // Inserting the same record via bare spelling deduplicates in place.
+  c.try_insert(
+    bare.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 168, 1, 10],
+    ttl,
+    now,
+    false,
+  )
+  .unwrap();
+  assert_eq!(c.len(), 1);
+  assert_eq!(c.count_matching(&dotted, ResourceType::A, ResourceClass::In), 1);
+
+  // Cache-flush via mixed-case bare spelling clamps the existing sibling after grace.
+  let after_grace = now.checked_add(Duration::from_secs(2)).unwrap();
+  c.try_insert(
+    mixed.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 168, 1, 20],
+    ttl,
+    after_grace,
+    true,
+  )
+  .unwrap();
+  c.sweep_expired(after_grace.checked_add(Duration::from_secs(2)).unwrap());
+  assert_eq!(c.count_matching(&bare, ResourceType::A, ResourceClass::In), 1);
+
+  // TTL=0 goodbye via bare spelling clamps the surviving record to 1s.
+  let t_gb = after_grace.checked_add(Duration::from_secs(3)).unwrap();
+  c.try_insert(
+    bare.clone(),
+    ResourceType::A,
+    ResourceClass::In,
+    std::vec![192, 168, 1, 20],
+    Duration::ZERO,
+    t_gb,
+    false,
+  )
+  .unwrap();
+  c.sweep_expired(t_gb.checked_add(Duration::from_secs(2)).unwrap());
+  assert!(!c.contains(&dotted, ResourceType::A, ResourceClass::In));
+  assert!(!c.contains(&bare, ResourceType::A, ResourceClass::In));
+}
