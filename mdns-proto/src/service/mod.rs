@@ -1582,7 +1582,7 @@ where
     latest
   }
 
-  pub(super) fn note_rescue_activity(&mut self, times: [Option<I>; 2]) {
+  fn note_rescue_activity(&mut self, times: [Option<I>; 2]) {
     let [t4, t6] = times;
     withdraw::max_instant_opt(&mut self.last_rescue_activity, t4);
     withdraw::max_instant_opt(&mut self.last_rescue_activity, t6);
@@ -1653,7 +1653,7 @@ where
 
   /// Evaluate per-RRset, per-family §6 spacing for every bucket in `rescue` at
   /// `at`, returning `(any_ready_at, earliest_blocked_floor, latest_blocked_floor)`.
-  pub(super) fn rescue_schedule_bounds(
+  fn rescue_schedule_bounds(
     &self,
     rescue: &PendingRescue<I>,
     at: I,
@@ -1756,7 +1756,7 @@ where
 
   /// Whether at least one pending RRset in `rescue` is ready at `at` on a
   /// transport `f` allowed by `allow_family`.
-  pub(super) fn rescue_has_ready_on(&self, rescue: &PendingRescue<I>, at: I, allow_family: [bool; 2]) -> bool {
+  fn rescue_has_ready_on(&self, rescue: &PendingRescue<I>, at: I, allow_family: [bool; 2]) -> bool {
     let [allow_v4, allow_v6] = allow_family;
     let [ref p4, ref p6] = rescue.per_family;
     let check = |need: &RescueRecords, family: crate::transmit::Family| {
@@ -1874,7 +1874,7 @@ where
 
   /// Evaluate per-RRset, per-family 250 ms probe-defense spacing across
   /// `defense`, returning `(any_ready_at, earliest_blocked_floor)`.
-  pub(super) fn probe_defense_schedule_bounds(
+  fn probe_defense_schedule_bounds(
     &self,
     defense: &PendingProbeDefense<I>,
     at: I,
