@@ -345,7 +345,7 @@ impl<'a> ProbeProposal<'a> {
 /// [`Self::origin`] carries the same distinction [`ProbeConflict`] does, and
 /// for the same reason: §9 defines a conflict over a response, so only an
 /// [`ConflictOrigin::AuthoritativeResponse`] may drive the terminal
-/// [`ServiceUpdate::HostConflict`] that callers act on. Dropping it here would
+/// `ServiceUpdate::HostConflict` that callers act on. Dropping it here would
 /// have let any peer's ordinary probe for a shared host name retire every
 /// service using it.
 #[derive(Debug, Copy, Clone)]
@@ -434,7 +434,7 @@ pub enum ServiceEvent<'a> {
   ProbeProposal(ProbeProposal<'a>),
   /// While probing, another peer responded authoritatively for our **host** name
   /// (A/AAAA owner). The service will NOT auto-rename — the caller must
-  /// intervene. See [`ServiceUpdate::HostConflict`].
+  /// intervene. See `ServiceUpdate::HostConflict`.
   HostConflict(HostConflict<'a>),
   /// A known-answer hint from an incoming query — caller may use it for
   /// KAS-style suppression of outgoing answers.
@@ -514,7 +514,7 @@ impl<'a> ToQuery<'a> {
 /// # There is no `ToService`
 ///
 /// A [`ServiceEvent`] is never handed to a caller. `Endpoint` owns every
-/// [`Service`](crate::Service) and applies each routed event inside its own
+/// `Service` and applies each routed event inside its own
 /// routing borrow, at the instant the datagram was received, exactly as it
 /// already applied a query answer inside one.
 ///

@@ -61,7 +61,8 @@
 //! together: a genuine kernel stamp belonging to some *other* receive is weighed
 //! at full strength against whatever body it arrives beside. [`RxDatagram`] is
 //! that pair — family, body and stamp in one value that cannot be taken apart —
-//! and [`SelfSendTracker::claim`] accepts nothing else. [`recv_datagram`] mints
+//! and [`SelfSendTracker::claim`] accepts nothing else. On Unix,
+//! `recv_datagram` mints
 //! one by performing the receive itself, so on the paths that can use it no
 //! caller chooses a length or a time at all.
 
@@ -78,11 +79,11 @@ use std::{
 };
 
 use crate::{Family, RX_TIMESTAMP_GRAIN};
-// `recv_datagram` is the only code here that names the type, and it performs the
-// receive itself — a `recvmsg` this crate only has on Unix. Windows drivers do
-// their own receive and mint through `RxDatagram::without_stamp`, so an
-// unconditional import would be dead there.
-#[cfg(unix)]
+// `recv_datagram` is the only code here that names the type, and it performs
+// the receive itself — a `recvmsg` this crate only has on Unix. Keep the import
+// visible under `cfg(doc)` too so cross-platform `RecvMeta` intra-doc links
+// resolve on Windows without adding redundant explicit paths on Unix.
+#[cfg(any(unix, doc))]
 use crate::RecvMeta;
 
 /// How long a recorded send stays eligible to match an inbound loopback,
@@ -290,11 +291,11 @@ pub const WALL_STEP_TOLERANCE: Duration = Duration::from_millis(50);
 ///
 /// The second question — did a KERNEL write this stamp? — is untouched, and it
 /// stays an obligation because nothing here can discharge it. Where this crate
-/// performs the receive itself ([`recv_datagram`]) origin is a property of the
-/// call, and there is nothing left for a caller to get wrong on those paths at
-/// all. Where a driver performs its own, [`RxDatagram::from_recv_parts`] parses
-/// the caller's control buffer and **cannot tell a buffer a kernel filled from a
-/// buffer a caller encoded**.
+/// performs the receive itself (Unix `recv_datagram`) origin is a property of
+/// the call, and there is nothing left for a caller to get wrong on those paths
+/// at all. Where a driver performs its own, Unix `RxDatagram::from_recv_parts`
+/// parses the caller's control buffer and **cannot tell a buffer a kernel
+/// filled from a buffer a caller encoded**.
 ///
 /// **What that buys is distance, not enforcement.** `hick-compio` is
 /// completion-based: it submits its own `recv_msg` and owns the control buffer
@@ -312,7 +313,7 @@ pub const WALL_STEP_TOLERANCE: Duration = Duration::from_millis(50);
 /// tidy: [`RecvMeta::rx_time`] is still public, so a constructor accepting a
 /// time would re-open the decoupled path in one line — read a stamp off one
 /// meta, build a datagram around another body. The two production constructors
-/// take a control buffer ([`RxDatagram::from_recv_parts`]) or declare the
+/// take a control buffer (`RxDatagram::from_recv_parts` on Unix) or declare the
 /// absence of one ([`RxDatagram::without_stamp`]).
 ///
 /// # Why the body is a [`Cow`]
@@ -339,9 +340,10 @@ pub const WALL_STEP_TOLERANCE: Duration = Duration::from_millis(50);
 /// which is a phantom RFC 6762 §9 conflict against ourselves and the rename that
 /// follows. The same bytes are also what the protocol layer parses.
 ///
-/// [`recv_datagram`] enforces it for the paths it serves — it slices the body
-/// itself and returns [`std::io::ErrorKind::InvalidData`] rather than a body the
-/// receive did not report. A path that mints through [`Self::without_stamp`]
+/// Unix `recv_datagram` enforces it for the paths it serves — it slices the
+/// body itself and returns [`std::io::ErrorKind::InvalidData`] rather than a
+/// body the receive did not report. A path that mints through
+/// [`Self::without_stamp`]
 /// does its own receive and must apply the same rule before it constructs one:
 /// `hick-reactor`'s plain `recv_from` arm and both Windows arms are exactly
 /// those paths.
@@ -417,7 +419,7 @@ impl<'a> RxDatagram<'a> {
   /// [`MatchMode::Degraded`] — content, family and [`SELF_SEND_TTL`], with no
   /// ordering test at all. Passing this is never unsound, only weaker.
   ///
-  /// It exists as its own constructor because [`Self::from_recv_parts`] is
+  /// It exists as its own constructor because `Self::from_recv_parts` is
   /// cmsg-based and Unix-only, and the paths above have no cmsgs to hand it —
   /// not even an empty buffer would be honest, since "the kernel emitted no
   /// timestamp" and "this path never asked for one" are the same answer here but
@@ -434,7 +436,7 @@ impl<'a> RxDatagram<'a> {
   /// A datagram carrying a stamp a **test** chose, standing in for one a kernel
   /// wrote.
   ///
-  /// The same unverifiable contract [`Self::from_recv_parts`] carries, in the
+  /// The same unverifiable contract `Self::from_recv_parts` carries, in the
   /// shape a test can actually use: `rx` is meant to be the value a kernel
   /// stamped on this body, and nothing here can check that. A test wanting a
   /// stamp one millisecond after a credit's send would otherwise hand-encode a
@@ -446,7 +448,7 @@ impl<'a> RxDatagram<'a> {
   /// not have one: [`RecvMeta::rx_time`] is public, so a production constructor
   /// taking a time would let any caller re-assemble the decoupled pair this type
   /// exists to prevent. The gate is a speed bump on the trivial door rather than
-  /// a proof that no door exists — [`Self::from_recv_parts`] is safe, public and
+  /// a proof that no door exists — `Self::from_recv_parts` is safe, public and
   /// reachable from any dependent, at the cost of encoding a real cmsg.
   ///
   /// It is also the only deterministic way to put a stamp at a chosen offset from
@@ -1418,8 +1420,9 @@ impl SelfSendTracker {
   ///
   /// # `sent` is a contract this type CANNOT enforce
   ///
-  /// The receive side has a form this crate can check ([`recv_datagram`] mints
-  /// off a `recvmsg` it performed itself); this side has none, and no honest way
+  /// The receive side has a form this crate can check (Unix `recv_datagram`
+  /// mints off a `recvmsg` it performed itself); this side has none, and no
+  /// honest way
   /// to build one, because **this crate does not own the send**. It has no
   /// `sendto` to stamp, so whatever it accepted would be a value the caller
   /// read, and a newtype would move the promise without checking it.
@@ -1820,9 +1823,10 @@ impl SelfSendTracker {
   ///
   /// What this does NOT settle is **origin**, and that is stated rather than
   /// claimed away: where a driver performs its own receive,
-  /// [`RxDatagram::from_recv_parts`] parses a control buffer this crate cannot
-  /// prove a kernel filled. On the paths that reach [`recv_datagram`] there is
-  /// nothing left for a caller to get wrong at all. See [`RxDatagram`] for
+  /// `RxDatagram::from_recv_parts` (Unix) parses a control buffer this crate
+  /// cannot prove a kernel filled. On the paths that reach Unix `recv_datagram`
+  /// there is nothing left for a caller to get wrong at all. See [`RxDatagram`]
+  /// for
   /// exactly how much distance each shape buys.
   ///
   /// No caller supplies a mode either: [`MatchMode`] is derived here from

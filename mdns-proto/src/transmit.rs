@@ -16,7 +16,7 @@ use crate::Instant;
 /// lifecycle phase. The two diverge in both directions: the periodic
 /// `Established` re-announce advances no phase yet is still re-armed on the RFC
 /// 6762 §8.3 doubling ladder while a link keeps missing it, and
-/// [`Query::poll_transmit`](crate::Query::poll_transmit) shares [`Transmit`]
+/// `Query::poll_transmit` shares [`Transmit`]
 /// while having no service phase at all.
 ///
 /// A driver needs the distinction for any decision about what a FAILURE means.
@@ -229,7 +229,7 @@ impl Transmit {
 ///
 /// "I withheld this family because you told me it owed nothing" — the RFC 6762
 /// §10.1 goodbye case, where a driver fans a round only onto the families
-/// [`FamilyDebt`](crate::endpoint::FamilyDebt) named. It is deliberately absent,
+/// `FamilyDebt` named. It is deliberately absent,
 /// because it is not an I/O fact at all: no syscall was made, and the only thing
 /// that happened is the driver honouring a decision the core already made and
 /// already remembers. So the core discards whatever a driver reports for a family
@@ -546,8 +546,7 @@ impl TransmitConfirm {
   /// This is the RFC 6762 §10.1 goodbye-ownership fact, and a driver needs it to
   /// mirror a service's CONFIRMED-ADVERTISED host set back onto its endpoint
   /// route. It is emphatically NOT the all-delivered fact the reclaim-cancel gate
-  /// turns on — that one is
-  /// [`Service::has_fully_announced`](crate::Service::has_fully_announced), which
+  /// turns on — that one is `Service::has_fully_announced`, which
   /// has no public constructor precisely so the substitution cannot compile.
   #[inline]
   pub const fn any_delivered(self) -> bool {

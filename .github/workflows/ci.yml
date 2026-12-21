@@ -794,6 +794,10 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings --cfg docsrs
         run: cargo doc --workspace --all-features --no-deps
+      - name: Build documentation (mdns-proto bare no-default-features)
+        env:
+          RUSTDOCFLAGS: -D warnings --cfg docsrs
+        run: cargo doc -p mdns-proto --no-default-features --no-deps
       - name: Documentation checks (private intra-doc links, snapshots, callees)
         run: cargo run -p xtask -- doc-check --require-all
       - name: Unsafe-code policy and allowlist check

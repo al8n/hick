@@ -23,7 +23,7 @@ cfg_heap! {
   use derive_more::Display;
 }
 
-/// Errors raised by [`Endpoint::handle_service_timeout`](crate::Endpoint::handle_service_timeout).
+/// Errors raised by `Endpoint::handle_service_timeout`.
 #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
@@ -34,7 +34,7 @@ pub enum HandleTimeoutError {
   Overflow,
 }
 
-/// Errors raised by [`Endpoint::poll_service_transmit`](crate::Endpoint::poll_service_transmit).
+/// Errors raised by `Endpoint::poll_service_transmit`.
 #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
@@ -51,7 +51,7 @@ pub enum TransmitError {
 #[error("pool capacity exceeded")]
 pub struct StorageFullError;
 
-/// Errors raised by [`Endpoint::handle`](crate::endpoint::Endpoint::handle).
+/// Errors raised by `Endpoint::handle`.
 #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
 #[unwrap(ref)]
 #[try_unwrap(ref)]
