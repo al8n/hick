@@ -1229,7 +1229,7 @@ impl<N: Net> DriverState<N> {
         // await, so `services` stays free for the confirm below. Nothing else in
         // this single-task loop touches it in between.
         let mut gate = services.get(&h).map(|c| c.wire_gate).unwrap_or_default();
-        let fanout = send_via(
+        let fanout = send_via_families(
           selfsend,
           v4,
           v6,
@@ -1237,6 +1237,7 @@ impl<N: Net> DriverState<N> {
           &scratch[..body_len],
           &mut gate,
           tx.min_family_gap(),
+          tx.target_families(),
           #[cfg(feature = "stats")]
           &stats,
         )
@@ -1454,7 +1455,7 @@ impl<N: Net> DriverState<N> {
         };
         let body_len = tx.size();
         let mut gate = queries.get(&h).map(|c| c.wire_gate).unwrap_or_default();
-        let fanout = send_via(
+        let fanout = send_via_families(
           selfsend,
           v4,
           v6,
@@ -1462,6 +1463,7 @@ impl<N: Net> DriverState<N> {
           &scratch[..body_len],
           &mut gate,
           tx.min_family_gap(),
+          tx.target_families(),
           #[cfg(feature = "stats")]
           &stats,
         )
@@ -2290,13 +2292,14 @@ async fn attempt_gated_send_to<S: UdpSocket>(
   gate: &FamilyWireGate,
   idx: usize,
   min_gap: Duration,
+  target_allowed: bool,
   buf: &[u8],
   dst: SocketAddr,
 ) -> SendAttempt {
   if sock.is_none() {
     return SendAttempt::Unbound;
   }
-  if !gate.open(idx, StdInstant::now(), min_gap) {
+  if !target_allowed || !gate.open(idx, StdInstant::now(), min_gap) {
     return SendAttempt::Gated;
   }
   attempt_send_to(sock, buf, dst).await
@@ -2393,6 +2396,7 @@ fn note_multicast_attempt(
 /// This deliberately takes no `now`, unlike every sibling on the drain path: each
 /// family's gap is weighed at ITS OWN send point ([`attempt_gated_send_to`]), not
 /// against the reading the pass took before it began serving producers.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn send_via<S: UdpSocket>(
   tracker: &mut SelfSendTracker,
@@ -2404,6 +2408,34 @@ async fn send_via<S: UdpSocket>(
   min_gap: Duration,
   #[cfg(feature = "stats")] stats: &std::sync::Arc<hick_trace::stats::Stats>,
 ) -> Fanout {
+  send_via_families(
+    tracker,
+    v4,
+    v6,
+    dst,
+    body,
+    gate,
+    min_gap,
+    [true, true],
+    #[cfg(feature = "stats")]
+    stats,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_via_families<S: UdpSocket>(
+  tracker: &mut SelfSendTracker,
+  v4: &Option<Arc<S>>,
+  v6: &Option<Arc<S>>,
+  dst: SocketAddr,
+  body: &[u8],
+  gate: &mut FamilyWireGate,
+  min_gap: Duration,
+  target_families: [bool; 2],
+  #[cfg(feature = "stats")] stats: &std::sync::Arc<hick_trace::stats::Stats>,
+) -> Fanout {
+  let [allow_v4, allow_v6] = target_families;
   // proto-layer transmits use multicast_dst() which always
   // returns the IPv4 group. Detect mDNS multicast destinations and fan
   // out the SAME payload to BOTH families' multicast groups (per RFC
@@ -2433,8 +2465,24 @@ async fn send_via<S: UdpSocket>(
     // family that never accepts hold the whole fan-out — and with it the driver
     // loop — for as long as it stayed wedged.
     let (a4, a6) = futures::future::join(
-      attempt_gated_send_to(v4.as_deref(), gate, FAMILY_V4, min_gap, body, MDNS_V4_DST),
-      attempt_gated_send_to(v6.as_deref(), gate, FAMILY_V6, min_gap, body, MDNS_V6_DST),
+      attempt_gated_send_to(
+        v4.as_deref(),
+        gate,
+        FAMILY_V4,
+        min_gap,
+        allow_v4,
+        body,
+        MDNS_V4_DST,
+      ),
+      attempt_gated_send_to(
+        v6.as_deref(),
+        gate,
+        FAMILY_V6,
+        min_gap,
+        allow_v6,
+        body,
+        MDNS_V6_DST,
+      ),
     )
     .await;
     fanout.v4 = attempt_of(Family::V4, body, &a4);
@@ -2491,7 +2539,7 @@ async fn send_via<S: UdpSocket>(
   // `MAX_SELF_SEND_ENTRIES` a record is refused rather than evicting a live
   // credit — so a legacy-query flood would starve the genuine multicast credits
   // that suppression actually depends on.
-  let attempt = attempt_gated_send_to(sock, gate, idx, min_gap, body, dst).await;
+  let attempt = attempt_gated_send_to(sock, gate, idx, min_gap, true, body, dst).await;
   let outcome = attempt_of(Family::of(dst), body, &attempt);
   match dst {
     SocketAddr::V4(_) => fanout.v4 = outcome,

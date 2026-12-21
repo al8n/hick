@@ -1,5 +1,88 @@
 # UNRELEASED
 
+## One owner name, one role, endpoint-wide (BREAKING)
+
+- `mdns-proto`: **a name this endpoint publishes at may carry only ONE role.**
+  `try_register_service` now checks the spec's instance name, host name, service
+  type and every RFC 6763 §7.1 subtype browse name against every name the
+  endpoint already publishes at — the four owner kinds of every live route, plus
+  the DNS-SD meta-query name `_services._dns-sd._udp.local.`, which is reserved
+  as a PTR owner unconditionally — and refuses a hit in a different role with the
+  new `RegisterServiceError::NameRoleTaken`, carrying the name and the `NameRole`
+  already held. An RFC 6762 §8.1 rename is held to the same set, in the borrow
+  that picks the name. Closes **#145** and **#147**.
+- `mdns-proto`: the rule is what makes the §6.1 NSEC bitmap TRUE rather than
+  merely narrow. The bitmap is built from one `ServiceRecords`, which cannot see
+  a sibling, and §6.1 licenses a negative answer only where the responder "can
+  legitimately assert that no record with that name, rrtype, and rrclass
+  exists". Registration used to compare instance names to instance names and
+  host names to host names and never across the two, so a second service could
+  publish A/AAAA at our instance name (#147) — denied by our NSEC for its whole
+  negative-cache lifetime, with the cache-flush bit set, and never corrected,
+  because §9 has no canonical address form at that name to call inconsistent. A
+  service type, a subtype browse name or the meta PTR owner could equally be
+  someone's instance name, where the bitmap denies a PTR the same responder
+  publishes (#145). None of those configurations is admitted now.
+- `mdns-proto`: **registrations that succeeded before can now fail.** Every one
+  of them is a configuration the conflict path already mishandled. Two exceptions
+  are kept: a record set's instance name may be its own host name, and several
+  services may share a host name. The second is TIGHTENED where the shared host
+  name is also some service's instance name — there the host-only sibling's
+  address FAMILIES must be a SUBSET of the instance owner's, because the instance
+  NSEC at that name vouches only for its own. The containment is directional and
+  the instance owner is always the superset side, so both registration orders
+  admit the same set; a sibling publishing only A where the owner publishes A and
+  AAAA introduces no rrtype the bitmap omits and stays admitted. Disjoint
+  IPv4-only/IPv6-only siblings remain admitted at a host name that is nobody's
+  instance name.
+- `mdns-proto`: **the owner set spans the whole lifecycle, not only live
+  routes, and §10.1 goodbyes now retract emitted §6.1 NSECs with TTL=0 (#146).**
+  A route that is WITHDRAWING keeps its instance name until its TTL=0 goodbye
+  (including the TTL=0 NSEC in Additional) drains, while releasing its host
+  name, service type and subtype browse names so a replacement can take over a
+  host name from a draining predecessor. Detached rename goodbyes — both
+  `holds_name` collision teardowns and surviving renames — now refuse
+  cross-role reuse (`Host` of another instance or any `PtrOwner`) until the
+  detached TTL=0 NSEC goodbye drains or is superseded by a reclaiming
+  same-instance announcement. Intra-registration collisions between `host` and
+  the spec's own `service_type` or subtype browse names are also rejected with
+  `NameRoleTaken`. Closes **#146**.
+- `mdns-proto`: an RFC 6762 §8.1 rename may now land on the renaming route's OWN
+  host name when no sibling makes the merge unsafe — the same directional family
+  check the shared-host exception uses, plus a refusal when any route holds that
+  name as an instance name or a PTR owner. Refusing it unconditionally was not
+  free: with a long base label, a route whose own host name was the only free
+  suffix stepped past it, ran out of single-digit suffixes against its siblings,
+  and exceeded the 63-byte DNS label limit on the next one — terminating the
+  service as `Conflicting` rather than renaming it.
+- `mdns-proto`: the §6.1 invariant's property test now reaches LIFECYCLE states,
+  not only registration states. Its endpoints are built by establishing a service
+  and withdrawing it before the next registration is offered, in an exhaustive
+  ordered-pair sweep and in an interleaved multi-route sweep, so the cross-role
+  registrations a retirement opens up are inside the state space the test claims
+  exactness over.
+- `mdns-proto`: an endpoint-wide owner→rrtype map was the alternative and was
+  rejected. It would make every bitmap a function of endpoint TOPOLOGY — an NSEC
+  in a peer's cache contradicted by the next one whenever a sibling registered or
+  left — and buy only the ability to admit configurations RFC 6762 §9 cannot
+  resolve coherently. `emitted_nsec_types` and `our_nsec_identities` still take
+  one `&ServiceRecords` and nothing else, and a test pins those signatures.
+
+## A rename can no longer select the name it was just required to relinquish
+
+- `mdns-proto`: `rename_with_suffix` strips an existing `-N` from the instance
+  label before appending its own, while the attempt counter started at zero — so
+  a service already named `base-1` regenerated `base-1` on its first RFC 6762
+  §8.1 defeat. The candidate was then accepted, because a route never holds its
+  own instance name against itself: `set_instance` became a no-op, and the
+  old-name handoff was marked name-holding, whose detached goodbye emits TTL=0
+  for the very PTR/SRV/TXT the live service was at that moment re-probing and
+  re-announcing. The counter is now seeded past whatever suffix the label already
+  carries, refuses the current instance name outright, and performs a bounded
+  fallback over shorter suffixes (`1..seed`) if the forward sequence hits the
+  63-byte DNS label limit or the `u32` ceiling. This defect predates the
+  owner-set work and is present on `main`.
+
 ## §8.1's five seconds now run from the instant the limit ENGAGED
 
 - `mdns-proto`: the floor was anchored to the probe sequence's own start alone,

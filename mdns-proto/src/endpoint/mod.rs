@@ -38,8 +38,9 @@ use crate::{
   cache::Cache,
   config::{EndpointConfig, QuerySpec, ServiceSpec},
   error::{
-    CancelQueryError, HandleError, HandleTimeoutError, RegisterServiceError,
-    ServiceTypeNotParentDetail, StartQueryError, StorageFullError, TransmitError,
+    CancelQueryError, HandleError, HandleTimeoutError, NameRole, NameRoleTakenDetail,
+    RegisterServiceError, ServiceTypeNotParentDetail, StartQueryError, StorageFullError,
+    TransmitError,
   },
   event::{
     ConflictHistory, ConflictOrigin, ConflictRole, EndpointEvent, HostConflict, KnownAnswer,
@@ -68,6 +69,12 @@ cfg_heap! {
   /// pending sends, to prevent a stale withdrawing route from pinning the name
   /// slot indefinitely.
   const WITHDRAWAL_CEILING: core::time::Duration = core::time::Duration::from_secs(2);
+
+  /// RFC 6762 §10.2 cache-flush grace period: peer caches protect records less
+  /// than one second old from cache-flush eviction, so a same-name replacement
+  /// with changed SRV/TXT/NSEC RDATA cannot rely on cache-flush supersession
+  /// until a confirmed multicast send lands at or after this bound.
+  const CACHE_FLUSH_GRACE: core::time::Duration = core::time::Duration::from_secs(1);
 }
 
 cfg_heap! {
@@ -381,6 +388,11 @@ cfg_heap! {
     /// Hard force-complete deadline.  The item is terminated at or after this
     /// instant regardless of debt (anti-pin guard).
     ceiling_at: I,
+    /// Earliest instant at which RFC 6762 §10.2 cache-flush from a same-name
+    /// replacement can evict predecessor records whose RDATA changed (`now +
+    /// CACHE_FLUSH_GRACE`). `None` on clock overflow (fails closed: changed
+    /// identities continue draining explicitly with TTL=0).
+    grace_until: Option<I>,
     /// Per-family flag set once a FINAL goodbye has been emitted AT/past the
     /// ceiling for that family. When both owing families carry identical
     /// payloads both flags flip together; when their payloads differ each
@@ -391,6 +403,19 @@ cfg_heap! {
     /// `note_withdrawal_result` so a tailored single-family payload updates
     /// only the family it was emitted for.
     offered: [bool; 2],
+    /// Separate per-family TTL=0 NSEC withdrawal lane, populated ONLY when a
+    /// combined goodbye (positive records + NSEC) overflows `scratch` on a
+    /// family (`EncodeError::BufferTooSmall`). Keeping this lane on the same
+    /// `WithdrawalItem` preserves route ownership, `holds_name`, `ceiling_at`,
+    /// and `drain_completed_withdrawals` semantics until both lanes settle.
+    nsec_owed: [u8; 2],
+    /// When the next standalone TTL=0 NSEC send is due per family (`[v4, v6]`).
+    nsec_next_at: [I; 2],
+    /// Per-family final ceiling-attempt flag for the separated NSEC lane.
+    nsec_final_attempt: [bool; 2],
+    /// Which families were offered the most recent standalone NSEC goodbye
+    /// datagram for this item (`[v4, v6]`). Mutually exclusive with `offered`.
+    nsec_offered: [bool; 2],
     /// The route this item relates to. `Some(handle)` is a teardown item HOLDING
     /// the route (blocks name-reuse, freed + reported on completion, withdraws host
     /// addresses); `None` is a detached old-name item (no route, no host, completes
@@ -411,8 +436,35 @@ cfg_heap! {
     /// held name is rejected by BOTH reuse paths — `try_register_service` and a
     /// rename's own name search — and is never cancelled by
     /// [`Endpoint::note_service_transmit_outcome`], so the dead service's
-    /// goodbye always drains before the name can be claimed again.
+    /// the dead service's goodbye always drains before the name can be claimed
+    /// again.
     holds_name: bool,
+  }
+
+  /// Which lane of a [`WithdrawalItem`] is being scheduled or confirmed.
+  #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+  enum WithdrawalLane {
+    Primary,
+    NsecOnly,
+  }
+
+  /// Immutable snapshot of one encoded withdrawal datagram produced by
+  /// [`Endpoint::poll_withdrawal_transmit`], kept until
+  /// [`Endpoint::note_withdrawal_result`] consumes it.
+  ///
+  /// Preserves the exact encoded records and offered family mask even if an
+  /// intervening [`Endpoint::note_service_transmit_outcome`] reclaims or removes
+  /// the underlying `WithdrawalItem` before the already-encoded goodbye reaches
+  /// the wire and is confirmed.
+  struct OutstandingWithdrawalOffer<I> {
+    route: Option<ServiceHandle>,
+    records: crate::records::ServiceRecords,
+    lane: WithdrawalLane,
+    offer: [bool; 2],
+    emitted: crate::service::EmittedRecords,
+    retracted_a: std::vec::Vec<Ipv4Addr>,
+    retracted_aaaa: std::vec::Vec<Ipv6Addr>,
+    ceiling_at: I,
   }
 }
 
@@ -649,6 +701,22 @@ cfg_heap! {
 
 
   }
+
+  /// Bounded recent confirmed host A / AAAA post-handoff spacing timestamps
+  /// keyed by host owner name so a sibling registered immediately after
+  /// another sibling confirmed a host multicast or goodbye rescue — even if
+  /// the predecessor has since retired — inherits its RFC 6762 §6 timestamps.
+  struct RecentHostSpacing<I> {
+    host: Name,
+    a_spaced: [Option<I>; 2],
+    aaaa_spaced: [Option<I>; 2],
+    a_rescue: [Option<I>; 2],
+    aaaa_rescue: [Option<I>; 2],
+    updated_at: I,
+  }
+
+  /// Maximum retained entries in [`Endpoint::recent_host_spacing`].
+  const MAX_RECENT_HOST_SPACING: usize = 16;
 }
 
 /// Internal queued endpoint event.
@@ -769,6 +837,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// holds none, and a teardown mid-rename owes two items for one route.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   withdrawals: std::vec::Vec<(WithdrawalToken, WithdrawalItem<I>)>,
+  /// Immutable snapshots of withdrawal datagrams produced by
+  /// `poll_withdrawal_transmit` and not yet confirmed by
+  /// `note_withdrawal_result`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  outstanding_withdrawal_offers: std::vec::Vec<(WithdrawalToken, OutstandingWithdrawalOffer<I>)>,
   /// Monotonic source of [`WithdrawalToken`] values. Incremented on every item
   /// insert and NEVER reused, so a token names exactly the item it was minted for
   /// (or nothing, once that item drained) — there is no ABA on the poll/note key.
@@ -799,6 +872,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// degrades HERE, per identity, rather than endpoint-wide.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   relinquished_identities: std::vec::Vec<RelinquishedIdentity<I>>,
+  /// Bounded recent confirmed host A / AAAA post-handoff spacing cache so
+  /// newly registered same-host siblings inherit recent multicast and rescue
+  /// timestamps even when probing is disabled or the predecessor just retired.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  recent_host_spacing: std::vec::Vec<RecentHostSpacing<I>>,
   #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
   stats: std::sync::Arc<hick_trace::stats::Stats>,
   /// Real time to burn inside the next [`Self::poll_query_transmit`], between
@@ -852,11 +930,15 @@ where
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       withdrawals: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      outstanding_withdrawal_offers: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       next_withdrawal_token: 0,
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished_identities: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      recent_host_spacing: std::vec::Vec::new(),
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       stats,
       #[cfg(all(test, feature = "std"))]

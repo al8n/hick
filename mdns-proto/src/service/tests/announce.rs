@@ -1151,6 +1151,37 @@ fn a_stale_announcement_confirm_latches_ownership_without_recharging_the_sequenc
   );
 }
 
+/// When a regression first voids a live announcement into `SameName` and a
+/// subsequent rename moves that parked datagram onto `OldName`, confirming
+/// delivery must record host ownership on the service while handing the old
+/// instance records (including §6.1 NSEC) to `rename_goodbye_handoff`.
+#[test]
+fn a_stale_old_name_announcement_confirm_installs_rename_goodbye_handoff() {
+  let mut svc = make_non_compliant_service(120);
+  let now = drive_to_announcing_zero(&mut svc);
+  let old_records = svc.records().clone();
+  let at = emit_announcement(&mut svc, now);
+
+  deliver_losing_srv_conflict(&mut svc, at, ConflictOrigin::AuthoritativeResponse);
+  assert_eq!(svc.state(), ServiceState::Init);
+
+  // Upgrade the already-voided SameName token to OldName as happens when a
+  // rename follows before the parked datagram confirms.
+  svc.stale_live_commit_token(Some(old_records.clone()));
+  svc.note_delivery(at, TransmitDelivery::ALL);
+
+  assert!(
+    !svc.advertises_instance(),
+    "old-name instance records must not latch onto the renamed instance"
+  );
+  let handoff = svc
+    .take_rename_goodbye_handoff()
+    .expect("delivered OldName stale announcement must install rename goodbye handoff");
+  assert_eq!(handoff.records.instance(), old_records.instance());
+  assert!(handoff.owned[0].srv() && handoff.owned[1].srv());
+  assert!(handoff.multicast[0].srv() && handoff.multicast[1].srv());
+}
+
 /// The whole rule for an `Established` service under sustained partial delivery,
 /// stated as the invariant rather than as a deadline value:
 ///
@@ -2139,7 +2170,7 @@ fn a_permanently_oversized_sustained_datagram_retires_its_service() {
   let mut buf = std::vec![0u8; 4096];
   let now = draw_first_probe(&mut svc, &mut buf);
 
-  let confirm = svc.note_transmit_outcome(
+  let (confirm, _) = svc.note_transmit_outcome(
     now,
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::NoSocket,
@@ -2190,7 +2221,7 @@ fn a_transient_failure_never_retires_a_service() {
     let mut svc = make_service(120);
     let mut buf = std::vec![0u8; 4096];
     let now = draw_first_probe(&mut svc, &mut buf);
-    let confirm = svc.note_transmit_outcome(now, v4, v6);
+    let (confirm, _) = svc.note_transmit_outcome(now, v4, v6);
     assert!(
       !confirm.retire_producer(),
       "{} / {}: a family that may carry the same datagram on a later round is \
@@ -2238,7 +2269,7 @@ fn a_permanently_oversized_one_shot_reply_never_retires_a_service() {
     "a reply is fire-and-forget; the core never re-arms it"
   );
 
-  let confirm = svc.note_transmit_outcome(
+  let (confirm, _) = svc.note_transmit_outcome(
     now,
     FamilyAttempt::Refused { permanent: true },
     FamilyAttempt::Refused { permanent: true },

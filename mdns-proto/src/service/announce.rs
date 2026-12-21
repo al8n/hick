@@ -136,16 +136,41 @@ where
   /// no patience bound rescues it: the core's patience excuses a MISSING family,
   /// not a round that can succeed on none of them. A §6 / §6.7 / RFC 6763 §9
   /// reply never retires anything.
+  /// Additionally returns any multicast [`respond::EmittedRecords`] confirmed
+  /// for the current name in THIS call together with each family's acceptance
+  /// timestamp so the endpoint can retire superseded records on detached
+  /// goodbyes per record and per family.
   pub(crate) fn note_transmit_outcome(
     &mut self,
     now: I,
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
-  ) -> TransmitConfirm {
+  ) -> (TransmitConfirm, Option<ConfirmedMulticast<I>>) {
     let kind = match self.awaiting_confirm.take() {
       Some(k) => k,
-      None => return TransmitConfirm::NOTHING,
+      None => return (TransmitConfirm::NOTHING, None),
     };
+    let post_now = now;
+    let accepted_at = [
+      match v4 {
+        FamilyAttempt::Accepted { at } => Some(at),
+        _ => None,
+      },
+      match v6 {
+        FamilyAttempt::Accepted { at } => Some(at),
+        _ => None,
+      },
+    ];
+    let spaced_at = [
+      match v4 {
+        FamilyAttempt::Accepted { at } => Some(at.max(post_now)),
+        _ => None,
+      },
+      match v6 {
+        FamilyAttempt::Accepted { at } => Some(at.max(post_now)),
+        _ => None,
+      },
+    ];
     let delivery = FamilyAttempt::project(v4, v6);
     // THE anchor, folded here rather than by the driver: earliest acceptance
     // across families, falling back to the driver's own instant for a round that
@@ -170,8 +195,51 @@ where
       delivery.any_delivered(),
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
-    self.settle_confirm(now, kind, delivery);
-    confirm
+    let any_gate_shut =
+      matches!(v4, FamilyAttempt::GateShut) || matches!(v6, FamilyAttempt::GateShut);
+    let no_socket = [
+      matches!(v4, FamilyAttempt::NoSocket),
+      matches!(v6, FamilyAttempt::NoSocket),
+    ];
+    let is_multicast_fanout = matches!(
+      kind,
+      AwaitingConfirm::Probe
+        | AwaitingConfirm::Announcement(_)
+        | AwaitingConfirm::Response(_, _, SendClass::Multicast)
+        | AwaitingConfirm::MetaResponse
+    );
+    if is_multicast_fanout {
+      let [ref mut fns4, ref mut fns6] = self.family_has_no_socket;
+      match v4 {
+        FamilyAttempt::NoSocket => *fns4 = true,
+        FamilyAttempt::GateShut => {}
+        _ => *fns4 = false,
+      }
+      match v6 {
+        FamilyAttempt::NoSocket => *fns6 = true,
+        FamilyAttempt::GateShut => {}
+        _ => *fns6 = false,
+      }
+    }
+    let mcast_emitted = self.settle_confirm(
+      now,
+      post_now,
+      kind,
+      delivery,
+      accepted_at,
+      spaced_at,
+      any_gate_shut,
+      no_socket,
+    );
+    (
+      confirm,
+      mcast_emitted.map(|(emitted, was_rescue)| ConfirmedMulticast {
+        emitted,
+        accepted_at,
+        spaced_at,
+        was_rescue,
+      }),
+    )
   }
 
   /// Test-only: confirm from a projected delivery SHAPE, discarding the verdict.
@@ -196,7 +264,18 @@ where
   /// and the attempts are projected. Split out so the projection, the anchor fold
   /// and the retirement decision read as one block above the lifecycle arms they
   /// feed.
-  pub(super) fn settle_confirm(&mut self, now: I, kind: AwaitingConfirm, delivery: TransmitDelivery) {
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn settle_confirm(
+    &mut self,
+    now: I,
+    post_now: I,
+    kind: AwaitingConfirm,
+    delivery: TransmitDelivery,
+    accepted_at: [Option<I>; 2],
+    spaced_at: [Option<I>; 2],
+    any_gate_shut: bool,
+    no_socket: [bool; 2],
+  ) -> Option<(respond::EmittedRecords, bool)> {
     match kind {
       AwaitingConfirm::Probe => {
         // §8.1's conflict window opens at the FIRST probe packet that is sent,
@@ -304,7 +383,8 @@ where
           ) {
             self.lifecycle_deadline = announce_deadline(now, 1);
           }
-          return;
+          self.settle_pending_rescue_after_all_miss(post_now, no_socket, any_gate_shut, None);
+          return None;
         }
         // At least one obligated link accepted it → peers reachable over THAT
         // link may now hold these records, so latch goodbye ownership for
@@ -318,6 +398,23 @@ where
           .goodbye
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
+        self.mcast_freshness.record(&emitted, accepted_at);
+        self.mcast_spacing.record(&emitted, spaced_at);
+        withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
+        self.settle_pending_probe_defense_after_mcast(
+          post_now,
+          &emitted,
+          delivery.delivered_on(),
+          no_socket,
+          None,
+        );
+        self.settle_pending_rescue_after_mcast(
+          post_now,
+          &emitted,
+          delivery.delivered_on(),
+          no_socket,
+          None,
+        );
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
         // over the same report — see `EmittedRecords::claims_instance_name` and
@@ -331,7 +428,7 @@ where
           // so the first all-delivered confirm resumes from here.
           self.arm_announcement(now, advance);
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
-          return;
+          return Some((emitted, false));
         }
         // The phase advances. Only a genuine delivery earns the credit that goes
         // with it: `announcements_tx` counts datagrams confirmed by every
@@ -356,6 +453,11 @@ where
             // complete: become Established and notify the caller exactly once.
             self.state = ServiceState::Established;
             self.announce_count = 2;
+            // Ownership of the current name is established; clear any
+            // unresolved rename-streak exhaustion state so a future §9
+            // conflict starts a fresh suffix search.
+            self.rename_streak_wrap_end = None;
+            self.rename_wrapped = false;
             self.push_non_terminal_update(ServiceUpdate::Established);
             self.lifecycle_deadline = re_announce_deadline(now, self.records.ttl_secs());
             debug!(
@@ -389,8 +491,19 @@ where
           // rather than reset by it.
           self.partial_announce_streak = self.partial_announce_streak.saturating_add(1);
         }
+        return Some((emitted, false));
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
+        let sub_kind = core::mem::replace(&mut self.mcast_sub_kind, MulticastSubKind::Ordinary);
+        let rescue_attempted = match sub_kind {
+          MulticastSubKind::Rescue { attempted, .. } => Some(attempted),
+          _ => None,
+        };
+        let probe_attempted = match sub_kind {
+          MulticastSubKind::ProbeDefense { attempted } => Some(attempted),
+          _ => None,
+        };
+        let was_rescue = rescue_attempted.is_some();
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let kas_suppressed_count = _kas_suppressed_count;
         // a DELIVERED response (multicast question reply or §6.7
@@ -440,6 +553,39 @@ where
           // on the link, and the next winning `ProbeProposal` was then dropped
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
+          if matches!(class, SendClass::Multicast) {
+            self.mcast_freshness.record(&emitted, accepted_at);
+            self.mcast_spacing.record(&emitted, spaced_at);
+            withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
+            let is_paced_reply = was_rescue || probe_attempted.is_some();
+            if is_paced_reply {
+              self.rescue_mcast_spacing.record(&emitted, spaced_at);
+              self.note_rescue_activity(spaced_at);
+            }
+            self.settle_pending_probe_defense_after_mcast(
+              post_now,
+              &emitted,
+              delivery.delivered_on(),
+              no_socket,
+              probe_attempted,
+            );
+            self.settle_pending_rescue_after_mcast(
+              post_now,
+              &emitted,
+              delivery.delivered_on(),
+              no_socket,
+              rescue_attempted,
+            );
+            return Some((emitted, is_paced_reply));
+          }
+        } else if matches!(class, SendClass::Multicast) {
+          self.settle_pending_probe_defense_after_all_miss(post_now, no_socket, probe_attempted);
+          self.settle_pending_rescue_after_all_miss(
+            post_now,
+            no_socket,
+            any_gate_shut,
+            rescue_attempted,
+          );
         }
       }
       AwaitingConfirm::MetaResponse => {
@@ -485,7 +631,7 @@ where
           }
         }
         if !delivery.any_delivered() {
-          return;
+          return None;
         }
         match records {
           // A probe is a QUESTION (§8.1): it advertised nothing, so there is
@@ -509,6 +655,11 @@ where
             self
               .goodbye
               .record_emitted(&emitted, delivery.delivered_on(), class);
+            if matches!(class, SendClass::Multicast) {
+              self.mcast_freshness.record(&emitted, accepted_at);
+              self.mcast_spacing.record(&emitted, spaced_at);
+              withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
+            }
           }
           StaleRecords::OldName {
             records,
@@ -521,6 +672,11 @@ where
             self
               .goodbye
               .record_host_emitted(&emitted, delivery.delivered_on(), class);
+            if matches!(class, SendClass::Multicast) {
+              self.mcast_freshness.record_host(&emitted, accepted_at);
+              self.mcast_spacing.record_host(&emitted, spaced_at);
+              withdraw::merge_family_times(&mut self.last_any_mcast_spaced, spaced_at);
+            }
             // The instance records are not. `self.records` names the NEW
             // instance, so `withdrawal_snapshot` would encode them under a name
             // that never carried them — they belong to the OLD name's detached
@@ -539,7 +695,7 @@ where
             if instance.is_empty() {
               // §7.1 trimmed every instance record: the old name put nothing in
               // any peer cache, so it has nothing to withdraw.
-              return;
+              return None;
             }
             // The old name's exposure is per family for the same reason the
             // live latch is: only the families that ACCEPTED this datagram put
@@ -585,6 +741,423 @@ where
         }
       }
     }
+    None
+  }
+
+  /// Update `pending_probe_defense` after any delivered multicast transmit.
+  fn settle_pending_probe_defense_after_mcast(
+    &mut self,
+    now: I,
+    emitted: &respond::EmittedRecords,
+    delivered_on: [bool; 2],
+    no_socket: [bool; 2],
+    attempted: Option<[bool; 2]>,
+  ) {
+    let was_defense = attempted.is_some();
+    let (shrank, defense_copy) = {
+      let Some(ref mut defense) = self.pending_probe_defense else {
+        return;
+      };
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let [ref mut f4, ref mut f6] = defense.failed_at;
+      match attempted {
+        Some([a4, a6]) => {
+          if d4 || ns4 {
+            *f4 = None;
+          } else if a4 {
+            *f4 = Some(now);
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          } else if a6 {
+            *f6 = Some(now);
+          }
+        }
+        None => {
+          if d4 || ns4 {
+            *f4 = None;
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          }
+        }
+      }
+      let [p4, p6] = &mut defense.per_family;
+      let s4 = if ns4 && !p4.is_empty() {
+        *p4 = withdraw::ProbeDefenseRecords::default();
+        true
+      } else if d4 {
+        p4.subtract_emitted(&self.records, emitted)
+      } else {
+        false
+      };
+      let s6 = if ns6 && !p6.is_empty() {
+        *p6 = withdraw::ProbeDefenseRecords::default();
+        true
+      } else if d6 {
+        p6.subtract_emitted(&self.records, emitted)
+      } else {
+        false
+      };
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+        return;
+      }
+      if !was_defense && defense.due > now {
+        return;
+      }
+      if was_defense && !(s4 || s6) {
+        defense.prefer_v6 = !defense.prefer_v6;
+      }
+      (s4 || s6, *defense)
+    };
+    let [d4, d6] = delivered_on;
+    let [f4, f6] = defense_copy.failed_at;
+    let [allow_v4, allow_v6] = match attempted {
+      Some([a4, a6]) => [(d4 || !a4) && f4 != Some(now), (d6 || !a6) && f6 != Some(now)],
+      None => [f4 != Some(now), f6 != Some(now)],
+    };
+    let [p4, p6] = defense_copy.per_family;
+    let imm_v4 = allow_v4
+      && !p4.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p4,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let imm_v6 = allow_v6
+      && !p6.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p6,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let until = defense_copy.until;
+    if (shrank || !was_defense) && (imm_v4 || imm_v6) {
+      if let Some(ref mut d) = self.pending_probe_defense {
+        d.due = now;
+        if imm_v4 && !imm_v6 {
+          d.prefer_v6 = false;
+        } else if imm_v6 && !imm_v4 {
+          d.prefer_v6 = true;
+        }
+      }
+      return;
+    }
+    let (any_ready, earliest_floor) = self.probe_defense_schedule_bounds(&defense_copy, now);
+    let next_due = if !any_ready {
+      earliest_floor.filter(|&f| f <= until)
+    } else {
+      next_strict_deadline(now, Duration::from_millis(50), until)
+    };
+    match next_due {
+      Some(due) => {
+        if let Some(ref mut d) = self.pending_probe_defense {
+          d.due = due;
+        }
+      }
+      None => self.pending_probe_defense = None,
+    }
+  }
+
+  /// Update `pending_probe_defense` after a multicast all-miss. Unrelated
+  /// misses clear absent-socket buckets only and never consume or discard a
+  /// pending probe defense.
+  fn settle_pending_probe_defense_after_all_miss(
+    &mut self,
+    now: I,
+    no_socket: [bool; 2],
+    attempted: Option<[bool; 2]>,
+  ) {
+    let (a4, a6, defense_copy) = {
+      let Some(ref mut defense) = self.pending_probe_defense else {
+        return;
+      };
+      let [ns4, ns6] = no_socket;
+      let [p4, p6] = &mut defense.per_family;
+      if ns4 {
+        *p4 = withdraw::ProbeDefenseRecords::default();
+      }
+      if ns6 {
+        *p6 = withdraw::ProbeDefenseRecords::default();
+      }
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+        return;
+      }
+      let Some([a4, a6]) = attempted else {
+        return;
+      };
+      let [ref mut f4, ref mut f6] = defense.failed_at;
+      if a4 && !ns4 {
+        *f4 = Some(now);
+      }
+      if a6 && !ns6 {
+        *f6 = Some(now);
+      }
+      defense.prefer_v6 = !defense.prefer_v6;
+      (a4, a6, *defense)
+    };
+    let [ns4, ns6] = no_socket;
+    let [f4, f6] = defense_copy.failed_at;
+    let [p4, p6] = defense_copy.per_family;
+    let alt_v4 = !a4
+      && !ns4
+      && f4 != Some(now)
+      && !p4.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p4,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    let alt_v6 = !a6
+      && !ns6
+      && f6 != Some(now)
+      && !p6.is_empty()
+      && !self
+        .mcast_spacing
+        .filter_probe_defense_for_family(
+          &self.records,
+          p6,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          now,
+        )
+        .0
+        .is_empty();
+    if alt_v4 || alt_v6 {
+      if let Some(ref mut d) = self.pending_probe_defense {
+        d.due = now;
+        d.prefer_v6 = !alt_v4;
+        if now > d.until {
+          d.until = now;
+        }
+      }
+      return;
+    }
+    let until = defense_copy.until;
+    match next_strict_deadline(now, Duration::from_millis(50), until) {
+      Some(due) => {
+        if let Some(ref mut d) = self.pending_probe_defense {
+          d.due = due;
+        }
+      }
+      None => self.pending_probe_defense = None,
+    }
+  }
+
+  /// Update `pending_rescue` after any delivered multicast transmit
+  /// (announcement, ordinary response, probe defense, or rescue), keeping
+  /// bucket selection and RFC 6762 §6 post-handoff pacing aligned per RRset
+  /// and per family so a blocked family's or RRset's floor never strands an
+  /// already-eligible follow-up.
+  fn settle_pending_rescue_after_mcast(
+    &mut self,
+    now: I,
+    emitted: &respond::EmittedRecords,
+    delivered_on: [bool; 2],
+    no_socket: [bool; 2],
+    attempted: Option<[bool; 2]>,
+  ) {
+    let was_rescue = attempted.is_some();
+    let (shrank, should_repace, rescue_copy) = {
+      let Some(ref mut rescue) = self.pending_rescue else {
+        return;
+      };
+      let [any_shrank, p4_shrank, p6_shrank] =
+        rescue.subtract(&self.records, emitted, delivered_on, no_socket);
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let [ref mut f4, ref mut f6] = rescue.failed_at;
+      match attempted {
+        Some([a4, a6]) => {
+          if d4 || ns4 {
+            *f4 = None;
+          } else if a4 {
+            *f4 = Some(now);
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          } else if a6 {
+            *f6 = Some(now);
+          }
+        }
+        None => {
+          if d4 || ns4 {
+            *f4 = None;
+          }
+          if d6 || ns6 {
+            *f6 = None;
+          }
+        }
+      }
+      if rescue.is_empty() {
+        self.pending_rescue = None;
+        return;
+      }
+      let shrank = any_shrank || p4_shrank || p6_shrank;
+      let [ref p4, ref p6] = rescue.per_family;
+      if shrank {
+        if p4_shrank && !p4.is_empty() {
+          rescue.bucket_cursor = 0;
+        } else if p6_shrank && !p6.is_empty() {
+          rescue.bucket_cursor = 1;
+        } else if any_shrank && !rescue.any_family.is_empty() {
+          rescue.bucket_cursor = 2;
+        }
+      } else if was_rescue {
+        rescue.bucket_cursor = match rescue.bucket_cursor {
+          0 => 1,
+          1 => 2,
+          _ => 0,
+        };
+      }
+      let should_repace = was_rescue || rescue.due <= now;
+      (shrank, should_repace, rescue.clone())
+    };
+    if !should_repace {
+      return;
+    }
+    let [d4, d6] = delivered_on;
+    let [f4, f6] = rescue_copy.failed_at;
+    let [can_v4, can_v6] = match attempted {
+      Some([a4, a6]) => [(d4 || !a4) && f4 != Some(now), (d6 || !a6) && f6 != Some(now)],
+      None => [f4 != Some(now), f6 != Some(now)],
+    };
+    let imm4 = can_v4 && self.rescue_has_ready_on(&rescue_copy, now, [true, false]);
+    let imm6 = can_v6 && self.rescue_has_ready_on(&rescue_copy, now, [false, true]);
+    if (shrank || !was_rescue) && (imm4 || imm6) {
+      if let Some(ref mut rescue) = self.pending_rescue {
+        rescue.due = now;
+        if imm4 && !imm6 {
+          rescue.bucket_cursor = 0;
+        } else if imm6 && !imm4 {
+          rescue.bucket_cursor = 1;
+        }
+      }
+      return;
+    }
+    let until = rescue_copy.until;
+    let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
+    let next_due = if !any_ready_now {
+      earliest_floor.filter(|&f| f <= until)
+    } else {
+      next_strict_deadline(now, Duration::from_millis(100), until)
+    };
+    match next_due {
+      Some(due) => {
+        if let Some(ref mut rescue) = self.pending_rescue {
+          rescue.due = due;
+        }
+      }
+      None => self.pending_rescue = None,
+    }
+  }
+
+  /// Update `pending_rescue` after a multicast all-miss (`!any_delivered()`),
+  /// rotating across diverged buckets and advancing strictly past `now` up to
+  /// `rescue.until` so coarse clocks can never spin. Unrelated misses clear
+  /// absent-socket buckets only and never consume or discard a due rescue.
+  fn settle_pending_rescue_after_all_miss(
+    &mut self,
+    now: I,
+    no_socket: [bool; 2],
+    any_gate_shut: bool,
+    attempted: Option<[bool; 2]>,
+  ) {
+    let (a4, a6, rescue_copy) = {
+      let Some(ref mut rescue) = self.pending_rescue else {
+        return;
+      };
+      let [ns4, ns6] = no_socket;
+      let [p4, p6] = &mut rescue.per_family;
+      if ns4 {
+        *p4 = RescueRecords::default();
+      }
+      if ns6 {
+        *p6 = RescueRecords::default();
+      }
+      if rescue.is_empty() {
+        self.pending_rescue = None;
+        return;
+      }
+      let Some([a4, a6]) = attempted else {
+        return;
+      };
+      let [ref mut f4, ref mut f6] = rescue.failed_at;
+      if a4 && !ns4 {
+        *f4 = Some(now);
+      }
+      if a6 && !ns6 {
+        *f6 = Some(now);
+      }
+      rescue.bucket_cursor = match rescue.bucket_cursor {
+        0 => 1,
+        1 => 2,
+        _ => 0,
+      };
+      (a4, a6, rescue.clone())
+    };
+    let [ns4, ns6] = no_socket;
+    let [f4, f6] = rescue_copy.failed_at;
+    let alt_v4 =
+      !a4 && !ns4 && f4 != Some(now) && self.rescue_has_ready_on(&rescue_copy, now, [true, false]);
+    let alt_v6 =
+      !a6 && !ns6 && f6 != Some(now) && self.rescue_has_ready_on(&rescue_copy, now, [false, true]);
+    if alt_v4 || alt_v6 {
+      if let Some(ref mut rescue) = self.pending_rescue {
+        rescue.due = now;
+        rescue.bucket_cursor = if alt_v4 { 0 } else { 1 };
+        if now > rescue.until {
+          rescue.until = now;
+        }
+      }
+      return;
+    }
+    let until = rescue_copy.until;
+    let gate_floor = if any_gate_shut {
+      let (any_ready_now, earliest_floor, _) = self.rescue_schedule_bounds(&rescue_copy, now);
+      if any_ready_now {
+        None
+      } else {
+        earliest_floor.filter(|&f| f > now && f <= until)
+      }
+    } else {
+      None
+    };
+    let next_due =
+      gate_floor.or_else(|| next_strict_deadline(now, Duration::from_millis(100), until));
+    match next_due {
+      Some(due) => {
+        if let Some(ref mut rescue) = self.pending_rescue {
+          rescue.due = due;
+        }
+      }
+      None => self.pending_rescue = None,
+    }
   }
 
   /// Void the LIFECYCLE meaning of a live commit token at a regression to
@@ -620,6 +1193,7 @@ where
   /// SAME-name capture needs updating when a rename follows it, since the name it
   /// referred to has just been left behind.
   pub(super) fn stale_live_commit_token(&mut self, renamed_from: Option<ServiceRecords>) {
+    self.mcast_sub_kind = MulticastSubKind::Ordinary;
     let (fact, emitted) = match self.awaiting_confirm.take() {
       None => return,
       Some(AwaitingConfirm::Probe) => (StaleWireFact::Probe, None),
@@ -800,6 +1374,11 @@ where
   /// is. A datagram that stamped NO token is fire-and-forget and ungated.
   #[inline]
   pub(super) fn stamped_min_family_gap(&self) -> Duration {
+    match self.mcast_sub_kind {
+      MulticastSubKind::Rescue { min_gap, .. } => return min_gap,
+      MulticastSubKind::ProbeDefense { .. } => return Duration::ZERO,
+      MulticastSubKind::Ordinary => {}
+    }
     match &self.awaiting_confirm {
       Some(token) => token.min_family_gap(),
       None => Duration::ZERO,

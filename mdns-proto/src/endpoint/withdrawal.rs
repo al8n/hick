@@ -93,10 +93,16 @@ where
       // See `Endpoint::unregister_service` for the whole rule and the accessors
       // it closes.
       route.proto.quiesce_for_withdrawal();
+      // Transfer any pending shared-host (A / AAAA) rescue obligation to a
+      // surviving eligible same-host sibling before retiring this route so
+      // unregistering the selected sender cannot discard another sibling's
+      // live address rescue.
+      self.drain_host_rescue_handoff(key);
 
       // next_at = now (first send fires immediately); ceiling_at = now +
       // WITHDRAWAL_CEILING (hard anti-pin deadline).
       let ceiling_at = now.checked_add_duration(WITHDRAWAL_CEILING).unwrap_or(now);
+      let grace_until = now.checked_add_duration(CACHE_FLUSH_GRACE);
 
       // Route-attached item: the CURRENT (live / re-announced) name.
       // A family owes a goodbye iff IT actually advertised an instance record or
@@ -127,8 +133,13 @@ where
           owed: current_owed,
           next_at: [now, now],
           ceiling_at,
+          grace_until,
           final_attempt: [false, false],
           offered: [false, false],
+          nsec_owed: [0, 0],
+          nsec_next_at: [now, now],
+          nsec_final_attempt: [false, false],
+          nsec_offered: [false, false],
           route: Some(handle),
           // Route-attached: already holds its name via the route table (the
           // duplicate-name scan in `try_register_service`), so the detached-only
@@ -215,6 +226,7 @@ where
         return;
       }
       let ceiling_at = now.checked_add_duration(WITHDRAWAL_CEILING).unwrap_or(now);
+      let grace_until = now.checked_add_duration(CACHE_FLUSH_GRACE);
       let token = self.mint_withdrawal_token();
       self.withdrawals.push((
         token,
@@ -225,8 +237,13 @@ where
           owed,
           next_at: [now, now],
           ceiling_at,
+          grace_until,
           final_attempt: [false, false],
           offered: [false, false],
+          nsec_owed: [0, 0],
+          nsec_next_at: [now, now],
+          nsec_final_attempt: [false, false],
+          nsec_offered: [false, false],
           route: None,
           // A rename-COLLISION teardown's old name must be retracted before reuse
           // (the dead service has no live re-announcer); a SURVIVING rename's old
@@ -317,14 +334,16 @@ where
       scratch: &mut [u8],
     ) -> Option<WithdrawalTransmit> {
       loop {
-        // Select the due item with the earliest outstanding `next_at` across
-        // its due family(ies) (first index breaks ties deterministically), so
-        // an item or family repeatedly hitting short backoff never starves an
-        // earlier-due sibling or transport family when polling periodically.
+        // Select the due item + lane with the earliest outstanding `next_at`
+        // across its due family(ies) (first index, Primary before NsecOnly,
+        // breaks ties deterministically), so an item or family repeatedly
+        // hitting short backoff never starves an earlier-due sibling, family,
+        // or separated NSEC lane when polling periodically.
         struct DueCandidate<I> {
           idx: usize,
           token: WithdrawalToken,
           route: Option<ServiceHandle>,
+          lane: WithdrawalLane,
           due_v4: Option<bool>,
           due_v6: Option<bool>,
           next_v4: I,
@@ -333,40 +352,141 @@ where
         }
         let mut best: Option<DueCandidate<I>> = None;
         for (idx, (tok, w)) in self.withdrawals.iter().enumerate() {
-          let [o4, o6] = w.owed;
-          let [n4, n6] = w.next_at;
-          let [f4, f6] = w.final_attempt;
-          let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
-          let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
-          let earliest = match (d4, d6) {
-            (Some(_), Some(_)) => n4.min(n6),
-            (Some(_), None) => n4,
-            (None, Some(_)) => n6,
-            (None, None) => continue,
-          };
-          if best.as_ref().is_none_or(|b| earliest < b.earliest) {
-            best = Some(DueCandidate {
-              idx,
-              token: *tok,
-              route: w.route,
-              due_v4: d4,
-              due_v6: d6,
-              next_v4: n4,
-              next_v6: n6,
-              earliest,
-            });
+          for (lane, owed, next_at, final_attempt) in [
+            (WithdrawalLane::Primary, w.owed, w.next_at, w.final_attempt),
+            (
+              WithdrawalLane::NsecOnly,
+              w.nsec_owed,
+              w.nsec_next_at,
+              w.nsec_final_attempt,
+            ),
+          ] {
+            let [o4, o6] = owed;
+            let [n4, n6] = next_at;
+            let [f4, f6] = final_attempt;
+            let d4 = family_due(o4, n4, f4, w.ceiling_at, now);
+            let d6 = family_due(o6, n6, f6, w.ceiling_at, now);
+            let earliest = match (d4, d6) {
+              (Some(_), Some(_)) => n4.min(n6),
+              (Some(_), None) => n4,
+              (None, Some(_)) => n6,
+              (None, None) => continue,
+            };
+            if best.as_ref().is_none_or(|b| earliest < b.earliest) {
+              best = Some(DueCandidate {
+                idx,
+                token: *tok,
+                route: w.route,
+                lane,
+                due_v4: d4,
+                due_v6: d6,
+                next_v4: n4,
+                next_v6: n6,
+                earliest,
+              });
+            }
           }
         }
         let DueCandidate {
           idx,
           token,
           route,
+          lane,
           due_v4,
           due_v6,
           next_v4,
           next_v6,
           ..
         } = best?;
+
+        if lane == WithdrawalLane::NsecOnly {
+          let offer = [due_v4.is_some(), due_v6.is_some()];
+          let is_final = [due_v4 == Some(true), due_v6 == Some(true)];
+          let (debt, encoded, snapshot) = {
+            let Self {
+              services,
+              withdrawals,
+              ..
+            } = self;
+            let (_, w) = withdrawals.get(idx)?;
+            let [no4, no6] = w.nsec_owed;
+            let [off4, off6] = offer;
+            let debt = FamilyDebt::new([if off4 { no4 } else { 0 }, if off6 { no6 } else { 0 }]);
+            // Clear cache-flush on TTL=0 NSEC whenever another live route owns
+            // this instance name (e.g. a same-name replacement publishing a
+            // different NSEC bitmap), so no peer can flush the live route's
+            // distinct NSEC under RFC 6762 §10.2.
+            let flush_nsec = !services.iter().any(|(_, r)| {
+              !r.withdrawing
+                && Some(r.handle()) != route
+                && r.name().same_owner(w.records.instance())
+            });
+            let encoded = crate::service::write_goodbye(
+              &w.records,
+              scratch,
+              false,
+              false,
+              false,
+              &crate::service::EmittedSubtypes::None,
+              true,
+              core::iter::empty(),
+              core::iter::empty(),
+              true,
+              true,
+              flush_nsec,
+            );
+            let snap = encoded.is_ok().then(|| OutstandingWithdrawalOffer {
+              route: w.route,
+              records: w.records.clone(),
+              lane: WithdrawalLane::NsecOnly,
+              offer,
+              emitted: crate::service::EmittedRecords::new(
+                false,
+                false,
+                false,
+                std::vec::Vec::new(),
+                std::vec::Vec::new(),
+                false,
+                true,
+              ),
+              retracted_a: std::vec::Vec::new(),
+              retracted_aaaa: std::vec::Vec::new(),
+              ceiling_at: w.ceiling_at,
+            });
+            (debt, encoded, snap)
+          };
+          match encoded {
+            Ok(len) => {
+              if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+                w.offered = [false, false];
+                w.nsec_offered = offer;
+                let [fin4, fin6] = is_final;
+                let [wnf4, wnf6] = &mut w.nsec_final_attempt;
+                *wnf4 |= fin4;
+                *wnf6 |= fin6;
+              }
+              if let Some(snap) = snapshot {
+                self.record_outstanding_withdrawal_offer(token, snap);
+              }
+              return Some(WithdrawalTransmit::new(
+                crate::service::multicast_dst(),
+                len,
+                token,
+                debt,
+              ));
+            }
+            Err(_) => {
+              self.advance_lane_after_encode_failure(
+                idx,
+                now,
+                WithdrawalLane::NsecOnly,
+                offer,
+                is_final,
+              );
+              continue;
+            }
+          }
+        }
 
         // Sibling-retained host addresses, recomputed per transport family each
         // round into owned Vecs (releasing the `self.services` borrow before we
@@ -410,6 +530,9 @@ where
             }
             if w.owed == [0, 0] {
               w.next_at = [now, now];
+              if w.nsec_owed == [0, 0] {
+                w.nsec_next_at = [now, now];
+              }
             }
           }
           // Rescan after clearing a retained-only family's debt so its earlier
@@ -443,8 +566,13 @@ where
           offer.get(1).copied().unwrap_or(false) && due_v6 == Some(true),
         ];
 
-        let (debt, encoded) = {
-          let (_, w) = self.withdrawals.get(idx)?;
+        let (debt, encoded, snapshot) = {
+          let Self {
+            services,
+            withdrawals,
+            ..
+          } = self;
+          let (_, w) = withdrawals.get(idx)?;
           let [o4, o6] = w.owed;
           let [off4, off6] = offer;
           let [ref owned_v4, ref owned_v6] = w.owned;
@@ -459,6 +587,14 @@ where
           // not evict the sibling's surviving address.
           let flush_a = !retained_for_target.iter().any(core::net::IpAddr::is_ipv4);
           let flush_aaaa = !retained_for_target.iter().any(core::net::IpAddr::is_ipv6);
+          // Clear cache-flush on TTL=0 unique instance records (SRV, TXT, NSEC)
+          // whenever another live route owns this instance name (e.g. a
+          // same-name replacement publishing changed RDATA inside RFC 6762
+          // §10.2's 1-second grace window), so peers evict only the stale old
+          // identity without flushing the live replacement's records.
+          let flush_instance = !services.iter().any(|(_, r)| {
+            !r.withdrawing && Some(r.handle()) != route && r.name().same_owner(w.records.instance())
+          });
           let encoded = crate::service::write_goodbye(
             &w.records,
             scratch,
@@ -466,6 +602,7 @@ where
             target.srv(),
             target.txt(),
             target.emitted_subtypes(),
+            target.nsec(),
             target
               .a_slice()
               .iter()
@@ -478,17 +615,46 @@ where
               .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip))),
             flush_a,
             flush_aaaa,
+            flush_instance,
           );
-          (debt, encoded)
+          let snap = encoded.is_ok().then(|| {
+            let retracted_a = target
+              .a_slice()
+              .iter()
+              .copied()
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V4(*ip)))
+              .collect();
+            let retracted_aaaa = target
+              .aaaa_slice()
+              .iter()
+              .copied()
+              .filter(|ip| !retained_for_target.contains(&core::net::IpAddr::V6(*ip)))
+              .collect();
+            OutstandingWithdrawalOffer {
+              route: w.route,
+              records: w.records.clone(),
+              lane: WithdrawalLane::Primary,
+              offer,
+              emitted: target.clone(),
+              retracted_a,
+              retracted_aaaa,
+              ceiling_at: w.ceiling_at,
+            }
+          });
+          (debt, encoded, snap)
         };
         match encoded {
           Ok(len) => {
             if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+              w.nsec_offered = [false, false];
               w.offered = offer;
               let [fin4, fin6] = is_final;
               let [wf4, wf6] = &mut w.final_attempt;
               *wf4 |= fin4;
               *wf6 |= fin6;
+            }
+            if let Some(snap) = snapshot {
+              self.record_outstanding_withdrawal_offer(token, snap);
             }
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
@@ -496,6 +662,42 @@ where
               token,
               debt,
             ));
+          }
+          Err(crate::error::EncodeError::BufferTooSmall(_)) => {
+            // If the combined goodbye (positive records + trailing NSEC)
+            // overflowed `scratch`, split NSEC into its independent withdrawal
+            // lane so neither positive records nor the TTL=0 NSEC are discarded
+            // when a prior announcement + KAS-filtered response unioned them.
+            let mut split_any = false;
+            if let Some((_, w)) = self.withdrawals.get_mut(idx) {
+              let [off4, off6] = offer;
+              let [owned4, owned6] = &mut w.owned;
+              let [o4, o6] = w.owed;
+              let [n4, n6] = w.next_at;
+              let [f4, f6] = w.final_attempt;
+              let [no4, no6] = &mut w.nsec_owed;
+              let [nn4, nn6] = &mut w.nsec_next_at;
+              let [nf4, nf6] = &mut w.nsec_final_attempt;
+              if off4 && owned4.nsec() && family_has_positive(owned4, &retained_v4) {
+                owned4.clear_nsec();
+                *no4 = (*no4).max(o4);
+                *nn4 = n4;
+                *nf4 = f4;
+                split_any = true;
+              }
+              if off6 && owned6.nsec() && family_has_positive(owned6, &retained_v6) {
+                owned6.clear_nsec();
+                *no6 = (*no6).max(o6);
+                *nn6 = n6;
+                *nf6 = f6;
+                split_any = true;
+              }
+            }
+            if split_any {
+              continue;
+            }
+            self.advance_after_encode_failure(idx, now, offer, is_final);
+            continue;
           }
           Err(_) => {
             self.advance_after_encode_failure(idx, now, offer, is_final);
@@ -505,11 +707,7 @@ where
       }
     }
 
-    /// Encode-failure scan-progress for one withdrawal item.
-    ///
-    /// Pushes only the families attempted in `offer` past `now` (or marks their
-    /// `final_attempt` flag when past ceiling) so an unencodable goodbye cannot
-    /// head-of-line block other items or the other family's distinct payload.
+    /// Encode-failure scan-progress for the primary lane of one withdrawal item.
     pub(crate) fn advance_after_encode_failure(
       &mut self,
       idx: usize,
@@ -517,14 +715,34 @@ where
       offer: [bool; 2],
       is_final: [bool; 2],
     ) {
+      self.advance_lane_after_encode_failure(idx, now, WithdrawalLane::Primary, offer, is_final);
+    }
+
+    /// Encode-failure scan-progress for one withdrawal item lane.
+    ///
+    /// Pushes only the families attempted in `offer` past `now` (or marks their
+    /// `final_attempt` flag when past ceiling) so an unencodable goodbye cannot
+    /// head-of-line block other items, the other lane, or the other family's
+    /// distinct payload.
+    fn advance_lane_after_encode_failure(
+      &mut self,
+      idx: usize,
+      now: I,
+      lane: WithdrawalLane,
+      offer: [bool; 2],
+      is_final: [bool; 2],
+    ) {
       let Some((_, w)) = self.withdrawals.get_mut(idx) else {
         return;
       };
       w.offered = [false, false];
+      w.nsec_offered = [false, false];
       let [off4, off6] = offer;
       let [fin4, fin6] = is_final;
-      let [n4, n6] = &mut w.next_at;
-      let [f4, f6] = &mut w.final_attempt;
+      let ([n4, n6], [f4, f6]) = match lane {
+        WithdrawalLane::Primary => (&mut w.next_at, &mut w.final_attempt),
+        WithdrawalLane::NsecOnly => (&mut w.nsec_next_at, &mut w.nsec_final_attempt),
+      };
       let next_due = next_schedule_after(now, WITHDRAWAL_RETRY_BACKOFF, w.ceiling_at);
       for (offered, final_flag, next_at, final_attempt) in
         [(off4, fin4, n4, f4), (off6, fin6, n6, f6)]
@@ -571,7 +789,7 @@ where
       a: &[Ipv4Addr],
       aaaa: &[Ipv6Addr],
     ) {
-      let name = {
+      let (name, has_subtypes) = {
         let Some((_, route)) = self.services.iter_mut().find(|(_, r)| r.handle() == handle) else {
           return;
         };
@@ -583,10 +801,19 @@ where
           slot.clear();
           slot.extend_from_slice(aaaa);
         }
-        route.name().clone()
+        (route.name().clone(), !route.subtypes.is_empty())
       };
       if fully_announced {
-        self.reclaim_detached_goodbyes(handle, &name);
+        let full = crate::service::EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          has_subtypes,
+          true,
+        );
+        self.reclaim_detached_goodbyes(handle, &name, &full, [None, None], true);
       }
     }
 
@@ -635,7 +862,17 @@ where
     ///
     /// A no-op unless something is actually draining for `name`: the common
     /// announce confirm never reads the replacement's record set.
-    pub(crate) fn reclaim_detached_goodbyes(&mut self, handle: ServiceHandle, name: &Name) {
+    pub(crate) fn reclaim_detached_goodbyes(
+      &mut self,
+      handle: ServiceHandle,
+      name: &Name,
+      emitted: &crate::service::EmittedRecords,
+      accepted_at: [Option<I>; 2],
+      past_grace_override: bool,
+    ) {
+      if accepted_at.iter().all(Option::is_none) && !past_grace_override {
+        return;
+      }
       if !self
         .withdrawals
         .iter()
@@ -643,54 +880,84 @@ where
       {
         return;
       }
-      // WHAT THE REPLACEMENT ITSELF ASSERTS at a shared owner name — its service
-      // type and its subtype browse names, as registered. The route was resolved
-      // a moment ago by the only caller, so this cannot miss; if it ever did,
-      // cancelling nothing is the safe answer, because "superseded" is a claim
-      // about the replacement's records and there would be none to read.
+      // WHAT THE REPLACEMENT ITSELF ASSERTS — its service type, subtype browse
+      // names, SRV, TXT, and §6.1 instance NSEC bitmap. The route was resolved a
+      // moment ago by the caller, so this cannot miss; if it ever did,
+      // cancelling nothing is the safe answer.
       let Some((_, route)) = self.services.iter().find(|(_, r)| r.handle() == handle) else {
         return;
       };
-      let (service_type, subtypes) = (route.service_type().clone(), route.subtypes.clone());
+      let repl_records = route.proto.records().clone();
+      let emitted_subtypes = resolved_subtypes(&repl_records, emitted.emitted_subtypes());
       self.withdrawals.retain_mut(|(_, item)| {
         if !reclaimable_for(item, name) {
           return true;
         }
-        // A shared PTR survives iff the replacement publishes no record at its
-        // owner name. Their rdata needs no comparison: both PTRs point at the
-        // instance name, and that the two names are the same is what put this
-        // item in scope.
-        let type_ptr = !item.records.service_type().same_owner(&service_type);
-        item
+        let same_type_ptr = item
           .records
-          .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
-        let subtypes_left = !item.records.subtype_names().is_empty();
-        for ((half, debt), offered) in item
+          .service_type()
+          .same_owner(repl_records.service_type());
+        let same_srv = crate::service::respond::same_srv_rdata(&item.records, &repl_records);
+        let same_txt = crate::service::respond::same_txt_rdata(&item.records, &repl_records);
+        let same_nsec = crate::service::respond::same_nsec_bitmap(&item.records, &repl_records);
+        let configured_subtypes = item.records.subtype_names();
+        for ((((half, mcast), (debt, offered)), (nsec_debt, nsec_off)), fam_at) in item
           .owned
           .iter_mut()
-          .zip(item.owed.iter_mut())
-          .zip(item.offered.iter_mut())
+          .zip(item.multicast.iter_mut())
+          .zip(item.owed.iter_mut().zip(item.offered.iter_mut()))
+          .zip(item.nsec_owed.iter_mut().zip(item.nsec_offered.iter_mut()))
+          .zip(accepted_at)
         {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          if !past_grace_override && fam_at.is_none() {
+            continue;
+          }
+          // Identical RDATA records are retired immediately on the delivered
+          // family so the predecessor goodbye never deletes the live
+          // replacement's records. Changed unique identities (SRV, TXT, NSEC)
+          // are protected from cache-flush during RFC 6762 §10.2's 1-second
+          // grace window, so they keep draining explicitly with TTL=0
+          // (cache-flush=false) until a confirmed multicast send emits that
+          // RRtype at or after `grace_until`.
+          let past_grace = past_grace_override
+            || fam_at.is_some_and(|at| item.grace_until.is_some_and(|g| at >= g));
+          let clear_ptr = emitted.ptr() && same_type_ptr;
+          let clear_srv = emitted.srv() && (same_srv || past_grace);
+          let clear_txt = emitted.txt() && (same_txt || past_grace);
+          let clear_nsec = emitted.nsec() && (same_nsec || past_grace);
+          half.clear_superseded(
+            clear_ptr,
+            clear_srv,
+            clear_txt,
+            configured_subtypes,
+            emitted_subtypes,
+            clear_nsec,
+          );
+          mcast.clear_superseded(
+            clear_ptr,
+            clear_srv,
+            clear_txt,
+            configured_subtypes,
+            emitted_subtypes,
+            clear_nsec,
+          );
           // A family left with nothing to retract owes no further round, and
           // must not be sent one: it would carry the OTHER family's surviving
-          // PTR as a TTL=0 record this family never advertised, which is the
-          // over-withdrawal `owed_per_family` closes at the item's birth.
+          // PTR or NSEC as a TTL=0 record this family never advertised, which
+          // is the over-withdrawal `owed_per_family` closes at the item's
+          // birth.
           if half.is_empty() {
             *debt = 0;
             *offered = false;
           }
+          if clear_nsec {
+            *nsec_debt = 0;
+            *nsec_off = false;
+          }
         }
-        // …and the SCREEN's half narrows in lockstep, so it never answers for
-        // more than the goodbye half does. `multicast` is a subset of `owned` by
-        // construction and this keeps it one; what either stops answering for,
-        // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
-        for half in item.multicast.iter_mut() {
-          half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
-        }
-        // Kept only while some family still owes a record the announcement
-        // cannot supersede. Otherwise this IS the whole-item cancel.
-        item.owed != [0, 0]
+        // Kept only while some family still owes a record the replacement's
+        // confirmed multicast traffic has not superseded.
+        item.owed != [0, 0] || item.nsec_owed != [0, 0]
       });
     }
 
@@ -804,49 +1071,526 @@ where
       v4: FamilyAttempt<I>,
       v6: FamilyAttempt<I>,
     ) {
-      let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
+      let taken_offer = self
+        .outstanding_withdrawal_offers
+        .iter()
+        .position(|(t, _)| *t == token)
+        .map(|pos| self.outstanding_withdrawal_offers.remove(pos).1);
+
+      if let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) {
+        let offered_primary = core::mem::take(&mut w.offered);
+        let offered_nsec = core::mem::take(&mut w.nsec_offered);
+        let active = if offered_primary != [false, false] {
+          Some((offered_primary, &mut w.owed, &mut w.next_at))
+        } else if offered_nsec != [false, false] {
+          Some((offered_nsec, &mut w.nsec_owed, &mut w.nsec_next_at))
+        } else {
+          None
+        };
+        if let Some((offered, lane_owed, lane_next_at)) = active {
+          let mut progressed = false;
+          // Apply outcomes only to families that were actually offered this
+          // round AND still owe debt, preserving independent per-family retry
+          // schedules when tailored single-family payloads or a separated NSEC
+          // lane were emitted.
+          for ((debt, attempt), was_offered) in lane_owed.iter_mut().zip([v4, v6]).zip(offered) {
+            if !was_offered || *debt == 0 {
+              continue;
+            }
+            match WithdrawalSend::project(attempt) {
+              WithdrawalSend::Sent => {
+                *debt = debt.saturating_sub(1);
+                progressed = true;
+              }
+              WithdrawalSend::Retry => {}
+              WithdrawalSend::WriteOff => *debt = 0,
+            }
+          }
+          if *lane_owed == [0, 0] {
+            // Every family's debt on this lane is settled: expose an immediate
+            // deadline so a deadline-driven caller drains and frees the route
+            // once both lanes settle without waiting another resend interval or
+            // ceiling.
+            *lane_next_at = [now, now];
+            if w.owed == [0, 0] && w.nsec_owed == [0, 0] {
+              w.next_at = [now, now];
+              w.nsec_next_at = [now, now];
+            }
+          } else {
+            let gap = if progressed {
+              WITHDRAWAL_INTERVAL
+            } else {
+              WITHDRAWAL_RETRY_BACKOFF
+            };
+            let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
+            let [off4, off6] = offered;
+            let [n4, n6] = lane_next_at;
+            for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
+              if was_offered {
+                *next_at = next_due;
+              }
+            }
+          }
+        }
+      }
+
+      if let Some(offer) = taken_offer {
+        let [off4, off6] = offer.offer;
+        let sent_on = [
+          off4 && matches!(WithdrawalSend::project(v4), WithdrawalSend::Sent),
+          off6 && matches!(WithdrawalSend::project(v6), WithdrawalSend::Sent),
+        ];
+        if sent_on != [false, false] {
+          self.schedule_goodbye_rescues_for_offer(&offer, sent_on, now);
+        }
+      }
+    }
+
+    fn record_outstanding_withdrawal_offer(
+      &mut self,
+      token: WithdrawalToken,
+      offer: OutstandingWithdrawalOffer<I>,
+    ) {
+      if let Some((_, slot)) = self
+        .outstanding_withdrawal_offers
+        .iter_mut()
+        .find(|(t, _)| *t == token)
+      {
+        *slot = offer;
+      } else {
+        self.outstanding_withdrawal_offers.push((token, offer));
+      }
+    }
+
+    /// Schedule targeted, RFC 6762 §6-paced §10.1 goodbye rescue reassertions
+    /// for any live route holding unexpired multicast exposure of an identical
+    /// record that `offer` just transmitted with TTL=0.
+    ///
+    /// Records whose unexpired exposure sits on the OPPOSITE transport from the
+    /// goodbye enter the `any_family` bucket (rescuing dual-stack shared-cache
+    /// peers), while records whose unexpired exposure sits on the SAME
+    /// transport as the goodbye (intervening-reclaim race between
+    /// `poll_withdrawal_transmit` and `note_withdrawal_result`) enter that
+    /// transport's `per_family` bucket so each record is cleared only once
+    /// confirmed on that transport.
+    fn schedule_goodbye_rescues_for_offer(
+      &mut self,
+      offer: &OutstandingWithdrawalOffer<I>,
+      sent_on: [bool; 2],
+      now: I,
+    ) {
+      let [sent_v4, sent_v6] = sent_on;
+      let classify = |fresh: [bool; 2]| -> (bool, bool, bool) {
+        let [f4, f6] = fresh;
+        let need_v4 = sent_v4 && f4;
+        let need_v6 = sent_v6 && f6;
+        let need_any = (sent_v4 && f6) || (sent_v6 && f4);
+        (need_any, need_v4, need_v6)
+      };
+      let merge_times = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+        let [d4, d6] = dst;
+        let [s4, s6] = src;
+        if let Some(c) = s4 {
+          *d4 = Some(match *d4 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
+        if let Some(c) = s6 {
+          *d6 = Some(match *d6 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
+      };
+
+      match offer.route {
+        Some(handle) => {
+          if offer.lane != WithdrawalLane::Primary {
+            return;
+          }
+          // Shared-host A rescue: aggregate unexpired multicast exposure across
+          // ALL live same-host siblings BEFORE classifying required transports
+          // so one sibling's cross-family obligation can never shadow another
+          // sibling's same-family requirement, then pick one deterministic
+          // authoritative sender to rescue the COMPLETE distinct A RRset
+          // (RFC 6762 §10.2) paced against every other sibling's latest send.
+          if !offer.retracted_a.is_empty() {
+            let mut fresh_v4 = false;
+            let mut fresh_v6 = false;
+            let mut chosen_key: Option<usize> = None;
+            let mut chosen_has_rescue = false;
+            let mut chosen_exposed = false;
+            let mut chosen_raw = u32::MAX;
+            for (key, r) in self.services.iter() {
+              if r.withdrawing
+                || r.handle() == handle
+                || !r.host().same_owner(offer.records.host())
+                || r.proto.records().a_addrs_slice().is_empty()
+              {
+                continue;
+              }
+              let mut sib_exposed = false;
+              for ip in &offer.retracted_a {
+                let [f4, f6] = r.proto.unexpired_multicast_a(*ip, now);
+                fresh_v4 |= f4;
+                fresh_v6 |= f6;
+                sib_exposed |= f4 || f6;
+              }
+              if !r.proto.can_send_goodbye_rescue() {
+                continue;
+              }
+              let has_rescue = r.proto.has_pending_rescue();
+              let raw = r.handle().raw();
+              let better = chosen_key.is_none()
+                || (has_rescue && !chosen_has_rescue)
+                || (has_rescue == chosen_has_rescue && sib_exposed && !chosen_exposed)
+                || (has_rescue == chosen_has_rescue
+                  && sib_exposed == chosen_exposed
+                  && raw < chosen_raw);
+              if better {
+                chosen_key = Some(key);
+                chosen_has_rescue = has_rescue;
+                chosen_exposed = sib_exposed;
+                chosen_raw = raw;
+              }
+            }
+            let (need_any, need_v4, need_v6) = classify([fresh_v4, fresh_v6]);
+            if (need_any || need_v4 || need_v6)
+              && let Some(key) = chosen_key
+            {
+              let mut peer_sent = [None, None];
+              for (k, r) in self.services.iter() {
+                if k == key
+                  || r.withdrawing
+                  || r.handle() == handle
+                  || !r.host().same_owner(offer.records.host())
+                  || r.proto.records().a_addrs_slice().is_empty()
+                {
+                  continue;
+                }
+                merge_times(&mut peer_sent, r.proto.latest_multicast_a_spacing());
+              }
+              if let Some(r) = self.services.get_mut(key) {
+                let mut any_rec = crate::service::RescueRecords::default();
+                let mut v4_rec = crate::service::RescueRecords::default();
+                let mut v6_rec = crate::service::RescueRecords::default();
+                any_rec.a = need_any;
+                v4_rec.a = need_v4;
+                v6_rec.a = need_v6;
+                r.proto.schedule_goodbye_rescue(
+                  now,
+                  any_rec,
+                  [v4_rec, v6_rec],
+                  peer_sent,
+                  [None, None],
+                );
+              }
+            }
+          }
+          // Shared-host AAAA rescue: symmetric complete-RRset aggregation.
+          if !offer.retracted_aaaa.is_empty() {
+            let mut fresh_v4 = false;
+            let mut fresh_v6 = false;
+            let mut chosen_key: Option<usize> = None;
+            let mut chosen_has_rescue = false;
+            let mut chosen_exposed = false;
+            let mut chosen_raw = u32::MAX;
+            for (key, r) in self.services.iter() {
+              if r.withdrawing
+                || r.handle() == handle
+                || !r.host().same_owner(offer.records.host())
+                || r.proto.records().aaaa_addrs_slice().is_empty()
+              {
+                continue;
+              }
+              let mut sib_exposed = false;
+              for ip in &offer.retracted_aaaa {
+                let [f4, f6] = r.proto.unexpired_multicast_aaaa(*ip, now);
+                fresh_v4 |= f4;
+                fresh_v6 |= f6;
+                sib_exposed |= f4 || f6;
+              }
+              if !r.proto.can_send_goodbye_rescue() {
+                continue;
+              }
+              let has_rescue = r.proto.has_pending_rescue();
+              let raw = r.handle().raw();
+              let better = chosen_key.is_none()
+                || (has_rescue && !chosen_has_rescue)
+                || (has_rescue == chosen_has_rescue && sib_exposed && !chosen_exposed)
+                || (has_rescue == chosen_has_rescue
+                  && sib_exposed == chosen_exposed
+                  && raw < chosen_raw);
+              if better {
+                chosen_key = Some(key);
+                chosen_has_rescue = has_rescue;
+                chosen_exposed = sib_exposed;
+                chosen_raw = raw;
+              }
+            }
+            let (need_any, need_v4, need_v6) = classify([fresh_v4, fresh_v6]);
+            if (need_any || need_v4 || need_v6)
+              && let Some(key) = chosen_key
+            {
+              let mut peer_sent = [None, None];
+              for (k, r) in self.services.iter() {
+                if k == key
+                  || r.withdrawing
+                  || r.handle() == handle
+                  || !r.host().same_owner(offer.records.host())
+                  || r.proto.records().aaaa_addrs_slice().is_empty()
+                {
+                  continue;
+                }
+                merge_times(&mut peer_sent, r.proto.latest_multicast_aaaa_spacing());
+              }
+              if let Some(r) = self.services.get_mut(key) {
+                let mut any_rec = crate::service::RescueRecords::default();
+                let mut v4_rec = crate::service::RescueRecords::default();
+                let mut v6_rec = crate::service::RescueRecords::default();
+                any_rec.aaaa = need_any;
+                v4_rec.aaaa = need_v4;
+                v6_rec.aaaa = need_v6;
+                r.proto.schedule_goodbye_rescue(
+                  now,
+                  any_rec,
+                  [v4_rec, v6_rec],
+                  [None, None],
+                  peer_sent,
+                );
+              }
+            }
+          }
+        }
+        None => {
+          for (_, r) in self.services.iter_mut() {
+            if r.withdrawing || !r.name().same_owner(offer.records.instance()) {
+              continue;
+            }
+            let (any_rec, v4_rec, v6_rec) = {
+              let repl_rec = r.proto.records();
+              let mut any_rec = crate::service::RescueRecords::default();
+              let mut v4_rec = crate::service::RescueRecords::default();
+              let mut v6_rec = crate::service::RescueRecords::default();
+              match offer.lane {
+                WithdrawalLane::NsecOnly => {
+                  if crate::service::respond::same_nsec_bitmap(&offer.records, repl_rec) {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_nsec(now));
+                    any_rec.nsec |= a;
+                    v4_rec.nsec |= f4;
+                    v6_rec.nsec |= f6;
+                  }
+                }
+                WithdrawalLane::Primary => {
+                  if offer.emitted.ptr()
+                    && offer
+                      .records
+                      .service_type()
+                      .same_owner(repl_rec.service_type())
+                  {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_ptr(now));
+                    any_rec.ptr |= a;
+                    v4_rec.ptr |= f4;
+                    v6_rec.ptr |= f6;
+                  }
+                  if offer.emitted.srv()
+                    && crate::service::respond::same_srv_rdata(&offer.records, repl_rec)
+                  {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_srv(now));
+                    any_rec.srv |= a;
+                    v4_rec.srv |= f4;
+                    v6_rec.srv |= f6;
+                  }
+                  if offer.emitted.txt()
+                    && crate::service::respond::same_txt_rdata(&offer.records, repl_rec)
+                  {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_txt(now));
+                    any_rec.txt |= a;
+                    v4_rec.txt |= f4;
+                    v6_rec.txt |= f6;
+                  }
+                  if offer.emitted.nsec()
+                    && crate::service::respond::same_nsec_bitmap(&offer.records, repl_rec)
+                  {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_nsec(now));
+                    any_rec.nsec |= a;
+                    v4_rec.nsec |= f4;
+                    v6_rec.nsec |= f6;
+                  }
+                  for sub in resolved_subtypes(&offer.records, offer.emitted.emitted_subtypes()) {
+                    let (a, f4, f6) = classify(r.proto.unexpired_multicast_subtype(sub, now));
+                    if a && !any_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      any_rec.subtypes.push(sub.clone());
+                    }
+                    if f4 && !v4_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      v4_rec.subtypes.push(sub.clone());
+                    }
+                    if f6 && !v6_rec.subtypes.iter().any(|s| s.same_owner(sub)) {
+                      v6_rec.subtypes.push(sub.clone());
+                    }
+                  }
+                }
+              }
+              (any_rec, v4_rec, v6_rec)
+            };
+            if !any_rec.is_empty() || !v4_rec.is_empty() || !v6_rec.is_empty() {
+              r.proto.schedule_goodbye_rescue(
+                now,
+                any_rec,
+                [v4_rec, v6_rec],
+                [None, None],
+                [None, None],
+              );
+            }
+          }
+        }
+      }
+    }
+
+    /// Drain any pending shared-host (A / AAAA) rescue handoff stashed by the
+    /// service at `key` (after withdrawal quiescing, rename, or conflict
+    /// revert) and transfer it to a surviving eligible same-host sibling.
+    pub(crate) fn drain_host_rescue_handoff(&mut self, key: usize) {
+      let Some((host, handoff, a_spaced, aaaa_spaced, a_rescue, aaaa_rescue)) =
+        self.services.get_mut(key).and_then(|route| {
+          route.proto.take_host_rescue_handoff().map(|h| {
+            (
+              route.host().clone(),
+              h,
+              route.proto.latest_multicast_a_spacing(),
+              route.proto.latest_multicast_aaaa_spacing(),
+              route.proto.latest_rescue_a_spacing(),
+              route.proto.latest_rescue_aaaa_spacing(),
+            )
+          })
+        })
+      else {
         return;
       };
-      let offered = core::mem::take(&mut w.offered);
-      if offered == [false, false] {
-        return;
-      }
-      let mut progressed = false;
-      // Apply outcomes only to families that were actually offered this round
-      // AND still owe debt, preserving independent per-family retry schedules
-      // when tailored single-family payloads were emitted.
-      let owed = &mut w.owed;
-      for ((debt, attempt), was_offered) in owed.iter_mut().zip([v4, v6]).zip(offered) {
-        if !was_offered || *debt == 0 {
+      self.transfer_host_rescue_handoff(
+        Some(key),
+        &host,
+        handoff,
+        a_spaced,
+        aaaa_spaced,
+        a_rescue,
+        aaaa_rescue,
+      );
+    }
+
+    /// Transfer a [`crate::service::HostRescueHandoff`] to the best eligible
+    /// surviving same-host sibling(s), preserving the original `due`, `until`,
+    /// per-family masks, and post-handoff §6 spacing across all siblings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn transfer_host_rescue_handoff(
+      &mut self,
+      exclude_key: Option<usize>,
+      host: &Name,
+      handoff: crate::service::HostRescueHandoff<I>,
+      retiring_a_spaced: [Option<I>; 2],
+      retiring_aaaa_spaced: [Option<I>; 2],
+      retiring_a_rescue: [Option<I>; 2],
+      retiring_aaaa_rescue: [Option<I>; 2],
+    ) {
+      let merge_times = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+        let [d4, d6] = dst;
+        let [s4, s6] = src;
+        if let Some(c) = s4 {
+          *d4 = Some(match *d4 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
+        if let Some(c) = s6 {
+          *d6 = Some(match *d6 {
+            Some(prev) if prev >= c => prev,
+            _ => c,
+          });
+        }
+      };
+      for is_a in [true, false] {
+        let has_rr = if is_a {
+          handoff.has_a()
+        } else {
+          handoff.has_aaaa()
+        };
+        if !has_rr {
           continue;
         }
-        match WithdrawalSend::project(attempt) {
-          WithdrawalSend::Sent => {
-            *debt = debt.saturating_sub(1);
-            progressed = true;
+        let mut chosen_key: Option<usize> = None;
+        let mut chosen_has_rescue = false;
+        let mut chosen_raw = u32::MAX;
+        for (k, r) in self.services.iter() {
+          let publishes = if is_a {
+            !r.proto.records().a_addrs_slice().is_empty()
+          } else {
+            !r.proto.records().aaaa_addrs_slice().is_empty()
+          };
+          if Some(k) == exclude_key
+            || r.withdrawing
+            || !r.host().same_owner(host)
+            || !publishes
+            || !r.proto.can_send_goodbye_rescue()
+          {
+            continue;
           }
-          WithdrawalSend::Retry => {}
-          WithdrawalSend::WriteOff => *debt = 0,
+          let has_rescue = r.proto.has_pending_rescue();
+          let raw = r.handle().raw();
+          let better = chosen_key.is_none()
+            || (has_rescue && !chosen_has_rescue)
+            || (has_rescue == chosen_has_rescue && raw < chosen_raw);
+          if better {
+            chosen_key = Some(k);
+            chosen_has_rescue = has_rescue;
+            chosen_raw = raw;
+          }
         }
-      }
-      if w.owed == [0, 0] {
-        // Every family's debt is settled: expose an immediate deadline so a
-        // deadline-driven caller drains and frees the route without waiting
-        // another resend interval or the anti-pin ceiling.
-        w.next_at = [now, now];
-        return;
-      }
-      let gap = if progressed {
-        WITHDRAWAL_INTERVAL
-      } else {
-        WITHDRAWAL_RETRY_BACKOFF
-      };
-      let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
-      let [off4, off6] = offered;
-      let [n4, n6] = &mut w.next_at;
-      for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
-        if was_offered {
-          *next_at = next_due;
+        if let Some(key) = chosen_key {
+          let mut peer_spaced = if is_a {
+            retiring_a_spaced
+          } else {
+            retiring_aaaa_spaced
+          };
+          let mut peer_rescue = if is_a {
+            retiring_a_rescue
+          } else {
+            retiring_aaaa_rescue
+          };
+          for (k, r) in self.services.iter() {
+            let publishes = if is_a {
+              !r.proto.records().a_addrs_slice().is_empty()
+            } else {
+              !r.proto.records().aaaa_addrs_slice().is_empty()
+            };
+            if k == key
+              || Some(k) == exclude_key
+              || r.withdrawing
+              || !r.host().same_owner(host)
+              || !publishes
+            {
+              continue;
+            }
+            if is_a {
+              merge_times(&mut peer_spaced, r.proto.latest_multicast_a_spacing());
+              merge_times(&mut peer_rescue, r.proto.latest_rescue_a_spacing());
+            } else {
+              merge_times(&mut peer_spaced, r.proto.latest_multicast_aaaa_spacing());
+              merge_times(&mut peer_rescue, r.proto.latest_rescue_aaaa_spacing());
+            }
+          }
+          if let Some(r) = self.services.get_mut(key) {
+            r.proto.adopt_host_rescue_handoff(
+              is_a,
+              if is_a { handoff.any_a } else { handoff.any_aaaa },
+              if is_a { handoff.v4_a } else { handoff.v4_aaaa },
+              if is_a { handoff.v6_a } else { handoff.v6_aaaa },
+              handoff.due,
+              handoff.until,
+              peer_spaced,
+              peer_rescue,
+            );
+          }
         }
       }
     }
@@ -897,9 +1641,12 @@ where
         .withdrawals
         .iter()
         .filter(|(_, w)| {
-          let [o4, o6] = w.owed;
-          let [f4, f6] = w.final_attempt;
-          w.owed == [0, 0] || (now >= w.ceiling_at && (o4 == 0 || f4) && (o6 == 0 || f6))
+          let lane_done = |owed: [u8; 2], fin: [bool; 2]| {
+            let [o4, o6] = owed;
+            let [f4, f6] = fin;
+            owed == [0, 0] || (now >= w.ceiling_at && (o4 == 0 || f4) && (o6 == 0 || f6))
+          };
+          lane_done(w.owed, w.final_attempt) && lane_done(w.nsec_owed, w.nsec_final_attempt)
         })
         .map(|(t, _)| *t)
         .collect();
@@ -910,6 +1657,11 @@ where
           continue;
         };
         let (_, item) = self.withdrawals.remove(pos);
+        if item.offered == [false, false] && item.nsec_offered == [false, false] {
+          self
+            .outstanding_withdrawal_offers
+            .retain(|(t, _)| *t != token);
+        }
         let route = item.route;
         // This item was the last resident copy of a record set this endpoint
         // asserted, and a route-attached one is about to release its owner names
@@ -945,6 +1697,14 @@ where
         }
         out.extend(core::iter::once(handle));
       }
+      // Sweep any abandoned unconfirmed withdrawal offers well past their
+      // anti-pin ceiling so memory stays bounded if a caller never confirms.
+      self.outstanding_withdrawal_offers.retain(|(_, offer)| {
+        offer
+          .ceiling_at
+          .checked_add_duration(WITHDRAWAL_CEILING)
+          .is_none_or(|expire_at| now < expire_at)
+      });
     }
   }
 
@@ -978,9 +1738,15 @@ where
     // production `note_withdrawal_result` strictly consumes recorded offers.
     if let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token)
       && w.offered == [false, false]
+      && w.nsec_offered == [false, false]
     {
       let [o4, o6] = w.owed;
-      w.offered = [o4 > 0, o6 > 0];
+      if w.owed != [0, 0] {
+        w.offered = [o4 > 0, o6 > 0];
+      } else {
+        let [no4, no6] = w.nsec_owed;
+        w.nsec_offered = [no4 > 0, no6 > 0];
+      }
     }
     self.note_withdrawal_result(token, now, v4.as_attempt(now), v6.as_attempt(now));
   }
@@ -1010,7 +1776,11 @@ where
       .withdrawals
       .iter()
       .find(|(_, w)| w.route == Some(handle))
-      .map(|(_, w)| w.owed)
+      .map(|(_, w)| {
+        let [o4, o6] = w.owed;
+        let [no4, no6] = w.nsec_owed;
+        [o4.max(no4), o6.max(no6)]
+      })
   }
 
   /// Test-only: the PER-FAMILY resend budget (`[v4, v6]`) of the DETACHED
@@ -1029,7 +1799,11 @@ where
             .as_str()
             .eq_ignore_ascii_case(instance.as_str())
       })
-      .map(|(_, w)| w.owed)
+      .map(|(_, w)| {
+        let [o4, o6] = w.owed;
+        let [no4, no6] = w.nsec_owed;
+        [o4.max(no4), o6.max(no6)]
+      })
   }
 
   /// Test-only: the next scheduled send time of the ROUTE-attached withdrawal
@@ -1043,12 +1817,18 @@ where
       .map(|(_, w)| {
         let [o4, o6] = w.owed;
         let [n4, n6] = w.next_at;
-        match (o4 > 0, o6 > 0) {
-          (true, true) => n4.min(n6),
-          (true, false) => n4,
-          (false, true) => n6,
-          (false, false) => n4.min(n6),
+        let [no4, no6] = w.nsec_owed;
+        let [nn4, nn6] = w.nsec_next_at;
+        let mut earliest: Option<I> = None;
+        for (owed, next) in [(o4, n4), (o6, n6), (no4, nn4), (no6, nn6)] {
+          if owed > 0 {
+            earliest = Some(match earliest {
+              Some(prev) if prev <= next => prev,
+              _ => next,
+            });
+          }
         }
+        earliest.unwrap_or_else(|| n4.min(n6).min(nn4).min(nn6))
       })
   }
 }
@@ -1109,7 +1889,7 @@ cfg_heap! {
     }
   }
 
-  fn family_has_retractable(
+  fn family_has_positive(
     owned: &crate::service::EmittedRecords,
     retained: &[core::net::IpAddr],
   ) -> bool {
@@ -1125,6 +1905,13 @@ cfg_heap! {
         .aaaa_slice()
         .iter()
         .any(|ip| !retained.contains(&core::net::IpAddr::V6(*ip)))
+  }
+
+  fn family_has_retractable(
+    owned: &crate::service::EmittedRecords,
+    retained: &[core::net::IpAddr],
+  ) -> bool {
+    owned.nsec() || family_has_positive(owned, retained)
   }
 
   fn resolved_subtypes<'a>(
@@ -1145,7 +1932,11 @@ cfg_heap! {
     v6: &crate::service::EmittedRecords,
     retained_v6: &[core::net::IpAddr],
   ) -> bool {
-    if v4.ptr() != v6.ptr() || v4.srv() != v6.srv() || v4.txt() != v6.txt() {
+    if v4.ptr() != v6.ptr()
+      || v4.srv() != v6.srv()
+      || v4.txt() != v6.txt()
+      || v4.nsec() != v6.nsec()
+    {
       return false;
     }
     let subs4 = resolved_subtypes(records, v4.emitted_subtypes());
@@ -1211,10 +2002,8 @@ cfg_heap! {
   /// class `EmittedRecords`' per-record granularity closes, one dimension over.
   ///
   /// [`EmittedRecords::is_empty`](crate::service::EmittedRecords::is_empty) is
-  /// the right test and the §6.1 NSEC's absence from it is deliberate: a goodbye
-  /// emits no NSEC, so an exposure that is nothing BUT an NSEC owes no rounds.
-  /// The relinquished-RRset screen still sees it — that is a different question,
-  /// asked of what we TRANSMITTED rather than of what peers can be told to drop.
+  /// the right test: a goodbye also retracts any emitted §6.1 instance NSEC
+  /// with TTL=0 (#146), so an NSEC-only exposure still owes withdrawal rounds.
   pub(crate) fn owed_per_family(owned: &[crate::service::EmittedRecords; 2]) -> [u8; 2] {
     let [v4, v6] = owned;
     let budget = |e: &crate::service::EmittedRecords| {

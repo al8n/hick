@@ -78,12 +78,9 @@ pub(super) struct RecordExposure {
   /// Which families the RFC 6762 §6.1 instance NSEC has gone out on. Reset on
   /// rename (the NSEC is owned by the INSTANCE name).
   ///
-  /// Not part of [`Self::any_instance`], and no goodbye withdraws it: this
-  /// latch is the record set's EXPOSURE, and the NSEC is exposed without being
-  /// retractable. `Endpoint::relinquished_asserts` is what reads it — a
-  /// relinquished set must disown an echo of every identity it transmitted,
-  /// and an instance NSEC is one of the three
-  /// [`respond::canonical_rdata_forms`] can name.
+  /// Not part of [`Self::any_instance`] (which tracks positive PTR/SRV/TXT/
+  /// subtype records), while both `write_goodbye` (TTL=0 NSEC withdrawal, #146)
+  /// and `Endpoint::relinquished_asserts` (echo screening) read it.
   pub(super) nsec: [bool; 2],
 }
 
@@ -377,6 +374,1011 @@ fn or_on(mask: &mut [bool; 2], emitted: bool, on: [bool; 2]) {
 pub(super) const fn any_family(mask: [bool; 2]) -> bool {
   let [v4, v6] = mask;
   v4 || v6
+}
+
+/// Records requiring an RFC 6762 §10.1 goodbye rescue reassertion on one live
+/// service.
+///
+/// Host `a` and `aaaa` are whole-RRset booleans: RFC 6762 §10.2 requires
+/// asserting the complete distinct unique A / AAAA RRset with cache-flush set
+/// rather than a partial subset that would leave peers with an incomplete
+/// address list.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RescueRecords {
+  pub(crate) ptr: bool,
+  pub(crate) srv: bool,
+  pub(crate) txt: bool,
+  pub(crate) subtypes: std::vec::Vec<crate::Name>,
+  pub(crate) a: bool,
+  pub(crate) aaaa: bool,
+  pub(crate) nsec: bool,
+}
+
+impl RescueRecords {
+  pub(crate) fn is_empty(&self) -> bool {
+    !self.ptr
+      && !self.srv
+      && !self.txt
+      && self.subtypes.is_empty()
+      && !self.a
+      && !self.aaaa
+      && !self.nsec
+  }
+
+  pub(crate) fn is_nsec_only(&self) -> bool {
+    self.nsec
+      && !self.ptr
+      && !self.srv
+      && !self.txt
+      && self.subtypes.is_empty()
+      && !self.a
+      && !self.aaaa
+  }
+
+  pub(crate) fn same_set(&self, other: &Self) -> bool {
+    self.ptr == other.ptr
+      && self.srv == other.srv
+      && self.txt == other.txt
+      && self.a == other.a
+      && self.aaaa == other.aaaa
+      && self.nsec == other.nsec
+      && self.subtypes.len() == other.subtypes.len()
+      && self
+        .subtypes
+        .iter()
+        .all(|a| other.subtypes.iter().any(|b| a.same_owner(b)))
+  }
+
+  /// Whether every RRset requested by `self` is also present in `other`.
+  pub(crate) fn is_subset_of(&self, other: &Self) -> bool {
+    (!self.ptr || other.ptr)
+      && (!self.srv || other.srv)
+      && (!self.txt || other.txt)
+      && (!self.a || other.a)
+      && (!self.aaaa || other.aaaa)
+      && (!self.nsec || other.nsec)
+      && self
+        .subtypes
+        .iter()
+        .all(|a| other.subtypes.iter().any(|b| a.same_owner(b)))
+  }
+
+  /// Number of distinct RRset slots set in this rescue obligation.
+  pub(crate) fn rrset_count(&self) -> usize {
+    usize::from(self.ptr)
+      .saturating_add(usize::from(self.srv))
+      .saturating_add(usize::from(self.txt))
+      .saturating_add(usize::from(self.a))
+      .saturating_add(usize::from(self.aaaa))
+      .saturating_add(usize::from(self.nsec))
+      .saturating_add(self.subtypes.len())
+  }
+
+  /// Build a [`RescueRecords`] describing every concrete record present in an
+  /// [`respond::EmittedRecords`] report.
+  pub(crate) fn from_emitted(records: &ServiceRecords, emitted: &respond::EmittedRecords) -> Self {
+    let subtypes = match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => std::vec::Vec::new(),
+      respond::EmittedSubtypes::All => records.subtype_names().to_vec(),
+      respond::EmittedSubtypes::Subset(names) => names.clone(),
+    };
+    Self {
+      ptr: emitted.ptr(),
+      srv: emitted.srv(),
+      txt: emitted.txt(),
+      subtypes,
+      a: !emitted.a_slice().is_empty(),
+      aaaa: !emitted.aaaa_slice().is_empty(),
+      nsec: emitted.nsec(),
+    }
+  }
+
+  pub(crate) fn merge(&mut self, other: Self) {
+    self.ptr |= other.ptr;
+    self.srv |= other.srv;
+    self.txt |= other.txt;
+    self.a |= other.a;
+    self.aaaa |= other.aaaa;
+    self.nsec |= other.nsec;
+    for sub in other.subtypes {
+      if !self.subtypes.iter().any(|s| s.same_owner(&sub)) {
+        self.subtypes.push(sub);
+      }
+    }
+  }
+
+  /// Remove every RRset present in `other` from `self`.
+  pub(crate) fn subtract_set(&mut self, other: &Self) {
+    if other.ptr {
+      self.ptr = false;
+    }
+    if other.srv {
+      self.srv = false;
+    }
+    if other.txt {
+      self.txt = false;
+    }
+    if other.a {
+      self.a = false;
+    }
+    if other.aaaa {
+      self.aaaa = false;
+    }
+    if other.nsec {
+      self.nsec = false;
+    }
+    if !other.subtypes.is_empty() {
+      self
+        .subtypes
+        .retain(|s| !other.subtypes.iter().any(|o| s.same_owner(o)));
+    }
+  }
+
+  /// Remove every record present in `emitted` from this rescue obligation,
+  /// returning whether at least one pending record was satisfied.
+  pub(crate) fn subtract_emitted(
+    &mut self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+  ) -> bool {
+    let mut shrank = false;
+    if emitted.ptr() && self.ptr {
+      self.ptr = false;
+      shrank = true;
+    }
+    if emitted.srv() && self.srv {
+      self.srv = false;
+      shrank = true;
+    }
+    if emitted.txt() && self.txt {
+      self.txt = false;
+      shrank = true;
+    }
+    if emitted.nsec() && self.nsec {
+      self.nsec = false;
+      shrank = true;
+    }
+    let before_sub = self.subtypes.len();
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => {
+        let configured = records.subtype_names();
+        self
+          .subtypes
+          .retain(|s| !configured.iter().any(|c| c.same_owner(s)));
+      }
+      respond::EmittedSubtypes::Subset(names) => {
+        self
+          .subtypes
+          .retain(|s| !names.iter().any(|e| e.same_owner(s)));
+      }
+    }
+    if self.subtypes.len() < before_sub {
+      shrank = true;
+    }
+    if self.a {
+      let all_a = records.a_addrs_slice();
+      if all_a.is_empty() || all_a.iter().all(|ip| emitted.a_slice().contains(ip)) {
+        self.a = false;
+        shrank = true;
+      }
+    }
+    if self.aaaa {
+      let all_aaaa = records.aaaa_addrs_slice();
+      if all_aaaa.is_empty() || all_aaaa.iter().all(|ip| emitted.aaaa_slice().contains(ip)) {
+        self.aaaa = false;
+        shrank = true;
+      }
+    }
+    shrank
+  }
+}
+
+/// Unique RRsets challenged by an incoming RFC 6762 §8.1 / §8.2 probe for a
+/// name owned by this service.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+pub(super) struct ProbeDefenseRecords {
+  pub(super) srv: bool,
+  pub(super) txt: bool,
+  pub(super) a: bool,
+  pub(super) aaaa: bool,
+  pub(super) nsec: bool,
+}
+
+impl ProbeDefenseRecords {
+  #[inline]
+  pub(super) const fn is_empty(self) -> bool {
+    !self.srv && !self.txt && !self.a && !self.aaaa && !self.nsec
+  }
+
+  #[inline]
+  pub(super) const fn is_subset_of(self, other: Self) -> bool {
+    (!self.srv || other.srv)
+      && (!self.txt || other.txt)
+      && (!self.a || other.a)
+      && (!self.aaaa || other.aaaa)
+      && (!self.nsec || other.nsec)
+  }
+
+  #[inline]
+  pub(super) fn merge(&mut self, other: Self) {
+    self.srv |= other.srv;
+    self.txt |= other.txt;
+    self.a |= other.a;
+    self.aaaa |= other.aaaa;
+    self.nsec |= other.nsec;
+  }
+
+  pub(super) fn subtract_emitted(
+    &mut self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+  ) -> bool {
+    let mut shrank = false;
+    if emitted.srv() && self.srv {
+      self.srv = false;
+      shrank = true;
+    }
+    if emitted.txt() && self.txt {
+      self.txt = false;
+      shrank = true;
+    }
+    if emitted.nsec() && self.nsec {
+      self.nsec = false;
+      shrank = true;
+    }
+    if self.a {
+      let all_a = records.a_addrs_slice();
+      if all_a.is_empty() || all_a.iter().all(|ip| emitted.a_slice().contains(ip)) {
+        self.a = false;
+        shrank = true;
+      }
+    }
+    if self.aaaa {
+      let all_aaaa = records.aaaa_addrs_slice();
+      if all_aaaa.is_empty() || all_aaaa.iter().all(|ip| emitted.aaaa_slice().contains(ip)) {
+        self.aaaa = false;
+        shrank = true;
+      }
+    }
+    shrank
+  }
+}
+
+/// Pending shared-host (A / AAAA) rescue obligations extracted when a selected
+/// sender retires or leaves an authoritative state so the endpoint can transfer
+/// them to a surviving eligible same-host sibling without losing the original
+/// deadline or per-family obligations.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostRescueHandoff<I> {
+  pub(crate) any_a: bool,
+  pub(crate) any_aaaa: bool,
+  pub(crate) v4_a: bool,
+  pub(crate) v4_aaaa: bool,
+  pub(crate) v6_a: bool,
+  pub(crate) v6_aaaa: bool,
+  pub(crate) due: I,
+  pub(crate) until: I,
+}
+
+impl<I: Instant> HostRescueHandoff<I> {
+  #[inline]
+  pub(crate) const fn has_a(&self) -> bool {
+    self.any_a || self.v4_a || self.v6_a
+  }
+
+  #[inline]
+  pub(crate) const fn has_aaaa(&self) -> bool {
+    self.any_aaaa || self.v4_aaaa || self.v6_aaaa
+  }
+
+  #[inline]
+  pub(crate) const fn is_empty(&self) -> bool {
+    !self.has_a() && !self.has_aaaa()
+  }
+
+  pub(crate) fn merge(&mut self, other: Self) {
+    self.any_a |= other.any_a;
+    self.any_aaaa |= other.any_aaaa;
+    self.v4_a |= other.v4_a;
+    self.v4_aaaa |= other.v4_aaaa;
+    self.v6_a |= other.v6_a;
+    self.v6_aaaa |= other.v6_aaaa;
+    if other.due < self.due {
+      self.due = other.due;
+    }
+    if other.until > self.until {
+      self.until = other.until;
+    }
+  }
+}
+
+/// Whether a candidate ordinary multicast transmit overlaps a rescue sent
+/// inside RFC 6762 §6's 1-second per-interface floor.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(super) enum RescueOverlap<I> {
+  /// No emitted record was multicast by a rescue within the last second.
+  None,
+  /// At least one emitted record was multicast by a rescue within the last
+  /// second; `floor` is the earliest instant at which every overlapping
+  /// record's 1-second floor expires (`None` only on clock saturation).
+  Recent { floor: Option<I> },
+}
+
+/// Per-family `[v4, v6]` timestamps of the most recent confirmed multicast
+/// emission for each record, used for RFC 6762 §10.1 rescue eligibility (TTL
+/// freshness) and RFC 6762 §6 per-record 1-second multicast pacing.
+#[derive(Debug, Clone)]
+pub(super) struct MulticastFreshness<I> {
+  ptr: [Option<I>; 2],
+  srv: [Option<I>; 2],
+  txt: [Option<I>; 2],
+  nsec: [Option<I>; 2],
+  subtypes_all: [Option<I>; 2],
+  subtypes_each: std::vec::Vec<(crate::Name, [Option<I>; 2])>,
+  a: std::vec::Vec<(core::net::Ipv4Addr, [Option<I>; 2])>,
+  aaaa: std::vec::Vec<(core::net::Ipv6Addr, [Option<I>; 2])>,
+}
+
+impl<I> Default for MulticastFreshness<I> {
+  fn default() -> Self {
+    Self {
+      ptr: [None, None],
+      srv: [None, None],
+      txt: [None, None],
+      nsec: [None, None],
+      subtypes_all: [None, None],
+      subtypes_each: std::vec::Vec::new(),
+      a: std::vec::Vec::new(),
+      aaaa: std::vec::Vec::new(),
+    }
+  }
+}
+
+pub(super) fn max_instant_opt<I: Instant>(slot: &mut Option<I>, candidate: Option<I>) {
+  if let Some(c) = candidate {
+    *slot = Some(match *slot {
+      Some(prev) if prev >= c => prev,
+      _ => c,
+    });
+  }
+}
+
+pub(super) fn merge_family_times<I: Instant>(dst: &mut [Option<I>; 2], src: [Option<I>; 2]) {
+  let [d4, d6] = dst;
+  let [s4, s6] = src;
+  max_instant_opt(d4, s4);
+  max_instant_opt(d6, s6);
+}
+
+fn per_family_unexpired<I: Instant>(times: [Option<I>; 2], now: I, ttl: Duration) -> [bool; 2] {
+  let [t4, t6] = times;
+  let fresh = |ts: Option<I>| {
+    ts.is_some_and(|at| {
+      now
+        .checked_duration_since(at)
+        .is_some_and(|age| age < ttl)
+    })
+  };
+  [fresh(t4), fresh(t6)]
+}
+
+impl<I: Instant> MulticastFreshness<I> {
+  pub(super) fn reset_instance(&mut self) {
+    self.ptr = [None, None];
+    self.srv = [None, None];
+    self.txt = [None, None];
+    self.nsec = [None, None];
+    self.subtypes_all = [None, None];
+    self.subtypes_each.clear();
+  }
+
+  pub(super) fn record(&mut self, emitted: &respond::EmittedRecords, accepted_at: [Option<I>; 2]) {
+    if emitted.ptr() {
+      merge_family_times(&mut self.ptr, accepted_at);
+    }
+    if emitted.srv() {
+      merge_family_times(&mut self.srv, accepted_at);
+    }
+    if emitted.txt() {
+      merge_family_times(&mut self.txt, accepted_at);
+    }
+    if emitted.nsec() {
+      merge_family_times(&mut self.nsec, accepted_at);
+    }
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => merge_family_times(&mut self.subtypes_all, accepted_at),
+      respond::EmittedSubtypes::Subset(names) => {
+        for name in names {
+          if let Some((_, slot)) = self
+            .subtypes_each
+            .iter_mut()
+            .find(|(n, _)| n.same_owner(name))
+          {
+            merge_family_times(slot, accepted_at);
+          } else {
+            self.subtypes_each.push((name.clone(), accepted_at));
+          }
+        }
+      }
+    }
+    self.record_host(emitted, accepted_at);
+  }
+
+  pub(super) fn record_host(
+    &mut self,
+    emitted: &respond::EmittedRecords,
+    accepted_at: [Option<I>; 2],
+  ) {
+    for ip in emitted.a_slice() {
+      if let Some((_, slot)) = self.a.iter_mut().find(|(x, _)| x == ip) {
+        merge_family_times(slot, accepted_at);
+      } else {
+        self.a.push((*ip, accepted_at));
+      }
+    }
+    for ip in emitted.aaaa_slice() {
+      if let Some((_, slot)) = self.aaaa.iter_mut().find(|(x, _)| x == ip) {
+        merge_family_times(slot, accepted_at);
+      } else {
+        self.aaaa.push((*ip, accepted_at));
+      }
+    }
+  }
+
+  pub(super) fn unexpired_ptr_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.ptr, now, ttl)
+  }
+
+  pub(super) fn unexpired_srv_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.srv, now, ttl)
+  }
+
+  pub(super) fn unexpired_txt_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.txt, now, ttl)
+  }
+
+  pub(super) fn unexpired_nsec_by_family(&self, now: I, ttl: Duration) -> [bool; 2] {
+    per_family_unexpired(self.nsec, now, ttl)
+  }
+
+  pub(super) fn unexpired_subtype_by_family(
+    &self,
+    configured: &[crate::Name],
+    sub: &crate::Name,
+    now: I,
+    ttl: Duration,
+  ) -> [bool; 2] {
+    if !configured.iter().any(|c| c.same_owner(sub)) {
+      return [false, false];
+    }
+    let mut times = self.subtypes_all;
+    if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+      merge_family_times(&mut times, *each);
+    }
+    per_family_unexpired(times, now, ttl)
+  }
+
+  pub(super) fn unexpired_a_by_family(
+    &self,
+    ip: core::net::Ipv4Addr,
+    now: I,
+    ttl: Duration,
+  ) -> [bool; 2] {
+    self
+      .a
+      .iter()
+      .find(|(x, _)| *x == ip)
+      .map_or([false, false], |(_, times)| {
+        per_family_unexpired(*times, now, ttl)
+      })
+  }
+
+  pub(super) fn unexpired_aaaa_by_family(
+    &self,
+    ip: core::net::Ipv6Addr,
+    now: I,
+    ttl: Duration,
+  ) -> [bool; 2] {
+    self
+      .aaaa
+      .iter()
+      .find(|(x, _)| *x == ip)
+      .map_or([false, false], |(_, times)| {
+        per_family_unexpired(*times, now, ttl)
+      })
+  }
+
+  /// Latest confirmed multicast timestamp on `[v4, v6]` across the complete
+  /// configured host A RRset.
+  pub(super) fn latest_a_rrset(&self, addrs: &[core::net::Ipv4Addr]) -> [Option<I>; 2] {
+    let mut latest = [None, None];
+    for ip in addrs {
+      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    latest
+  }
+
+  /// Latest confirmed multicast timestamp on `[v4, v6]` across the complete
+  /// configured host AAAA RRset.
+  pub(super) fn latest_aaaa_rrset(&self, addrs: &[core::net::Ipv6Addr]) -> [Option<I>; 2] {
+    let mut latest = [None, None];
+    for ip in addrs {
+      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
+        merge_family_times(&mut latest, *times);
+      }
+    }
+    latest
+  }
+
+  /// Latest confirmed multicast timestamp for one subtype PTR on `[v4, v6]`.
+  fn latest_subtype(&self, sub: &crate::Name) -> [Option<I>; 2] {
+    let mut times = self.subtypes_all;
+    if let Some((_, each)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+      merge_family_times(&mut times, *each);
+    }
+    times
+  }
+
+  /// Latest confirmed multicast timestamp for host A on `family`, combining
+  /// this service's complete configured A RRset with `sibling_a`.
+  fn family_a_ts(
+    &self,
+    records: &ServiceRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+  ) -> Option<I> {
+    let mut pair = self.latest_a_rrset(records.a_addrs_slice());
+    if !records.a_addrs_slice().is_empty() {
+      merge_family_times(&mut pair, sibling_a);
+    }
+    family.pick(pair)
+  }
+
+  /// Latest confirmed multicast timestamp for host AAAA on `family`, combining
+  /// this service's complete configured AAAA RRset with `sibling_aaaa`.
+  fn family_aaaa_ts(
+    &self,
+    records: &ServiceRecords,
+    family: crate::transmit::Family,
+    sibling_aaaa: [Option<I>; 2],
+  ) -> Option<I> {
+    let mut pair = self.latest_aaaa_rrset(records.aaaa_addrs_slice());
+    if !records.aaaa_addrs_slice().is_empty() {
+      merge_family_times(&mut pair, sibling_aaaa);
+    }
+    family.pick(pair)
+  }
+
+  /// Partition `need` on `family` at `now` against `min_gap` per RRset,
+  /// returning `(ready_subset, earliest_blocked_floor, latest_blocked_floor)`.
+  ///
+  /// Each RRset is evaluated independently so a newly merged obligation with a
+  /// later spacing floor can never postpone an already-eligible RRset, while
+  /// host A and AAAA are always evaluated as complete distinct RRsets.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn filter_ready_for_family(
+    &self,
+    records: &ServiceRecords,
+    need: &RescueRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    min_gap: Duration,
+    now: I,
+  ) -> (RescueRecords, Option<I>, Option<I>) {
+    let mut ready = RescueRecords::default();
+    let mut earliest_floor: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let mut eval = |ts: Option<I>| -> bool {
+      let Some(sent_at) = ts else {
+        return true;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < min_gap);
+      if !is_recent {
+        return true;
+      }
+      if let Some(floor) = sent_at.checked_add_duration(min_gap) {
+        if floor > now {
+          earliest_floor = Some(match earliest_floor {
+            Some(prev) if prev <= floor => prev,
+            _ => floor,
+          });
+        }
+        max_instant_opt(&mut latest_floor, Some(floor));
+      }
+      false
+    };
+    if need.ptr && eval(family.pick(self.ptr)) {
+      ready.ptr = true;
+    }
+    if need.srv && eval(family.pick(self.srv)) {
+      ready.srv = true;
+    }
+    if need.txt && eval(family.pick(self.txt)) {
+      ready.txt = true;
+    }
+    if need.nsec && eval(family.pick(self.nsec)) {
+      ready.nsec = true;
+    }
+    for sub in &need.subtypes {
+      if eval(family.pick(self.latest_subtype(sub))) {
+        ready.subtypes.push(sub.clone());
+      }
+    }
+    if need.a
+      && !records.a_addrs_slice().is_empty()
+      && eval(self.family_a_ts(records, family, sibling_a))
+    {
+      ready.a = true;
+    }
+    if need.aaaa
+      && !records.aaaa_addrs_slice().is_empty()
+      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
+    {
+      ready.aaaa = true;
+    }
+    (ready, earliest_floor, latest_floor)
+  }
+
+  /// Compute per-RRset RFC 6762 §6 scheduling bounds `(earliest_due,
+  /// latest_floor)` for `need` over the wanted families (`[v4, v6]`).
+  ///
+  /// Each RRset is evaluated independently: for a dual-stack RRset
+  /// (`want == [true, true]`), if both families' 1-second floors fit inside
+  /// `clamp_margin`, that RRset coalesces onto the later floor so one packet
+  /// serves both families; if the slower family's floor exceeds `clamp_margin`,
+  /// that RRset falls back to the earlier family's floor so it rescues before
+  /// cache expiry. Across distinct RRsets in `need`, the earliest per-RRset due
+  /// wins so a newly merged later-floored RRset never delays an earlier one.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn per_rrset_due_bounds(
+    &self,
+    records: &ServiceRecords,
+    need: &RescueRecords,
+    want: [bool; 2],
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    jittered: I,
+    clamp_margin: I,
+  ) -> (Option<I>, Option<I>) {
+    let [want_v4, want_v6] = want;
+    let mut earliest_due: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let mut eval_rrset = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      let f4 = if want_v4 {
+        t4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+      } else {
+        None
+      };
+      let f6 = if want_v6 {
+        t6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+      } else {
+        None
+      };
+      let (due, pace_floor) = match (want_v4, want_v6) {
+        (true, false) => (f4.map_or(jittered, |f| f.max(jittered)), f4),
+        (false, true) => (f6.map_or(jittered, |f| f.max(jittered)), f6),
+        (true, true) => {
+          let max_f = max_instant_pair(f4, f6);
+          let min_f = match (f4, f6) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+          };
+          let due = match max_f {
+            None => jittered,
+            Some(f) if f <= jittered => jittered,
+            Some(f) if f <= clamp_margin => f,
+            Some(_) => min_f.map_or(jittered, |e| e.max(jittered)),
+          };
+          (due, max_f)
+        }
+        (false, false) => return,
+      };
+      earliest_due = Some(match earliest_due {
+        Some(prev) if prev <= due => prev,
+        _ => due,
+      });
+      max_instant_opt(&mut latest_floor, pace_floor);
+    };
+    if need.ptr {
+      eval_rrset(self.ptr);
+    }
+    if need.srv {
+      eval_rrset(self.srv);
+    }
+    if need.txt {
+      eval_rrset(self.txt);
+    }
+    if need.nsec {
+      eval_rrset(self.nsec);
+    }
+    for sub in &need.subtypes {
+      eval_rrset(self.latest_subtype(sub));
+    }
+    if need.a && !records.a_addrs_slice().is_empty() {
+      let mut pair = self.latest_a_rrset(records.a_addrs_slice());
+      merge_family_times(&mut pair, sibling_a);
+      eval_rrset(pair);
+    }
+    if need.aaaa && !records.aaaa_addrs_slice().is_empty() {
+      let mut pair = self.latest_aaaa_rrset(records.aaaa_addrs_slice());
+      merge_family_times(&mut pair, sibling_aaaa);
+      eval_rrset(pair);
+    }
+    (earliest_due, latest_floor)
+  }
+
+  /// Evaluate a queued ordinary response's `emitted` records on `family` at
+  /// `now` against RFC 6762 §6's 1-second floor:
+  /// - Any RRset already multicast on `family` within the last second AND at or
+  ///   after `query_at` (for example, by a just-confirmed announcement or probe
+  ///   reply) is coalesced (omitted without deferring).
+  /// - Any RRset multicast within the last second BEFORE `query_at` marks the
+  ///   response as having deferred records and lowers `earliest_defer_floor`
+  ///   toward `ts + 1s`.
+  /// - Every other RRset in `desired` is returned in `ready_uncovered`.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn filter_response_for_family(
+    &self,
+    records: &ServiceRecords,
+    desired: &RescueRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    query_at: Option<I>,
+    now: I,
+  ) -> (RescueRecords, RescueRecords, bool, Option<I>) {
+    let mut ready = RescueRecords::default();
+    let mut coalesced = RescueRecords::default();
+    let mut any_deferred = false;
+    let mut earliest_floor: Option<I> = None;
+    let mut classify = |ts: Option<I>| -> u8 {
+      // 0 = ready, 1 = coalesced (>= query_at), 2 = deferred (< query_at)
+      let Some(sent_at) = ts else {
+        return 0;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < Duration::from_secs(1));
+      if !is_recent {
+        return 0;
+      }
+      // Confirmed multicast at or after the latest query in this cycle already
+      // answered the question on this family: coalesce without deferring.
+      if query_at.is_some_and(|q| sent_at >= q) {
+        return 1;
+      }
+      any_deferred = true;
+      if let Some(floor) = sent_at.checked_add_duration(Duration::from_secs(1)) {
+        earliest_floor = Some(match earliest_floor {
+          Some(prev) if prev <= floor => prev,
+          _ => floor,
+        });
+      }
+      2
+    };
+    if desired.ptr {
+      match classify(family.pick(self.ptr)) {
+        0 => ready.ptr = true,
+        1 => coalesced.ptr = true,
+        _ => {}
+      }
+    }
+    if desired.srv {
+      match classify(family.pick(self.srv)) {
+        0 => ready.srv = true,
+        1 => coalesced.srv = true,
+        _ => {}
+      }
+    }
+    if desired.txt {
+      match classify(family.pick(self.txt)) {
+        0 => ready.txt = true,
+        1 => coalesced.txt = true,
+        _ => {}
+      }
+    }
+    if desired.nsec {
+      match classify(family.pick(self.nsec)) {
+        0 => ready.nsec = true,
+        1 => coalesced.nsec = true,
+        _ => {}
+      }
+    }
+    for sub in &desired.subtypes {
+      match classify(family.pick(self.latest_subtype(sub))) {
+        0 => ready.subtypes.push(sub.clone()),
+        1 => coalesced.subtypes.push(sub.clone()),
+        _ => {}
+      }
+    }
+    if desired.a && !records.a_addrs_slice().is_empty() {
+      match classify(self.family_a_ts(records, family, sibling_a)) {
+        0 => ready.a = true,
+        1 => coalesced.a = true,
+        _ => {}
+      }
+    }
+    if desired.aaaa && !records.aaaa_addrs_slice().is_empty() {
+      match classify(self.family_aaaa_ts(records, family, sibling_aaaa)) {
+        0 => ready.aaaa = true,
+        1 => coalesced.aaaa = true,
+        _ => {}
+      }
+    }
+    (ready, coalesced, any_deferred, earliest_floor)
+  }
+
+  /// Return the subset of `need` whose RRsets have NOT been multicast on
+  /// `family` within one quarter of their TTL (RFC 6762 §5.4 per-RRset
+  /// multicast-refresh criterion for QU questions).
+  pub(super) fn probe_defense_stale_multicast_subset(
+    &self,
+    records: &ServiceRecords,
+    need: ProbeDefenseRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    now: I,
+  ) -> ProbeDefenseRecords {
+    let quarter_ttl = Duration::from_millis(u64::from(records.ttl_secs()).saturating_mul(250));
+    let stale = |ts: Option<I>| -> bool {
+      match ts {
+        None => true,
+        Some(sent_at) => now
+          .checked_duration_since(sent_at)
+          .is_some_and(|age| age >= quarter_ttl),
+      }
+    };
+    ProbeDefenseRecords {
+      srv: need.srv && stale(family.pick(self.srv)),
+      txt: need.txt && stale(family.pick(self.txt)),
+      nsec: need.nsec && stale(family.pick(self.nsec)),
+      a: need.a
+        && !records.a_addrs_slice().is_empty()
+        && stale(self.family_a_ts(records, family, sibling_a)),
+      aaaa: need.aaaa
+        && !records.aaaa_addrs_slice().is_empty()
+        && stale(self.family_aaaa_ts(records, family, sibling_aaaa)),
+    }
+  }
+
+  /// Filter a [`ProbeDefenseRecords`] on `family` at `now` against RFC 6762
+  /// §6's 250 ms probe-defense minimum interval, returning
+  /// `(ready_subset, earliest_blocked_floor)`.
+  pub(super) fn filter_probe_defense_for_family(
+    &self,
+    records: &ServiceRecords,
+    need: ProbeDefenseRecords,
+    family: crate::transmit::Family,
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    now: I,
+  ) -> (ProbeDefenseRecords, Option<I>) {
+    let min_gap = schedule::rfc::PROBE_INTERVAL;
+    let mut ready = ProbeDefenseRecords::default();
+    let mut earliest_floor: Option<I> = None;
+    let mut eval = |ts: Option<I>| -> bool {
+      let Some(sent_at) = ts else {
+        return true;
+      };
+      let is_recent = now
+        .checked_duration_since(sent_at)
+        .is_none_or(|age| age < min_gap);
+      if !is_recent {
+        return true;
+      }
+      if let Some(floor) = sent_at.checked_add_duration(min_gap)
+        && floor > now
+      {
+        earliest_floor = Some(match earliest_floor {
+          Some(prev) if prev <= floor => prev,
+          _ => floor,
+        });
+      }
+      false
+    };
+    if need.srv && eval(family.pick(self.srv)) {
+      ready.srv = true;
+    }
+    if need.txt && eval(family.pick(self.txt)) {
+      ready.txt = true;
+    }
+    if need.nsec && eval(family.pick(self.nsec)) {
+      ready.nsec = true;
+    }
+    if need.a
+      && !records.a_addrs_slice().is_empty()
+      && eval(self.family_a_ts(records, family, sibling_a))
+    {
+      ready.a = true;
+    }
+    if need.aaaa
+      && !records.aaaa_addrs_slice().is_empty()
+      && eval(self.family_aaaa_ts(records, family, sibling_aaaa))
+    {
+      ready.aaaa = true;
+    }
+    (ready, earliest_floor)
+  }
+
+  /// Check whether any record present in `emitted` was recorded inside RFC
+  /// 6762 §6's 1-second per-interface floor at `now`, returning the latest
+  /// expiry floor across all overlapping records.
+  pub(super) fn overlap_floor(
+    &self,
+    records: &ServiceRecords,
+    emitted: &respond::EmittedRecords,
+    now: I,
+  ) -> RescueOverlap<I> {
+    let mut any_recent = false;
+    let mut max_floor: Option<I> = None;
+    let mut check = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      for ts in [t4, t6].into_iter().flatten() {
+        let is_recent = now
+          .checked_duration_since(ts)
+          .is_none_or(|age| age < Duration::from_secs(1));
+        if is_recent {
+          any_recent = true;
+          max_instant_opt(&mut max_floor, ts.checked_add_duration(Duration::from_secs(1)));
+        }
+      }
+    };
+    if emitted.ptr() {
+      check(self.ptr);
+    }
+    if emitted.srv() {
+      check(self.srv);
+    }
+    if emitted.txt() {
+      check(self.txt);
+    }
+    if emitted.nsec() {
+      check(self.nsec);
+    }
+    match emitted.emitted_subtypes() {
+      respond::EmittedSubtypes::None => {}
+      respond::EmittedSubtypes::All => {
+        check(self.subtypes_all);
+        for sub in records.subtype_names() {
+          if let Some((_, times)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+            check(*times);
+          }
+        }
+      }
+      respond::EmittedSubtypes::Subset(names) => {
+        check(self.subtypes_all);
+        for sub in names {
+          if let Some((_, times)) = self.subtypes_each.iter().find(|(n, _)| n.same_owner(sub)) {
+            check(*times);
+          }
+        }
+      }
+    }
+    for ip in emitted.a_slice() {
+      if let Some((_, times)) = self.a.iter().find(|(x, _)| x == ip) {
+        check(*times);
+      }
+    }
+    for ip in emitted.aaaa_slice() {
+      if let Some((_, times)) = self.aaaa.iter().find(|(x, _)| x == ip) {
+        check(*times);
+      }
+    }
+    if any_recent {
+      RescueOverlap::Recent { floor: max_floor }
+    } else {
+      RescueOverlap::None
+    }
+  }
 }
 
 /// Split one message's INSTANCE-only report into the `[v4, v6]` exposure pair,

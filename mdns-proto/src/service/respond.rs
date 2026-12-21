@@ -380,16 +380,17 @@ fn push_service_nsec<const COMP_N: usize>(
 /// (RFC 6763 §4).
 ///
 /// The SEED of [`instance_rrset_types`], and only that. An instance name does
-/// not always hold just these two, so nothing may treat this constant as the
-/// answer to "what is at that name" — ask [`instance_rrset_types`] for what this
-/// record set puts there, and [`emitted_nsec_types`] for how far that may be
-/// asserted.
+/// not always hold just these two — the host name may BE the instance name — so
+/// nothing may treat this constant as the answer to "what is at that name": ask
+/// [`instance_rrset_types`] for what this record set puts there, and
+/// [`emitted_nsec_types`] for the warrant that lets it be asserted.
 pub(crate) const INSTANCE_NSEC_TYPES: [ResourceType; 2] =
   [ResourceType::Srv, ResourceType::Txt];
 
-/// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — this record set's
-/// view of that name, which is not the same thing as the name's contents; see
-/// [`emitted_nsec_types`] for the limits of what it may be used to assert.
+/// Every RRTYPE THIS RECORD SET puts at its INSTANCE name — which, because the
+/// endpoint admits one role per owner name, is every rrtype the endpoint puts
+/// there at all. See [`emitted_nsec_types`] for the warrant that makes those two
+/// the same set, and for the two limits that survive it.
 ///
 /// [`INSTANCE_NSEC_TYPES`] — plus A and/or AAAA when the HOST name IS the
 /// instance name and the corresponding address slice is non-empty, because then
@@ -434,32 +435,40 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType>
 /// The RFC 6762 §6.1 type bitmap this crate asserts at `records`' instance name:
 /// [`instance_rrset_types`], every time.
 ///
-/// # What one record set can vouch for, and what it cannot
+/// # The warrant: nothing else this endpoint publishes can land here
 ///
-/// The bitmap is what THIS RECORD SET publishes at that name, and that is the
-/// whole of its warrant. It is NOT a statement that the name holds nothing else
-/// on the link, because a `ServiceRecords` cannot see another route's records
-/// and the endpoint admits routes that can publish at this very name:
+/// §6.1 lets a responder emit a negative answer only where it "can legitimately
+/// assert that no record with that name, rrtype, and rrclass exists". This
+/// bitmap is built from ONE record set, which cannot see a sibling — so the
+/// warrant is not in this function. It is in the endpoint's registration guard:
+/// ONE OWNER NAME, ONE ROLE, endpoint-wide. `Endpoint::name_role_taken` refuses
+/// any registration whose instance, host, service type or RFC 6763 §7.1 subtype
+/// browse name is a name this endpoint already publishes at in another role, and
+/// `Endpoint::collect_names_in_use` holds a §8.1 rename to the same set. So at
+/// an instance name:
 ///
-/// * a sibling sharing the HOST name, which `Endpoint::host_addresses_disagree`
-///   admits whenever the two publish disjoint address families — where that host
-///   name is also this instance name, the sibling's family is denied here
-///   (#147);
-/// * a route whose HOST name is this INSTANCE name: registration compares
-///   instance names to instance names and host names to host names, and never
-///   across the two roles (#147);
-/// * a PTR record at an instance name, which this bitmap never names — the
-///   DNS-SD meta PTR, or another route's service-type or subtype name (#145);
-/// * an NSEC outliving the owner that emitted it (#146).
+/// * no OTHER route's A/AAAA can land, because no other route may hold this name
+///   as its host — bar the one admitted case, a shared host name where every
+///   host-only sibling publishes a subset of the instance owner's address
+///   FAMILIES, which this bitmap already names (#147);
+/// * no PTR can land: neither another route's service type or subtype browse
+///   name, nor the DNS-SD meta-query name, may BE an instance name (#145);
+/// * within this record set, A and AAAA land only when the host name IS the
+///   instance name, which is exactly what [`instance_rrset_types`] tests.
 ///
-/// What this bitmap DOES buy is the filed defect and only it: the §6.1 negative
-/// answer no longer denies records the SAME record set publishes at that name. A
-/// fixed `{SRV, TXT}` denied the A and AAAA records sitting in its own datagram
-/// every time the host name was the instance name — cache-flush bit set, so a
-/// querier stopped asking for addresses it had just been handed. The cross-route
-/// cases above are left to the endpoint-wide owner state the proto layer is not
-/// handed; #144 through #147 all wait on it. A reader must not take this bitmap
-/// as authoritative for the whole link.
+/// The bitmap did not widen to earn that; the guard made it TRUE. It is pinned
+/// as a property over arbitrary admitted endpoint states by
+/// `every_record_at_an_instance_name_is_named_by_its_nsec` in
+/// `endpoint/tests/owner_role.rs`, which collects what every encoder in this
+/// file would put on the wire and requires the rrtypes landing at each instance
+/// name to equal this list exactly.
+///
+/// TWO LIMITS REMAIN, and neither is this function's to fix. A PTR another HOST
+/// on the link publishes at our instance name is unknowable to any responder,
+/// and denying it is the RFC's own limit on a name probed as unique. On graceful
+/// retirement or rename, [`write_goodbye`] withdraws an emitted instance NSEC
+/// with TTL=0 per RFC 6762 §10.1 (#146), while `force_remove_service` skips
+/// goodbyes by design.
 ///
 /// # Why the answer is not to withhold the record
 ///
@@ -473,19 +482,47 @@ fn instance_rrset_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType>
 /// nonexistence of that record using a DNS NSEC record"* and says nothing about
 /// which section carries it.
 ///
-/// Withholding does not reach the residuals it would be traded for, either. They
-/// turn on what a SECOND route publishes, and
-/// `records.instance().same_owner(records.host())` — the only test one record
-/// set can run — cannot see one: the route whose HOST name is our INSTANCE name
-/// is invisible to that test, at a name this encoder writes at either way. So
-/// withholding suppresses accurate negatives where nothing is shared, and leaves
-/// the cross-route false negatives standing.
-///
-/// Of the two bitmaps available at a shared name, this is also the narrower
-/// denial: `{SRV, TXT, A}` denies one address family where `{SRV, TXT}` denied
-/// both.
+/// And there is nothing left for withholding to buy: what a SECOND route
+/// publishes at this name is what the registration guard refuses, so the
+/// cross-route false negative this would have traded a real negative answer for
+/// no longer exists.
 pub(crate) fn emitted_nsec_types(records: &ServiceRecords) -> std::vec::Vec<ResourceType> {
   instance_rrset_types(records)
+}
+
+/// Whether `a` and `b` assert the exact same RFC 6762 §6.1 instance NSEC type
+/// bitmap (zero-allocation comparison for same-name replacement supersession).
+pub(crate) fn same_nsec_bitmap(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  let (ta, la) = instance_rrset_types_array(a);
+  let (tb, lb) = instance_rrset_types_array(b);
+  la == lb && ta.get(..la) == tb.get(..lb)
+}
+
+/// Whether `a` and `b` assert the exact same SRV RDATA (priority, weight, port,
+/// and case-folded target owner name).
+pub(crate) fn same_srv_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  a.priority() == b.priority()
+    && a.weight() == b.weight()
+    && a.port() == b.port()
+    && a.host().same_owner(b.host())
+}
+
+/// Whether `a` and `b` assert the exact same canonical TXT RDATA (matching
+/// [`write_canonical_txt`]: segments longer than 255 bytes are skipped, and an
+/// empty segment sequence is identical to a single zero-length segment per RFC
+/// 6763 §6.1).
+pub(crate) fn same_txt_rdata(a: &ServiceRecords, b: &ServiceRecords) -> bool {
+  let mut ia = a
+    .txt_segments()
+    .filter(|seg| seg.len() <= usize::from(u8::MAX));
+  let mut ib = b
+    .txt_segments()
+    .filter(|seg| seg.len() <= usize::from(u8::MAX));
+  match (ia.next(), ib.next()) {
+    (None, None) => true,
+    (None, Some(s)) | (Some(s), None) => s.is_empty() && ia.next().is_none() && ib.next().is_none(),
+    (Some(sa), Some(sb)) => sa == sb && ia.eq(ib),
+  }
 }
 
 /// Every instance-NSEC rdata that is INDISTINGUISHABLE FROM OURS, in the
@@ -1096,10 +1133,12 @@ pub(crate) fn write_goodbye(
   include_srv: bool,
   include_txt: bool,
   subtypes: &EmittedSubtypes,
+  include_nsec: bool,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
+  flush_instance: bool,
 ) -> Result<usize, EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
@@ -1114,18 +1153,20 @@ pub(crate) fn write_goodbye(
     include_srv,
     include_txt,
     subtypes,
+    include_nsec,
     a_addrs,
     aaaa_addrs,
     flush_a,
     flush_aaaa,
+    flush_instance,
   )?;
   b.finish()
 }
 
 /// Append one service's TTL=0 goodbye records (selected per-record) into an
 /// EXISTING [`MessageBuilder`]. Factored out of [`write_goodbye`] so the
-/// per-record goodbye selection (PTR/SRV/TXT/subtypes + host A/AAAA) lives in
-/// one place.
+/// per-record goodbye selection (PTR/SRV/TXT/subtypes/NSEC + host A/AAAA) lives
+/// in one place.
 // Internal helper mirroring `write_goodbye`'s independent record-selection flags.
 #[allow(clippy::too_many_arguments)]
 fn push_goodbye_records<const COMP_N: usize>(
@@ -1135,10 +1176,12 @@ fn push_goodbye_records<const COMP_N: usize>(
   include_srv: bool,
   include_txt: bool,
   subtypes: &EmittedSubtypes,
+  include_nsec: bool,
   a_addrs: impl Iterator<Item = Ipv4Addr>,
   aaaa_addrs: impl Iterator<Item = Ipv6Addr>,
   flush_a: bool,
   flush_aaaa: bool,
+  flush_instance: bool,
 ) -> Result<(), EncodeError> {
   // the instance-owned PTR/SRV/TXT are withdrawn INDEPENDENTLY — §7.1
   // known-answer suppression can put only a subset of them on the wire, and a
@@ -1154,13 +1197,13 @@ fn push_goodbye_records<const COMP_N: usize>(
       records.weight(),
       records.port(),
       records.host(),
-      true,
+      flush_instance,
     )?;
   }
   if include_txt {
     // Pass the TXT segments straight through: push_txt_answer takes an iterator of
     // `AsRef<[u8]>`, so no per-segment `Vec` clone is needed on this path.
-    b.push_txt_answer(records.instance(), 0, records.txt_segments(), true)?;
+    b.push_txt_answer(records.instance(), 0, records.txt_segments(), flush_instance)?;
   }
   // RFC 6763 §7.1 subtype PTRs are instance-associated (target = instance), so
   // they are withdrawn with the instance records (TTL 0, shared → no flush bit).
@@ -1184,6 +1227,15 @@ fn push_goodbye_records<const COMP_N: usize>(
   }
   for a in aaaa_addrs {
     b.push_aaaa_answer(records.host(), 0, a, flush_aaaa)?;
+  }
+  // RFC 6762 §6.1 / §10.1: retract any previously emitted instance NSEC with
+  // TTL=0 so peers evict the negative cache entry within one second instead of
+  // letting it outlive the service or rename (#146). Placed in Additional
+  // matching `push_service_nsec` and `transmitted_envelope`.
+  if include_nsec {
+    let (types, len) = instance_rrset_types_array(records);
+    let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+    b.push_nsec_additional(records.instance(), 0, types, flush_instance)?;
   }
   Ok(())
 }
@@ -1231,13 +1283,23 @@ impl EmittedSubtypes {
     }
   }
 
-  pub(crate) fn keep_excluding(&mut self, all_survives: bool, superseded: &[crate::Name]) {
+  pub(crate) fn keep_excluding(&mut self, configured: &[crate::Name], superseded: &[crate::Name]) {
     match self {
       Self::None => {}
       Self::All => {
-        if !all_survives {
-          *self = Self::None;
+        let mut remaining: std::vec::Vec<crate::Name> = std::vec::Vec::new();
+        for sub in configured {
+          if !superseded.iter().any(|kept| kept.same_owner(sub))
+            && !remaining.iter().any(|seen| seen.same_owner(sub))
+          {
+            remaining.push(sub.clone());
+          }
         }
+        *self = if remaining.is_empty() {
+          Self::None
+        } else {
+          Self::Subset(remaining)
+        };
       }
       Self::Subset(names) => {
         names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
@@ -1277,30 +1339,29 @@ pub(crate) struct EmittedRecords {
   /// announcement always carries it, a §7.1-filtered response carries it only
   /// when some positive answer survived, a §6.7 legacy unicast reply never
   /// carries it — and [`push_service_nsec`] rolls it back when the buffer is
-  /// full. It is not a goodbye-able record (a §10.1 goodbye emits no NSEC), so
-  /// it is deliberately outside [`Self::is_empty`] and
-  /// `GoodbyeOwnership::any_instance`; what reads it is the endpoint's
-  /// relinquished-RRset screen, which must know which record IDENTITIES this
-  /// endpoint actually put on the wire.
+  /// full. Included in [`Self::is_empty`] so a §10.1 goodbye withdraws any
+  /// emitted NSEC with TTL=0 (#146), and also read by the endpoint's
+  /// relinquished-RRset screen.
   nsec: bool,
 }
 
 impl EmittedRecords {
-  /// True when nothing positive-TTL reached the wire (every record was §7.1
-  /// suppressed → a header-only response): the caller must not send it and
-  /// latches no goodbye ownership.
-  ///
-  /// [`Self::nsec`] is NOT a term here, and cannot be: the NSEC is an
-  /// Additional-section hint that only ever rides a message some positive answer
-  /// already survived into, so it can never be the sole emitted record. Counting
-  /// it would make this predicate — which is the SEND decision — circular.
+  /// True when at least one positive record (PTR, SRV, TXT, subtype PTR, A, or
+  /// AAAA) was emitted.
+  pub(crate) fn has_positive(&self) -> bool {
+    self.ptr
+      || self.srv
+      || self.txt
+      || !self.subtypes.is_empty()
+      || !self.a.is_empty()
+      || !self.aaaa.is_empty()
+  }
+
+  /// True when nothing reached the wire (no positive record and no §6.1 NSEC):
+  /// the caller must not send a header-only response and owes no §10.1
+  /// goodbye.
   pub fn is_empty(&self) -> bool {
-    !self.ptr
-      && !self.srv
-      && !self.txt
-      && self.subtypes.is_empty()
-      && self.a.is_empty()
-      && self.aaaa.is_empty()
+    !self.has_positive() && !self.nsec
   }
 
   /// True when this send put a record the INSTANCE NAME uniquely owns on the
@@ -1393,35 +1454,37 @@ impl EmittedRecords {
     self.nsec |= other.nsec;
   }
 
-  /// Narrow this report to the SHARED PTRs a caller says are still owed a
-  /// retraction, dropping everything else it recorded.
-  ///
-  /// The one caller is the reclaim-cancel in
-  /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome),
-  /// and the asymmetry it needs is RFC 6762's own. A same-name replacement's
-  /// §10.2 announcement carries the SRV and TXT with the cache-flush bit, so it
-  /// SUPERSEDES the stale unique records at that instance name and the goodbye
-  /// for them has nothing left to do. It supersedes no SHARED record it does not
-  /// itself carry: a PTR is owned by a browse name, arrives with no cache-flush
-  /// bit, and is retracted only by its own §10.1 TTL=0 goodbye. So which shared
-  /// PTRs survive is a question about the REPLACEMENT'S record set, which only
-  /// the endpoint can answer — hence the two flags rather than a rule here.
-  ///
-  /// The §6.1 NSEC goes with the superseded records: a goodbye never emits one,
-  /// so keeping it could only ever hold an item open with nothing to send.
-  pub(crate) fn keep_only_shared_ptrs(
+  /// Clear the specific instance records that a same-name replacement's
+  /// confirmed multicast transmission superseded on this family, preserving
+  /// any record the replacement did not emit (e.g. KAS-suppressed records,
+  /// dropped subtype PTRs, omitted NSEC) or whose RDATA changed inside RFC
+  /// 6762 §10.2's 1-second cache-flush grace window.
+  pub(crate) fn clear_superseded(
     &mut self,
-    type_ptr: bool,
-    subtypes_left: bool,
+    clear_ptr: bool,
+    clear_srv: bool,
+    clear_txt: bool,
+    configured_subtypes: &[crate::Name],
     superseded_subtypes: &[crate::Name],
+    clear_nsec: bool,
   ) {
-    let mut kept_subtypes = core::mem::take(&mut self.subtypes);
-    kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
-    *self = Self {
-      ptr: self.ptr && type_ptr,
-      subtypes: kept_subtypes,
-      ..Self::default()
-    };
+    if clear_ptr {
+      self.ptr = false;
+    }
+    if clear_srv {
+      self.srv = false;
+    }
+    if clear_txt {
+      self.txt = false;
+    }
+    if !superseded_subtypes.is_empty() {
+      self
+        .subtypes
+        .keep_excluding(configured_subtypes, superseded_subtypes);
+    }
+    if clear_nsec {
+      self.nsec = false;
+    }
   }
 
   /// Whether the instance PTR was emitted.
@@ -1458,6 +1521,13 @@ impl EmittedRecords {
   #[inline]
   pub(crate) const fn nsec(&self) -> bool {
     self.nsec
+  }
+
+  /// Clear the NSEC flag (used when splitting NSEC into its own withdrawal
+  /// lane on buffer overflow or when a per-family replacement supersedes it).
+  #[inline]
+  pub(crate) fn clear_nsec(&mut self) {
+    self.nsec = false;
   }
 
   /// The host A addresses actually emitted.
@@ -1592,18 +1662,179 @@ where
     }
   }
 
-  // RFC 6762 §6.1 negative responses (Additional section). Only ride along when
-  // at least one positive answer survived §7.1 suppression: an all-suppressed
-  // response is header-only and the caller drops it (it keys the send decision on
-  // `emitted.is_empty()`), so a lone NSEC there would never reach the wire — and
-  // a querier that already holds every record we own does not need it.
-  //
-  // It is not a goodbye-able owned record, so it changes neither `is_empty` nor
-  // what a §10.1 goodbye withdraws — but it IS a record identity this endpoint
-  // put on its instance name, so it is reported, and reported only when the
-  // best-effort push actually kept it.
-  if !emitted.is_empty() {
+  // RFC 6762 §6.1 negative responses (Additional section). Ride along when at
+  // least one positive answer survived §7.1 suppression, and report whether
+  // the best-effort push actually kept the NSEC.
+  if emitted.has_positive() {
     emitted.nsec = push_service_nsec(&mut b, records);
+  }
+
+  let n = b.finish()?;
+  Ok((n, emitted))
+}
+
+/// Write a targeted RFC 6762 §10.1 goodbye-rescue response carrying ONLY the
+/// requested records at their full authoritative TTL.
+///
+/// Positive host address rescues (`include_a` / `include_aaaa`) ALWAYS emit the
+/// service's complete distinct A / AAAA RRset with RFC 6762 §10.2's cache-flush
+/// bit set, written atomically under a builder checkpoint once at least one
+/// record is already in the message so a tight buffer splits cleanly into a
+/// short packet burst rather than publishing an incomplete unique RRset.
+/// Likewise, when `include_nsec` rides alongside positive records it uses a
+/// best-effort checkpoint so a tight buffer delivers the positive records and
+/// leaves `emitted.nsec == false` for a compact standalone NSEC follow-up. If
+/// the very first requested atomic RRset cannot fit even alone in `out`,
+/// encoding fails with `EncodeError::BufferTooSmall`.
+// Internal rescue encoder mirroring `write_goodbye`'s independent per-record selection flags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_rescue(
+  records: &ServiceRecords,
+  out: &mut [u8],
+  include_ptr: bool,
+  include_srv: bool,
+  include_txt: bool,
+  subtypes: &[crate::Name],
+  include_a: bool,
+  include_aaaa: bool,
+  include_nsec: bool,
+) -> Result<(usize, EmittedRecords), EncodeError> {
+  let header = Header::new().with_flags(
+    crate::wire::Flags::new()
+      .with_response(true)
+      .with_authoritative(true),
+  );
+  let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
+  let mut emitted = EmittedRecords::default();
+  let ttl = records.ttl_secs();
+
+  if include_ptr {
+    b.push_ptr_answer(records.service_type(), ttl, records.instance())?;
+    emitted.ptr = true;
+  }
+  if !subtypes.is_empty() {
+    let mut written: std::vec::Vec<crate::Name> = std::vec::Vec::new();
+    for sub in subtypes {
+      if written.iter().any(|seen| seen.same_owner(sub)) {
+        continue;
+      }
+      if emitted.is_empty() && written.is_empty() {
+        b.push_ptr_answer(sub, ttl, records.instance())?;
+        written.push(sub.clone());
+      } else if b
+        .try_with_checkpoint(|scope| scope.push_ptr_answer(sub, ttl, records.instance()))
+        .is_ok()
+      {
+        written.push(sub.clone());
+      }
+    }
+    if !written.is_empty() {
+      emitted.subtypes = EmittedSubtypes::Subset(written);
+    }
+  }
+  if include_srv {
+    if emitted.is_empty() {
+      b.push_srv_answer(
+        records.instance(),
+        ttl,
+        records.priority(),
+        records.weight(),
+        records.port(),
+        records.host(),
+        true,
+      )?;
+      emitted.srv = true;
+    } else if b
+      .try_with_checkpoint(|scope| {
+        scope.push_srv_answer(
+          records.instance(),
+          ttl,
+          records.priority(),
+          records.weight(),
+          records.port(),
+          records.host(),
+          true,
+        )
+      })
+      .is_ok()
+    {
+      emitted.srv = true;
+    }
+  }
+  if include_txt {
+    if emitted.is_empty() {
+      b.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)?;
+      emitted.txt = true;
+    } else if b
+      .try_with_checkpoint(|scope| {
+        scope.push_txt_answer(records.instance(), ttl, records.txt_segments(), true)
+      })
+      .is_ok()
+    {
+      emitted.txt = true;
+    }
+  }
+  if include_a {
+    let mut distinct_a: std::vec::Vec<Ipv4Addr> = std::vec::Vec::new();
+    for a in records.a_addrs_slice() {
+      if !distinct_a.contains(a) {
+        distinct_a.push(*a);
+      }
+    }
+    if !distinct_a.is_empty() {
+      if emitted.is_empty() {
+        for a in &distinct_a {
+          b.push_a_answer(records.host(), ttl, *a, true)?;
+        }
+        emitted.a = distinct_a;
+      } else if b
+        .try_with_checkpoint(|scope| -> Result<(), EncodeError> {
+          for a in &distinct_a {
+            scope.push_a_answer(records.host(), ttl, *a, true)?;
+          }
+          Ok(())
+        })
+        .is_ok()
+      {
+        emitted.a = distinct_a;
+      }
+    }
+  }
+  if include_aaaa {
+    let mut distinct_aaaa: std::vec::Vec<Ipv6Addr> = std::vec::Vec::new();
+    for a in records.aaaa_addrs_slice() {
+      if !distinct_aaaa.contains(a) {
+        distinct_aaaa.push(*a);
+      }
+    }
+    if !distinct_aaaa.is_empty() {
+      if emitted.is_empty() {
+        for a in &distinct_aaaa {
+          b.push_aaaa_answer(records.host(), ttl, *a, true)?;
+        }
+        emitted.aaaa = distinct_aaaa;
+      } else if b
+        .try_with_checkpoint(|scope| -> Result<(), EncodeError> {
+          for a in &distinct_aaaa {
+            scope.push_aaaa_answer(records.host(), ttl, *a, true)?;
+          }
+          Ok(())
+        })
+        .is_ok()
+      {
+        emitted.aaaa = distinct_aaaa;
+      }
+    }
+  }
+  if include_nsec {
+    if emitted.has_positive() {
+      emitted.nsec = push_service_nsec(&mut b, records);
+    } else {
+      let (types, len) = instance_rrset_types_array(records);
+      let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+      b.push_nsec_additional(records.instance(), ttl, types, true)?;
+      emitted.nsec = true;
+    }
   }
 
   let n = b.finish()?;

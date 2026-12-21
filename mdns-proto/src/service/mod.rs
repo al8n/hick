@@ -13,7 +13,10 @@ cfg_heap! {
   mod conflict;
   mod probe;
   pub(crate) mod proposal;
-  mod respond;
+  // `pub(crate)`: `endpoint/tests/owner_role.rs` derives the RFC 6762 §6.1
+  // invariant from these encoders rather than restating which owner name each
+  // record lands at — see `every_record_at_an_instance_name_is_named_by_its_nsec`.
+  pub(crate) mod respond;
   pub(crate) mod schedule;
   mod withdraw;
 }
@@ -142,9 +145,11 @@ cfg_heap! {
 
 cfg_heap! {
   pub(crate) use conflict::NamesInUse;
-  use conflict::{PeerRdata, rename_with_suffix};
-  pub(crate) use withdraw::{RenameGoodbyeHandoff, WithdrawalSnapshot};
-  use withdraw::{GoodbyeOwnership, SendClass, any_family};
+  use conflict::{PeerRdata, existing_rename_suffix, rename_with_suffix};
+  pub(crate) use withdraw::{
+    HostRescueHandoff, RenameGoodbyeHandoff, RescueRecords, WithdrawalSnapshot,
+  };
+  use withdraw::{GoodbyeOwnership, MulticastFreshness, RescueOverlap, SendClass, any_family};
   #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
   use withdraw::RecordExposure;
 
@@ -421,6 +426,257 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  /// Which bucket of [`PendingRescue`] was selected for the next rescue
+  /// datagram.
+  #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+  pub(super) enum SelectedBucket {
+    /// All non-empty buckets hold the exact same record set (so one datagram
+    /// serves every required transport together).
+    Union,
+    /// Buckets diverged; emitting IPv4's dedicated obligation.
+    PerV4,
+    /// Buckets diverged; emitting IPv6's dedicated obligation.
+    PerV6,
+    /// Buckets diverged; emitting the cross-family any-transport obligation.
+    AnyFamily,
+  }
+
+  /// Pending RFC 6762 §10.1 goodbye rescue reassertion scheduled on this live
+  /// service. Splits obligations into records that must reach AT LEAST ONE
+  /// transport (`any_family`, for cross-family dual-stack shared-cache rescue)
+  /// and records that must reach a SPECIFIC transport (`per_family: [v4, v6]`,
+  /// for same-family races), so split-packet or partial emissions only clear
+  /// the exact records confirmed on the required transport.
+  #[derive(Debug, Clone)]
+  struct PendingRescue<I> {
+    any_family: RescueRecords,
+    per_family: [RescueRecords; 2],
+    /// Rotation cursor (0 for v4, 1 for v6, 2 for any/larger) used when
+    /// buckets diverge or a transport misses so neither family can starve.
+    bucket_cursor: u8,
+    /// Per-family instant of the most recent failed rescue attempt so an
+    /// immediate follow-up on the healthy transport never retries a family
+    /// that already failed at the same instant.
+    failed_at: [Option<I>; 2],
+    due: I,
+    until: I,
+  }
+
+  impl<I> PendingRescue<I> {
+    fn is_empty(&self) -> bool {
+      let [ref p4, ref p6] = self.per_family;
+      self.any_family.is_empty() && p4.is_empty() && p6.is_empty()
+    }
+
+    fn union_records(&self) -> RescueRecords {
+      let [ref p4, ref p6] = self.per_family;
+      let mut out = self.any_family.clone();
+      out.merge(p4.clone());
+      out.merge(p6.clone());
+      out
+    }
+
+    /// Extract any host-level (A / AAAA) obligations into a
+    /// [`HostRescueHandoff`] without altering instance obligations, preserving
+    /// the original `due`, `until`, and per-family masks.
+    fn extract_host_handoff(&self) -> Option<HostRescueHandoff<I>>
+    where
+      I: Instant,
+    {
+      let [ref p4, ref p6] = self.per_family;
+      let handoff = HostRescueHandoff {
+        any_a: self.any_family.a,
+        any_aaaa: self.any_family.aaaa,
+        v4_a: p4.a,
+        v4_aaaa: p4.aaaa,
+        v6_a: p6.a,
+        v6_aaaa: p6.aaaa,
+        due: self.due,
+        until: self.until,
+      };
+      if handoff.is_empty() {
+        None
+      } else {
+        Some(handoff)
+      }
+    }
+
+    /// Choose the record set to encode next from `cursor`. When every
+    /// non-empty bucket asks for the same records, returns the union so one
+    /// packet serves every family. When buckets diverge, returns the single
+    /// bucket pointed to by `cursor` so a blocked family's positives cannot
+    /// crowd out a healthy family's follow-up.
+    fn select_packet_from(&self, cursor: u8) -> (RescueRecords, SelectedBucket) {
+      let [ref p4, ref p6] = self.per_family;
+      let any = &self.any_family;
+      let mut first_non_empty: Option<&RescueRecords> = None;
+      let mut all_equal = true;
+      for b in [p4, p6, any] {
+        if b.is_empty() {
+          continue;
+        }
+        match first_non_empty {
+          None => first_non_empty = Some(b),
+          Some(first) => {
+            if !first.same_set(b) {
+              all_equal = false;
+              break;
+            }
+          }
+        }
+      }
+      if all_equal {
+        return (self.union_records(), SelectedBucket::Union);
+      }
+      let order = match cursor {
+        0 => [
+          (p4, SelectedBucket::PerV4),
+          (p6, SelectedBucket::PerV6),
+          (any, SelectedBucket::AnyFamily),
+        ],
+        1 => [
+          (p6, SelectedBucket::PerV6),
+          (any, SelectedBucket::AnyFamily),
+          (p4, SelectedBucket::PerV4),
+        ],
+        _ => [
+          (any, SelectedBucket::AnyFamily),
+          (p4, SelectedBucket::PerV4),
+          (p6, SelectedBucket::PerV6),
+        ],
+      };
+      for (b, tag) in order {
+        if !b.is_empty() {
+          return (b.clone(), tag);
+        }
+      }
+      (RescueRecords::default(), SelectedBucket::Union)
+    }
+
+    /// Which transports (`[v4, v6]`) want the selected bucket's records.
+    fn wanted_families(&self, bucket: SelectedBucket) -> [bool; 2] {
+      let [ref p4, ref p6] = self.per_family;
+      let any = !self.any_family.is_empty();
+      match bucket {
+        SelectedBucket::PerV4 => [true, false],
+        SelectedBucket::PerV6 => [false, true],
+        SelectedBucket::AnyFamily => [true, true],
+        SelectedBucket::Union => [!p4.is_empty() || any, !p6.is_empty() || any],
+      }
+    }
+
+    fn subtract(
+      &mut self,
+      records: &ServiceRecords,
+      emitted: &respond::EmittedRecords,
+      delivered_on: [bool; 2],
+      no_socket: [bool; 2],
+    ) -> [bool; 3] {
+      let [d4, d6] = delivered_on;
+      let [ns4, ns6] = no_socket;
+      let any_shrank = if d4 || d6 {
+        self.any_family.subtract_emitted(records, emitted)
+      } else {
+        false
+      };
+      let [p4, p6] = &mut self.per_family;
+      let p4_shrank = if ns4 && !p4.is_empty() {
+        *p4 = RescueRecords::default();
+        true
+      } else if d4 {
+        p4.subtract_emitted(records, emitted)
+      } else {
+        false
+      };
+      let p6_shrank = if ns6 && !p6.is_empty() {
+        *p6 = RescueRecords::default();
+        true
+      } else if d6 {
+        p6.subtract_emitted(records, emitted)
+      } else {
+        false
+      };
+      [any_shrank, p4_shrank, p6_shrank]
+    }
+  }
+
+  /// Pending RFC 6762 §8.1 / §8.2 unique-name probe defense, tracked per
+  /// address family so incoming probes are answered promptly with ONLY the
+  /// challenged unique RRsets under RFC 6762 §6's 250 ms interval.
+  #[derive(Debug, Clone, Copy)]
+  struct PendingProbeDefense<I> {
+    per_family: [withdraw::ProbeDefenseRecords; 2],
+    prefer_v6: bool,
+    failed_at: [Option<I>; 2],
+    due: I,
+    until: I,
+  }
+
+  impl<I> PendingProbeDefense<I> {
+    fn is_empty(&self) -> bool {
+      let [p4, p6] = self.per_family;
+      p4.is_empty() && p6.is_empty()
+    }
+  }
+
+  /// Sub-kind of the currently in-flight multicast `AwaitingConfirm::Response`.
+  #[derive(Debug, Clone, Copy)]
+  enum MulticastSubKind {
+    Ordinary,
+    Rescue {
+      min_gap: Duration,
+      attempted: [bool; 2],
+    },
+    ProbeDefense {
+      attempted: [bool; 2],
+    },
+  }
+
+  /// Return the later of two optional instants.
+  pub(super) fn max_instant_pair<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
+    match (a, b) {
+      (Some(x), Some(y)) => Some(x.max(y)),
+      (x, y) => x.or(y),
+    }
+  }
+
+  /// Return the earlier of two optional instants.
+  pub(super) fn min_instant_pair<I: Instant>(a: Option<I>, b: Option<I>) -> Option<I> {
+    match (a, b) {
+      (Some(x), Some(y)) => Some(x.min(y)),
+      (x, y) => x.or(y),
+    }
+  }
+
+  /// Advance strictly past `now` by `gap`, clamped to `ceiling`, or fall back
+  /// to `ceiling` on coarse clocks where `now + gap == now`. Returns `None`
+  /// when `now >= ceiling` so a fixed-instant drain loop can never spin.
+  pub(super) fn next_strict_deadline<I: Instant>(
+    now: I,
+    gap: Duration,
+    ceiling: I,
+  ) -> Option<I> {
+    if now >= ceiling {
+      return None;
+    }
+    match now.checked_add_duration(gap) {
+      Some(t) if t > now => Some(t.min(ceiling)),
+      _ => Some(ceiling),
+    }
+  }
+
+  /// Multicast records confirmed by one [`Service::note_transmit_outcome`]
+  /// call together with each family's pre-syscall acceptance timestamp
+  /// (`accepted_at`, for TTL accounting), post-handoff spacing timestamp
+  /// (`spaced_at`, for RFC 6762 §6 spacing), and whether the transmit was a
+  /// goodbye rescue.
+  pub(crate) struct ConfirmedMulticast<I> {
+    pub(crate) emitted: respond::EmittedRecords,
+    pub(crate) accepted_at: [Option<I>; 2],
+    pub(crate) spaced_at: [Option<I>; 2],
+    pub(crate) was_rescue: bool,
+  }
+
   /// Unforgeable proof of [`Service::has_fully_announced`] — the reclaim-cancel
   /// gate of
   /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome).
@@ -539,9 +795,89 @@ cfg_heap! {
   /// `handle_timeout`. `response_deadline.is_some()` replaces the old
   /// `response_pending` + `response_deadline_active` flags.
   response_deadline: Option<I>,
+  /// Per-record, per-family pre-syscall acceptance timestamps (`Accepted.at`)
+  /// of this service's own confirmed multicast transmissions, used ONLY for
+  /// RFC 6762 §10.1 TTL freshness checks (never overstated by post-send skew).
+  mcast_freshness: MulticastFreshness<I>,
+  /// Per-record, per-family post-handoff timestamps (`at.max(post_now)`) of
+  /// this service's own confirmed multicast transmissions, used ONLY for RFC
+  /// 6762 §6 1-second per-interface spacing.
+  mcast_spacing: MulticastFreshness<I>,
+  /// Per-record, per-family post-handoff timestamps of this service's own
+  /// confirmed multicast goodbye rescues, used to defer overlapping ordinary
+  /// multicast responses and announcements until §6's 1-second floor expires.
+  rescue_mcast_spacing: MulticastFreshness<I>,
+  /// Post-handoff timestamps (`[v4, v6]`) of this service's most recent
+  /// confirmed multicast transmit of ANY kind, used to detect recent disjoint
+  /// transmissions so a disjoint rescue follow-up is never blocked by the
+  /// driver's per-service `FamilyWireGate`.
+  last_any_mcast_spaced: [Option<I>; 2],
+  /// Bounded O(1) post-handoff timestamps (`[v4, v6]`) of the most recent
+  /// confirmed complete host A / AAAA multicast by any OTHER live sibling on
+  /// this service's host (recorded ONLY for an RRtype this service itself
+  /// publishes so memory is strictly O(1) across historical registrations).
+  sibling_host_a_spaced: [Option<I>; 2],
+  sibling_host_aaaa_spaced: [Option<I>; 2],
+  /// Bounded O(1) post-handoff timestamps (`[v4, v6]`) of the most recent
+  /// confirmed host A / AAAA goodbye rescue by any OTHER live sibling on this
+  /// service's host (recorded ONLY for an RRtype this service publishes), used
+  /// to defer overlapping ordinary responses and announcements for 1 second.
+  sibling_host_a_rescue_spaced: [Option<I>; 2],
+  sibling_host_aaaa_rescue_spaced: [Option<I>; 2],
+  /// Targeted RFC 6762 §10.1 goodbye rescue waiting to be emitted.
+  pending_rescue: Option<PendingRescue<I>>,
+  /// Pending RFC 6762 §8.1 / §8.2 unique-name probe defense waiting to be
+  /// emitted under RFC 6762 §6's 250 ms probe-defense interval.
+  pending_probe_defense: Option<PendingProbeDefense<I>>,
+  /// Bounded pending RFC 6762 §5.4 unicast replies to QU uniqueness probes,
+  /// drained immediately with authoritative TTLs and cache-flush semantics.
+  pending_qu_probe_defenses: std::vec::Vec<(core::net::SocketAddr, withdraw::ProbeDefenseRecords)>,
+  /// One-shot handoff of pending host-level (A / AAAA) rescue obligations
+  /// stashed whenever `clear_response_cycle_state` drops `pending_rescue` so
+  /// the endpoint can transfer them to a surviving eligible same-host sibling.
+  host_rescue_handoff: Option<HostRescueHandoff<I>>,
+  /// Sub-kind of the currently in-flight multicast `AwaitingConfirm::Response`.
+  mcast_sub_kind: MulticastSubKind,
+  /// Arrival timestamp of the latest ordinary multicast query in the current
+  /// response cycle, used to coalesce records already answered by a confirmed
+  /// announcement at or after that instant.
+  response_cycle_latest_query: Option<I>,
+  /// Per-family RRsets already attempted in the current split or partially
+  /// deferred response cycle so each RRset is emitted at most once per family
+  /// even across the 2-second activity boundary or transport failures.
+  response_cycle_sent: [RescueRecords; 2],
+  /// Whether the active response cycle entered §6 per-family filtering (either
+  /// because a question arrived during an active spacing window or a split
+  /// response is in flight). Persists across overlapping questions so clearing
+  /// `response_cycle_sent` can never disable §6 rechecking past the 2 s edge.
+  split_response_active: bool,
+  /// Observed absent-socket state `[v4, v6]` from recent transmit outcomes
+  /// (cleared for a family whenever traffic arrives on or uses that family),
+  /// preventing phantom response splits for non-existent sockets.
+  family_has_no_socket: [bool; 2],
+  /// Whether the current response cycle or lifecycle announcement was deferred
+  /// by a recent goodbye rescue, activating full-multicast §6 recheck and
+  /// announcement-response coalescing.
+  rescue_deferred_response: bool,
+  rescue_deferred_announce: bool,
+  /// Latest post-handoff timestamp of any confirmed goodbye rescue affecting
+  /// this service (its own rescues or same-host sibling rescues on a published
+  /// host RRtype).
+  last_rescue_activity: Option<I>,
   probe_count: u8,
   announce_count: u8,
   rename_attempt: u32,
+  /// Upper bound for the single bounded wrap during one consecutive unresolved
+  /// rename streak (`None` until a rename begins; cleared when ownership is
+  /// established). Captures the highest suffix below (or equal to, when the
+  /// starting name had a zero-padded suffix whose canonical spelling differs)
+  /// the starting suffix of the streak, so consecutive peer defeats visit each
+  /// fitting suffix at most once before surfacing terminal `Conflict`.
+  rename_streak_wrap_end: Option<u32>,
+  /// Whether the current consecutive unresolved rename streak has already
+  /// performed its single wrap to `1..=wrap_end`. Cleared when ownership is
+  /// established.
+  rename_wrapped: bool,
   /// Up to 2 pending transmits (a response can ride alongside an announcement
   /// when both deadlines fire at the same `now`).  `poll_transmit` drains one
   /// per call in queue order, so the driver loop emits both in the same poll
@@ -910,9 +1246,31 @@ where
       stats: None,
       lifecycle_deadline,
       response_deadline: None,
+      mcast_freshness: MulticastFreshness::default(),
+      mcast_spacing: MulticastFreshness::default(),
+      rescue_mcast_spacing: MulticastFreshness::default(),
+      last_any_mcast_spaced: [None, None],
+      sibling_host_a_spaced: [None, None],
+      sibling_host_aaaa_spaced: [None, None],
+      sibling_host_a_rescue_spaced: [None, None],
+      sibling_host_aaaa_rescue_spaced: [None, None],
+      pending_rescue: None,
+      pending_probe_defense: None,
+      pending_qu_probe_defenses: std::vec::Vec::new(),
+      host_rescue_handoff: None,
+      mcast_sub_kind: MulticastSubKind::Ordinary,
+      response_cycle_latest_query: None,
+      response_cycle_sent: [RescueRecords::default(), RescueRecords::default()],
+      split_response_active: false,
+      family_has_no_socket: [false, false],
+      rescue_deferred_response: false,
+      rescue_deferred_announce: false,
+      last_rescue_activity: None,
       probe_count: 0,
       announce_count: 0,
       rename_attempt: 0,
+      rename_streak_wrap_end: None,
+      rename_wrapped: false,
       pending_transmits: [None, None],
       rng,
       _pending_tx: core::marker::PhantomData,
@@ -969,6 +1327,8 @@ where
   #[cfg(all(test, feature = "std", feature = "slab"))]
   pub(crate) fn rename_for_test(&mut self, new_name: crate::Name) {
     self.records.set_instance(new_name);
+    self.rename_streak_wrap_end = None;
+    self.rename_wrapped = false;
     self.reset_advertised_name_state();
   }
 
@@ -1180,6 +1540,875 @@ where
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
   }
+
+  /// Whether this service currently has a pending goodbye rescue queued.
+  #[inline]
+  pub(crate) fn has_pending_rescue(&self) -> bool {
+    self.pending_rescue.is_some()
+  }
+
+  /// Whether this service is currently in an authoritative state eligible to
+  /// emit an RFC 6762 §10.1 goodbye rescue.
+  #[inline]
+  pub(crate) fn can_send_goodbye_rescue(&self) -> bool {
+    matches!(
+      self.state,
+      ServiceState::Announcing(_) | ServiceState::Established
+    )
+  }
+
+  /// Latest post-handoff multicast spacing timestamps (`[v4, v6]`) across this
+  /// service's complete configured host A RRset (for RFC 6762 §6 spacing).
+  #[inline]
+  pub(crate) fn latest_multicast_a_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .mcast_spacing
+      .latest_a_rrset(self.records.a_addrs_slice());
+    if !self.records.a_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_a_spaced);
+    }
+    latest
+  }
+
+  /// Latest post-handoff multicast spacing timestamps (`[v4, v6]`) across this
+  /// service's complete configured host AAAA RRset (for RFC 6762 §6 spacing).
+  #[inline]
+  pub(crate) fn latest_multicast_aaaa_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .mcast_spacing
+      .latest_aaaa_rrset(self.records.aaaa_addrs_slice());
+    if !self.records.aaaa_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_aaaa_spaced);
+    }
+    latest
+  }
+
+  /// Latest post-handoff goodbye-rescue spacing timestamps (`[v4, v6]`) across
+  /// this service's complete configured host A RRset.
+  #[inline]
+  pub(crate) fn latest_rescue_a_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .rescue_mcast_spacing
+      .latest_a_rrset(self.records.a_addrs_slice());
+    if !self.records.a_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_a_rescue_spaced);
+    }
+    latest
+  }
+
+  /// Latest post-handoff goodbye-rescue spacing timestamps (`[v4, v6]`) across
+  /// this service's complete configured host AAAA RRset.
+  #[inline]
+  pub(crate) fn latest_rescue_aaaa_spacing(&self) -> [Option<I>; 2] {
+    let mut latest = self
+      .rescue_mcast_spacing
+      .latest_aaaa_rrset(self.records.aaaa_addrs_slice());
+    if !self.records.aaaa_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut latest, self.sibling_host_aaaa_rescue_spaced);
+    }
+    latest
+  }
+
+  fn note_rescue_activity(&mut self, times: [Option<I>; 2]) {
+    let [t4, t6] = times;
+    withdraw::max_instant_opt(&mut self.last_rescue_activity, t4);
+    withdraw::max_instant_opt(&mut self.last_rescue_activity, t6);
+  }
+
+  /// Whether full-multicast §6 spacing and announcement-response coalescing
+  /// are active on this service (during or immediately after a goodbye rescue
+  /// or rescue-driven deferral).
+  fn rescue_spacing_active(&self, now: I) -> bool {
+    self.rescue_deferred_response
+      || self.rescue_deferred_announce
+      || self.last_rescue_activity.is_some_and(|at| {
+        now
+          .checked_duration_since(at)
+          .is_none_or(|age| age <= Duration::from_secs(2))
+      })
+  }
+
+  /// Initialize bounded shared-host spacing and rescue timestamps at
+  /// registration from existing same-host siblings and recent host history.
+  /// When probing is disabled (`!probe`), defers the initial announcement past
+  /// any active 1-second host-rescue floor so a newly registered sibling never
+  /// repeats a recently rescued shared host A / AAAA record inside one second.
+  pub(crate) fn seed_sibling_host_spacing(
+    &mut self,
+    now: I,
+    probe: bool,
+    a_spaced: [Option<I>; 2],
+    aaaa_spaced: [Option<I>; 2],
+    a_rescue: [Option<I>; 2],
+    aaaa_rescue: [Option<I>; 2],
+  ) {
+    let mut max_floor: Option<I> = None;
+    let mut fold_floor = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      for ts in [t4, t6].into_iter().flatten() {
+        let is_recent = now
+          .checked_duration_since(ts)
+          .is_none_or(|age| age < Duration::from_secs(1));
+        if is_recent
+          && let Some(floor) = ts.checked_add_duration(Duration::from_secs(1))
+          && floor > now
+        {
+          withdraw::max_instant_opt(&mut max_floor, Some(floor));
+        }
+      }
+    };
+    if !self.records.a_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, a_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, a_rescue);
+      self.note_rescue_activity(a_rescue);
+      fold_floor(a_rescue);
+    }
+    if !self.records.aaaa_addrs_slice().is_empty() {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, aaaa_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, aaaa_rescue);
+      self.note_rescue_activity(aaaa_rescue);
+      fold_floor(aaaa_rescue);
+    }
+    if !probe && let Some(defer_to) = max_floor {
+      self.lifecycle_deadline = Some(match self.lifecycle_deadline {
+        Some(prev) if prev >= defer_to => prev,
+        _ => defer_to,
+      });
+      self.rescue_deferred_announce = true;
+    }
+  }
+
+  /// Evaluate per-RRset, per-family §6 spacing for every bucket in `rescue` at
+  /// `at`, returning `(any_ready_at, earliest_blocked_floor, latest_blocked_floor)`.
+  fn rescue_schedule_bounds(
+    &self,
+    rescue: &PendingRescue<I>,
+    at: I,
+  ) -> (bool, Option<I>, Option<I>) {
+    let mut any_ready = false;
+    let mut earliest_floor: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
+    };
+    let [ref p4, ref p6] = rescue.per_family;
+    if !p4.is_empty() {
+      let (r4, e4, l4) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        p4,
+        crate::transmit::Family::V4,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r4.is_empty() {
+        any_ready = true;
+      }
+      fold_min(&mut earliest_floor, e4);
+      withdraw::max_instant_opt(&mut latest_floor, l4);
+    }
+    if !p6.is_empty() {
+      let (r6, e6, l6) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        p6,
+        crate::transmit::Family::V6,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r6.is_empty() {
+        any_ready = true;
+      }
+      fold_min(&mut earliest_floor, e6);
+      withdraw::max_instant_opt(&mut latest_floor, l6);
+    }
+    if !rescue.any_family.is_empty() {
+      let (r4, _, _) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        &rescue.any_family,
+        crate::transmit::Family::V4,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      let (r6, _, _) = self.mcast_spacing.filter_ready_for_family(
+        &self.records,
+        &rescue.any_family,
+        crate::transmit::Family::V6,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        Duration::from_secs(1),
+        at,
+      );
+      if !r4.is_empty() || !r6.is_empty() {
+        any_ready = true;
+      }
+      let mut still_blocked = rescue.any_family.clone();
+      still_blocked.subtract_set(&r4);
+      still_blocked.subtract_set(&r6);
+      if !still_blocked.is_empty() {
+        let (_, e4, l4) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &still_blocked,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          at,
+        );
+        let (_, e6, l6) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &still_blocked,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          at,
+        );
+        fold_min(&mut earliest_floor, e4);
+        fold_min(&mut earliest_floor, e6);
+        withdraw::max_instant_opt(&mut latest_floor, max_instant_pair(l4, l6));
+      }
+    }
+    (any_ready, earliest_floor, latest_floor)
+  }
+
+  /// Whether at least one pending RRset in `rescue` is ready at `at` on a
+  /// transport `f` allowed by `allow_family`.
+  fn rescue_has_ready_on(&self, rescue: &PendingRescue<I>, at: I, allow_family: [bool; 2]) -> bool {
+    let [allow_v4, allow_v6] = allow_family;
+    let [ref p4, ref p6] = rescue.per_family;
+    let check = |need: &RescueRecords, family: crate::transmit::Family| {
+      !need.is_empty()
+        && !self
+          .mcast_spacing
+          .filter_ready_for_family(
+            &self.records,
+            need,
+            family,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            Duration::from_secs(1),
+            at,
+          )
+          .0
+          .is_empty()
+    };
+    (allow_v4 && (check(p4, crate::transmit::Family::V4) || check(&rescue.any_family, crate::transmit::Family::V4)))
+      || (allow_v6 && (check(p6, crate::transmit::Family::V6) || check(&rescue.any_family, crate::transmit::Family::V6)))
+  }
+
+  /// Select the next eligible rescue packet `(records, target_families)` at
+  /// `now`, evaluating RFC 6762 §6 eligibility per RRset and per family so a
+  /// newly merged RRset with a later floor never delays an already-eligible
+  /// RRset. Returns `(None, earliest_blocked_floor)` if every pending RRset on
+  /// every wanted transport is inside its 1-second floor.
+  fn select_ready_rescue_packet(
+    &self,
+    rescue: &PendingRescue<I>,
+    now: I,
+  ) -> (Option<(RescueRecords, [bool; 2])>, Option<I>) {
+    let mut earliest_blocked_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
+    };
+    let cursors = match rescue.bucket_cursor {
+      0 => [0u8, 1, 2],
+      1 => [1u8, 2, 0],
+      _ => [2u8, 0, 1],
+    };
+    for cursor in cursors {
+      let (cand, bucket) = rescue.select_packet_from(cursor);
+      if cand.is_empty() {
+        continue;
+      }
+      let [want_v4, want_v6] = rescue.wanted_families(bucket);
+      let [fail_v4, fail_v6] = rescue.failed_at;
+      let want_v4 = want_v4 && fail_v4 != Some(now);
+      let want_v6 = want_v6 && fail_v6 != Some(now);
+      let (ready_v4, floor_v4) = if want_v4 {
+        let (r, e, _) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &cand,
+          crate::transmit::Family::V4,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          now,
+        );
+        (r, e)
+      } else {
+        (RescueRecords::default(), None)
+      };
+      let (ready_v6, floor_v6) = if want_v6 {
+        let (r, e, _) = self.mcast_spacing.filter_ready_for_family(
+          &self.records,
+          &cand,
+          crate::transmit::Family::V6,
+          self.sibling_host_a_spaced,
+          self.sibling_host_aaaa_spaced,
+          Duration::from_secs(1),
+          now,
+        );
+        (r, e)
+      } else {
+        (RescueRecords::default(), None)
+      };
+      match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+        (true, true) => {
+          if ready_v4.same_set(&ready_v6) {
+            return (Some((ready_v4, [true, true])), None);
+          }
+          let pick_v4 = match bucket {
+            SelectedBucket::PerV4 => true,
+            SelectedBucket::PerV6 => false,
+            SelectedBucket::AnyFamily | SelectedBucket::Union => match rescue.bucket_cursor {
+              0 => true,
+              1 => false,
+              _ => ready_v4.rrset_count() >= ready_v6.rrset_count(),
+            },
+          };
+          if pick_v4 {
+            let also_v6 = ready_v4.is_subset_of(&ready_v6);
+            return (Some((ready_v4, [true, also_v6])), None);
+          }
+          let also_v4 = ready_v6.is_subset_of(&ready_v4);
+          return (Some((ready_v6, [also_v4, true])), None);
+        }
+        (true, false) => return (Some((ready_v4, [true, false])), None),
+        (false, true) => return (Some((ready_v6, [false, true])), None),
+        (false, false) => {
+          fold_min(&mut earliest_blocked_floor, floor_v4);
+          fold_min(&mut earliest_blocked_floor, floor_v6);
+        }
+      }
+      if matches!(bucket, SelectedBucket::Union) {
+        break;
+      }
+    }
+    (None, earliest_blocked_floor)
+  }
+
+  /// Evaluate per-RRset, per-family 250 ms probe-defense spacing across
+  /// `defense`, returning `(any_ready_at, earliest_blocked_floor)`.
+  fn probe_defense_schedule_bounds(
+    &self,
+    defense: &PendingProbeDefense<I>,
+    at: I,
+  ) -> (bool, Option<I>) {
+    let [p4, p6] = defense.per_family;
+    let mut any_ready = false;
+    let mut earliest: Option<I> = None;
+    for (need, family) in [
+      (p4, crate::transmit::Family::V4),
+      (p6, crate::transmit::Family::V6),
+    ] {
+      if need.is_empty() {
+        continue;
+      }
+      let (ready, floor) = self.mcast_spacing.filter_probe_defense_for_family(
+        &self.records,
+        need,
+        family,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        at,
+      );
+      if !ready.is_empty() {
+        any_ready = true;
+      }
+      if let Some(f) = floor {
+        earliest = Some(match earliest {
+          Some(prev) if prev <= f => prev,
+          _ => f,
+        });
+      }
+    }
+    (any_ready, earliest)
+  }
+
+  /// Check whether any record in `emitted` overlaps a recent multicast within
+  /// RFC 6762 §6's 1-second post-handoff floor. During active rescue spacing /
+  /// deferral, checks ALL confirmed multicast timestamps (`mcast_spacing` and
+  /// `sibling_host_*_spaced`); otherwise checks only rescue timestamps.
+  fn ordinary_mcast_overlap_floor(
+    &self,
+    emitted: &respond::EmittedRecords,
+    now: I,
+  ) -> RescueOverlap<I> {
+    let full = self.rescue_spacing_active(now);
+    let table = if full {
+      &self.mcast_spacing
+    } else {
+      &self.rescue_mcast_spacing
+    };
+    let (sib_a, sib_aaaa) = if full {
+      (self.sibling_host_a_spaced, self.sibling_host_aaaa_spaced)
+    } else {
+      (
+        self.sibling_host_a_rescue_spaced,
+        self.sibling_host_aaaa_rescue_spaced,
+      )
+    };
+    let mut any_recent = false;
+    let mut max_floor: Option<I> = None;
+    if let RescueOverlap::Recent { floor } = table.overlap_floor(&self.records, emitted, now) {
+      any_recent = true;
+      withdraw::max_instant_opt(&mut max_floor, floor);
+    }
+    let mut check_pair = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      for ts in [t4, t6].into_iter().flatten() {
+        let is_recent = now
+          .checked_duration_since(ts)
+          .is_none_or(|age| age < Duration::from_secs(1));
+        if is_recent {
+          any_recent = true;
+          withdraw::max_instant_opt(&mut max_floor, ts.checked_add_duration(Duration::from_secs(1)));
+        }
+      }
+    };
+    if !emitted.a_slice().is_empty() && !self.records.a_addrs_slice().is_empty() {
+      check_pair(sib_a);
+    }
+    if !emitted.aaaa_slice().is_empty() && !self.records.aaaa_addrs_slice().is_empty() {
+      check_pair(sib_aaaa);
+    }
+    if any_recent {
+      RescueOverlap::Recent { floor: max_floor }
+    } else {
+      RescueOverlap::None
+    }
+  }
+
+  /// Coordinate a same-host sibling's confirmed complete host A (`is_a == true`)
+  /// or AAAA (`is_a == false`) multicast (announcement, ordinary response, or
+  /// rescue): updates bounded O(1) spacing timestamps (only when this service
+  /// actually publishes that RRtype) and settles matching pending rescues and
+  /// probe defenses per family.
+  pub(crate) fn note_sibling_host_mcast(
+    &mut self,
+    is_a: bool,
+    post_now: I,
+    spaced_at: [Option<I>; 2],
+    delivered_on: [bool; 2],
+    was_rescue: bool,
+  ) {
+    let publishes = if is_a {
+      !self.records.a_addrs_slice().is_empty()
+    } else {
+      !self.records.aaaa_addrs_slice().is_empty()
+    };
+    if !publishes {
+      return;
+    }
+    if is_a {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, spaced_at);
+      if was_rescue {
+        withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, spaced_at);
+        self.note_rescue_activity(spaced_at);
+      }
+    } else {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, spaced_at);
+      if was_rescue {
+        withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, spaced_at);
+        self.note_rescue_activity(spaced_at);
+      }
+    }
+    let [d4, d6] = delivered_on;
+    if let Some(ref mut defense) = self.pending_probe_defense {
+      let [p4, p6] = &mut defense.per_family;
+      if d4 {
+        if is_a {
+          p4.a = false;
+        } else {
+          p4.aaaa = false;
+        }
+      }
+      if d6 {
+        if is_a {
+          p6.a = false;
+        } else {
+          p6.aaaa = false;
+        }
+      }
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+      }
+    }
+    if let Some(ref mut rescue) = self.pending_rescue {
+      let clear = |r: &mut RescueRecords| {
+        if is_a {
+          r.a = false;
+        } else {
+          r.aaaa = false;
+        }
+      };
+      if d4 || d6 {
+        clear(&mut rescue.any_family);
+      }
+      let [p4, p6] = &mut rescue.per_family;
+      if d4 {
+        clear(p4);
+      }
+      if d6 {
+        clear(p6);
+      }
+      if rescue.is_empty() {
+        self.pending_rescue = None;
+      } else {
+        self.re_pace_pending_rescue_if_blocked(post_now);
+      }
+    }
+  }
+
+  /// Take any pending host-level (A / AAAA) rescue handoff explicitly stashed
+  /// when `clear_response_cycle_state` dropped `pending_rescue` (on withdrawal
+  /// quiescing, rename, or conflict regression). Never copies a live
+  /// `pending_rescue`, so routine timeouts and events cannot duplicate rescues.
+  pub(crate) fn take_host_rescue_handoff(&mut self) -> Option<HostRescueHandoff<I>> {
+    self.host_rescue_handoff.take()
+  }
+
+  /// Take any stashed OR live host-level (A / AAAA) rescue obligation when the
+  /// route is being force-removed without quiescing, clearing `pending_rescue`.
+  pub(crate) fn take_host_rescue_handoff_for_removal(&mut self) -> Option<HostRescueHandoff<I>> {
+    let mut out = self.host_rescue_handoff.take();
+    if let Some(rescue) = self.pending_rescue.take()
+      && let Some(live) = rescue.extract_host_handoff()
+    {
+      match &mut out {
+        Some(existing) => existing.merge(live),
+        None => out = Some(live),
+      }
+    }
+    out
+  }
+
+  /// Adopt a transferred shared-host (A or AAAA) rescue handoff from a retiring
+  /// or restarting sibling, preserving the original `due`, `until`, and
+  /// per-family obligations while merging bounded post-handoff spacing
+  /// timestamps.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn adopt_host_rescue_handoff(
+    &mut self,
+    is_a: bool,
+    any_rr: bool,
+    v4_rr: bool,
+    v6_rr: bool,
+    due: I,
+    until: I,
+    peer_spaced: [Option<I>; 2],
+    peer_rescue: [Option<I>; 2],
+  ) {
+    if !self.can_send_goodbye_rescue() {
+      return;
+    }
+    let publishes = if is_a {
+      !self.records.a_addrs_slice().is_empty()
+    } else {
+      !self.records.aaaa_addrs_slice().is_empty()
+    };
+    if !publishes {
+      return;
+    }
+    if is_a {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, peer_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_a_rescue_spaced, peer_rescue);
+    } else {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, peer_spaced);
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_rescue_spaced, peer_rescue);
+    }
+    self.note_rescue_activity(peer_rescue);
+    let make = |flag: bool| RescueRecords {
+      a: is_a && flag,
+      aaaa: !is_a && flag,
+      ..RescueRecords::default()
+    };
+    let any_need = make(any_rr);
+    let v4_need = make(v4_rr);
+    let v6_need = make(v6_rr);
+    if any_need.is_empty() && v4_need.is_empty() && v6_need.is_empty() {
+      return;
+    }
+    let (mut any_family, mut per_family, prev_cursor, prev_failed, merged_due, merged_until) =
+      match self.pending_rescue.take() {
+        Some(prev) => (
+          prev.any_family,
+          prev.per_family,
+          prev.bucket_cursor,
+          prev.failed_at,
+          prev.due.min(due),
+          prev.until.max(until),
+        ),
+        None => (
+          RescueRecords::default(),
+          [RescueRecords::default(), RescueRecords::default()],
+          2u8,
+          [None, None],
+          due,
+          until.max(due),
+        ),
+      };
+    any_family.merge(any_need);
+    let [p4, p6] = &mut per_family;
+    p4.merge(v4_need);
+    p6.merge(v6_need);
+    self.pending_rescue = Some(PendingRescue {
+      any_family,
+      per_family,
+      bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
+      due: merged_due,
+      until: merged_until,
+    });
+    self.re_pace_pending_rescue_if_blocked(merged_due);
+  }
+
+  /// Ensure `pending_rescue.due` respects the earliest eligible RRset and
+  /// transport floor when NO pending RRset is eligible at `rescue.due.max(at)`.
+  fn re_pace_pending_rescue_if_blocked(&mut self, at: I) {
+    let Some(rescue) = self.pending_rescue.clone() else {
+      return;
+    };
+    let check_at = rescue.due.max(at);
+    let (any_ready, earliest_floor, _) = self.rescue_schedule_bounds(&rescue, check_at);
+    if any_ready {
+      return;
+    }
+    if let Some(ref mut r) = self.pending_rescue
+      && let Some(f) = earliest_floor
+      && f > r.due
+    {
+      r.due = f;
+      if f > r.until {
+        r.until = f;
+      }
+    }
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast PTR
+  /// emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_ptr(&self, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_ptr_by_family(now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast SRV
+  /// emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_srv(&self, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_srv_by_family(now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast TXT
+  /// emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_txt(&self, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_txt_by_family(now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast NSEC
+  /// emission is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_nsec(&self, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_nsec_by_family(now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast subtype PTR
+  /// emission for `sub` is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_subtype(&self, sub: &crate::Name, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self
+      .mcast_freshness
+      .unexpired_subtype_by_family(self.records.subtype_names(), sub, now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast host A
+  /// emission for `ip` is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_a(&self, ip: core::net::Ipv4Addr, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_a_by_family(ip, now, ttl)
+  }
+
+  /// Per-family mask `[v4, v6]` of whether this service's multicast host AAAA
+  /// emission for `ip` is still unexpired at `now`.
+  #[inline]
+  pub(crate) fn unexpired_multicast_aaaa(&self, ip: core::net::Ipv6Addr, now: I) -> [bool; 2] {
+    let ttl = Duration::from_secs(u64::from(self.records.ttl_secs()));
+    self.mcast_freshness.unexpired_aaaa_by_family(ip, now, ttl)
+  }
+
+  /// Schedule a targeted, RFC 6762 §6-paced multicast rescue reassertion within
+  /// RFC 6762 §10.1's 1-second goodbye rescue window.
+  ///
+  /// `any_need` lists records needing reassertion on at least one transport
+  /// (cross-family dual-stack shared-cache rescue), while `per_family_need`
+  /// (`[v4, v6]`) lists records that must reach that specific transport
+  /// (same-family goodbye races). `host_a_peer_spaced` and
+  /// `host_aaaa_peer_spaced` carry bounded O(1) post-handoff timestamps from
+  /// OTHER live same-host siblings (merged only when this service publishes
+  /// that RRtype). Each obligation clears independently only when the exact
+  /// records (including complete distinct A / AAAA RRsets) are confirmed
+  /// emitted on a qualifying transport.
+  pub(crate) fn schedule_goodbye_rescue(
+    &mut self,
+    now: I,
+    mut any_need: RescueRecords,
+    mut per_family_need: [RescueRecords; 2],
+    host_a_peer_spaced: [Option<I>; 2],
+    host_aaaa_peer_spaced: [Option<I>; 2],
+  ) {
+    // Strip empty host-address flags defensively so `write_rescue` never sees
+    // an unsatisfiable address flag on an addressless record set.
+    let has_a = !self.records.a_addrs_slice().is_empty();
+    let has_aaaa = !self.records.aaaa_addrs_slice().is_empty();
+    any_need.a &= has_a;
+    any_need.aaaa &= has_aaaa;
+    for pf in &mut per_family_need {
+      pf.a &= has_a;
+      pf.aaaa &= has_aaaa;
+    }
+    let [pf_v4, pf_v6] = per_family_need;
+    if (any_need.is_empty() && pf_v4.is_empty() && pf_v6.is_empty())
+      || !self.can_send_goodbye_rescue()
+    {
+      return;
+    }
+    if has_a {
+      withdraw::merge_family_times(&mut self.sibling_host_a_spaced, host_a_peer_spaced);
+    }
+    if has_aaaa {
+      withdraw::merge_family_times(&mut self.sibling_host_aaaa_spaced, host_aaaa_peer_spaced);
+    }
+    let (mut any_family, mut per_family, prev_cursor, prev_failed, existing_due, existing_until) =
+      match self.pending_rescue.take() {
+        Some(prev) => (
+          prev.any_family,
+          prev.per_family,
+          prev.bucket_cursor,
+          prev.failed_at,
+          Some(prev.due),
+          Some(prev.until),
+        ),
+        None => (
+          RescueRecords::default(),
+          [RescueRecords::default(), RescueRecords::default()],
+          2u8,
+          [None, None],
+          None,
+          None,
+        ),
+      };
+    any_family.merge(any_need.clone());
+    let [p4, p6] = &mut per_family;
+    p4.merge(pf_v4.clone());
+    p6.merge(pf_v6.clone());
+
+    use rand_core::Rng as _;
+    let jitter_ms = 20u32.saturating_add(self.rng.next_u32() % 101); // [20, 120]
+    let jittered = now
+      .checked_add_duration(Duration::from_millis(u64::from(jitter_ms)))
+      .unwrap_or(now);
+    let clamp_margin = now
+      .checked_add_duration(Duration::from_millis(950))
+      .unwrap_or(now);
+
+    // Evaluate per-RRset and per-family §6 eligibility for the newly added
+    // obligations first (coalescing dual-stack floors that fit inside
+    // `clamp_margin` for a single RRset while keeping distinct RRsets
+    // independent), then combine with any existing earlier deadline so a
+    // later-floored newly merged RRset NEVER postpones an already-eligible
+    // earlier rescue past cache expiry.
+    let mut new_due_opt: Option<I> = None;
+    let mut new_latest_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
+    };
+    for (need, want) in [
+      (&pf_v4, [true, false]),
+      (&pf_v6, [false, true]),
+      (&any_need, [true, true]),
+    ] {
+      if need.is_empty() {
+        continue;
+      }
+      let (d, lf) = self.mcast_spacing.per_rrset_due_bounds(
+        &self.records,
+        need,
+        want,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        jittered,
+        clamp_margin,
+      );
+      fold_min(&mut new_due_opt, d);
+      withdraw::max_instant_opt(&mut new_latest_floor, lf);
+    }
+    let new_due = new_due_opt.unwrap_or(jittered);
+
+    let merged_probe = PendingRescue {
+      any_family,
+      per_family,
+      bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
+      due: new_due,
+      until: clamp_margin,
+    };
+    let candidate_due = match existing_due {
+      Some(prev) if prev <= new_due => prev,
+      _ => new_due,
+    };
+    let (ready_at_candidate, merged_earliest_floor, merged_latest_floor) =
+      self.rescue_schedule_bounds(&merged_probe, candidate_due);
+    let merged_due = if ready_at_candidate {
+      candidate_due
+    } else {
+      merged_earliest_floor.map_or(candidate_due, |f| f.max(candidate_due))
+    };
+    let until_floor = max_instant_pair(new_latest_floor, merged_latest_floor);
+    let until = match until_floor {
+      Some(f) => clamp_margin.max(f),
+      None => clamp_margin,
+    }
+    .max(merged_due);
+    let merged_until = match existing_until {
+      Some(prev) if prev >= until => prev,
+      _ => until,
+    };
+    self.pending_rescue = Some(PendingRescue {
+      any_family: merged_probe.any_family,
+      per_family: merged_probe.per_family,
+      bucket_cursor: prev_cursor,
+      failed_at: prev_failed,
+      due: merged_due,
+      until: merged_until,
+    });
+  }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
   /// This is the minimum of `lifecycle_deadline` and `response_deadline`
@@ -1201,8 +2430,9 @@ where
   /// and starved the goodbye that frees the route. Public plus a stale deadline
   /// is not inert. One door in, and it is the endpoint's.
   pub(crate) fn poll_timeout(&self) -> Option<I> {
-    // a queued legacy unicast response is due immediately (no jitter).
-    if !self.pending_legacy.is_empty() {
+    // a queued legacy unicast response or QU uniqueness probe reply is due
+    // immediately (no jitter or multicast pacing delay).
+    if !self.pending_legacy.is_empty() || !self.pending_qu_probe_defenses.is_empty() {
       return self.last_now;
     }
     // An unresolved conflict classification is due immediately too, and for a
@@ -1231,6 +2461,8 @@ where
       self.lifecycle_deadline,
       self.response_deadline,
       self.meta_response_deadline,
+      self.pending_probe_defense.as_ref().map(|d| d.due),
+      self.pending_rescue.as_ref().map(|r| r.due),
     ]
     .into_iter()
     .flatten()
@@ -1454,6 +2686,16 @@ where
     respond::canonical_rdata_forms(&self.records, rtype)
   }
 
+  /// Clear per-response-cycle suppression and per-family attempt state.
+  fn clear_response_cycle(&mut self) {
+    self.kas_hints = [None; KAS_RING_SIZE];
+    self.questioner_srcs.clear();
+    self.response_cycle_latest_query = None;
+    self.response_cycle_sent = [RescueRecords::default(), RescueRecords::default()];
+    self.split_response_active = false;
+    self.rescue_deferred_response = false;
+  }
+
   /// clear pending response-CYCLE state — queued legacy unicast
   /// replies and the KAS-hint / questioner-source suppression set. Called when a
   /// response cycle is cancelled: on a §9 revert-to-probe (we must NOT answer
@@ -1462,15 +2704,26 @@ where
   /// touch `announce_emitted` — see [`Self::reset_advertised_name_state`].
   fn clear_response_cycle_state(&mut self) {
     self.pending_legacy.clear();
-    self.kas_hints = [None; KAS_RING_SIZE];
+    self.clear_response_cycle();
     self.kas_next_slot = 0;
-    self.questioner_srcs.clear();
     // §9: a pending meta-query reply belongs to the response cycle of the
     // old (Established) name — drop it on a revert-to-probe / rename so we don't
     // answer the meta-query while not authoritative.
     self.meta_response_deadline = None;
     self.meta_questioner_srcs.clear();
     self.meta_known_answered = None;
+    if let Some(ref rescue) = self.pending_rescue
+      && let Some(handoff) = rescue.extract_host_handoff()
+    {
+      match &mut self.host_rescue_handoff {
+        Some(existing) => existing.merge(handoff),
+        None => self.host_rescue_handoff = Some(handoff),
+      }
+    }
+    self.pending_rescue = None;
+    self.pending_probe_defense = None;
+    self.pending_qu_probe_defenses.clear();
+    self.mcast_sub_kind = MulticastSubKind::Ordinary;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -1490,6 +2743,11 @@ where
   /// name's.
   fn reset_advertised_name_state(&mut self) {
     self.goodbye.reset_instance();
+    self.mcast_freshness.reset_instance();
+    self.mcast_spacing.reset_instance();
+    self.rescue_mcast_spacing.reset_instance();
+    self.rescue_deferred_announce = false;
+    self.rescue_deferred_response = false;
     // The NEW name has announced nothing, so it cannot yet supersede the old
     // name's in-flight goodbye — the reclaim-cancel gate must re-earn its `true`.
     self.fully_announced = false;
@@ -1883,6 +3141,11 @@ where
           return;
         }
         let src = sq.src();
+        let [ref mut ns4, ref mut ns6] = self.family_has_no_socket;
+        match crate::transmit::Family::of(src) {
+          crate::transmit::Family::V4 => *ns4 = false,
+          crate::transmit::Family::V6 => *ns6 = false,
+        }
         let qname = sq.question().qname();
         let qtype = sq.question().qtype();
         // RFC 6763 §9 service-type enumeration meta-query: reply with a shared
@@ -1998,6 +3261,93 @@ where
           return;
         }
 
+        // RFC 6762 §8.1 / §5.4 / §6 prompt probe defense: a genuine uniqueness
+        // probe from port 5353 challenges ONLY the questioned unique owner's
+        // RRsets (instance SRV/TXT/NSEC and/or host A/AAAA). QU probes receive
+        // an immediate directed mDNS unicast reply with cache-flush semantics
+        // (and an optional multicast refresh only when stale past TTL/4 per
+        // §5.4); QM probes schedule multicast under §6's 250 ms interval.
+        if sq.is_probe_defense() {
+          let mut need = withdraw::ProbeDefenseRecords::default();
+          if crate::endpoint::names_match(self.records.instance(), &qname) {
+            need.srv = true;
+            need.txt = true;
+            need.nsec = true;
+          }
+          if crate::endpoint::names_match(self.records.host(), &qname) {
+            need.a = !self.records.a_addrs_slice().is_empty();
+            need.aaaa = !self.records.aaaa_addrs_slice().is_empty();
+          }
+          if need.is_empty() {
+            return;
+          }
+          let family = crate::transmit::Family::of(src);
+          let mcast_need = if sq.question().mdns_class().high_bit() {
+            if let Some((_, existing)) = self
+              .pending_qu_probe_defenses
+              .iter_mut()
+              .find(|(dst, _)| *dst == src)
+            {
+              existing.merge(need);
+            } else if self.pending_qu_probe_defenses.len() < MAX_LEGACY_RESPONSES {
+              self.pending_qu_probe_defenses.push((src, need));
+            }
+            self.mcast_spacing.probe_defense_stale_multicast_subset(
+              &self.records,
+              need,
+              family,
+              self.sibling_host_a_spaced,
+              self.sibling_host_aaaa_spaced,
+              now,
+            )
+          } else {
+            need
+          };
+          if mcast_need.is_empty() {
+            return;
+          }
+          let new_until = now
+            .checked_add_duration(Duration::from_secs(1))
+            .unwrap_or(now);
+          let mut defense = match self.pending_probe_defense.take() {
+            Some(prev) => PendingProbeDefense {
+              per_family: prev.per_family,
+              prefer_v6: prev.prefer_v6,
+              failed_at: prev.failed_at,
+              due: prev.due,
+              until: prev.until.max(new_until),
+            },
+            None => PendingProbeDefense {
+              per_family: [withdraw::ProbeDefenseRecords::default(); 2],
+              prefer_v6: false,
+              failed_at: [None, None],
+              due: now,
+              until: new_until,
+            },
+          };
+          let [p4, p6] = &mut defense.per_family;
+          match family {
+            crate::transmit::Family::V4 => p4.merge(mcast_need),
+            crate::transmit::Family::V6 => p6.merge(mcast_need),
+          }
+          let (any_ready, earliest_floor) = self.probe_defense_schedule_bounds(&defense, now);
+          defense.due = if any_ready {
+            now
+          } else {
+            match earliest_floor {
+              Some(f) => {
+                if f > defense.until {
+                  defense.until = f;
+                }
+                f
+              }
+              None => now,
+            }
+          };
+          self.pending_probe_defense = Some(defense);
+          return;
+        }
+
         // Item 2: schedule a jittered MULTICAST response (RFC 6762 §6 — 20–120
         // ms for shared records). QU-bit queriers (§5.4) are group members, so
         // this multicast reply serves them too. The deadline uses `now` so it
@@ -2024,6 +3374,11 @@ where
           Some(existing) if existing <= new_rd => existing,
           _ => new_rd,
         });
+        if self.rescue_spacing_active(now) {
+          self.split_response_active = true;
+        }
+        withdraw::max_instant_opt(&mut self.response_cycle_latest_query, Some(now));
+        self.response_cycle_sent = [RescueRecords::default(), RescueRecords::default()];
         // record the questioner's source so KAS hints from this same
         // source can be accepted in the current response cycle (bounded).
         if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
@@ -2410,6 +3765,15 @@ where
         );
       }
       if defeated_by_owner {
+        // SEED THE COUNTER PAST THE SUFFIX THE NAME ALREADY CARRIES. Without
+        // this an instance already named `base-1` regenerates `base-1` on its
+        // first defeat — the generator strips the suffix and the counter starts
+        // at zero — and `NamesInUse` cannot catch it, because a route never
+        // holds its own instance name against itself. See
+        // [`existing_rename_suffix`].
+        self.rename_attempt = self
+          .rename_attempt
+          .max(existing_rename_suffix(self.records.instance().as_str()));
         // if the OLD name had been announced, peers have its
         // PTR/SRV/TXT cached — withdraw them with a TTL=0 goodbye BEFORE
         // switching names, or they linger as a ghost/duplicate until TTL.
@@ -2429,13 +3793,11 @@ where
           s.conflicts(1);
           s.renames(1);
         }
-        // `|| nsec` covers the one exposure a §10.1 goodbye cannot: a
-        // §7.1-filtered response that emitted only host addresses still carried
-        // the instance NSEC, so the OLD name has an identity on the wire while
-        // owning no retractable instance record. The handoff is what carries
-        // that fact to `Endpoint::enqueue_rename_withdrawal`, which retains it —
-        // and the goodbye ITEM is still not created, because `owned.is_empty()`
-        // decides that and an NSEC is not withdrawable.
+        // `|| nsec` covers a §7.1-filtered response that emitted only host
+        // addresses alongside the instance NSEC: the old name still has a
+        // negative entry in peer caches, so the rename handoff carries it to
+        // `Endpoint::enqueue_rename_withdrawal` both for echo screening and for
+        // TTL=0 NSEC withdrawal (#146).
         if self.goodbye.any_instance() || any_family(self.goodbye.all.nsec) {
           // capture WHICH instance records the old name actually put on
           // the wire (§7.1 KAS may have emitted only a subset), so the rename
@@ -2480,24 +3842,84 @@ where
         // PICK A NAME THIS ENDPOINT DOES NOT ALREADY HOLD. `taken` is the route
         // table's own answer, read in the same call, so the name this rename
         // settles on is one the route table will accept — there is no second
-        // party to refuse it and no collision arm to write. Each attempt yields a
-        // distinct suffix, so stepping over at most `taken.len()` of them always
-        // reaches a free one; the loop cannot spin.
+        // party to refuse it and no collision arm to write.
+        //
+        // Bounded single-pass ring over eligible suffixes per unresolved rename
+        // streak:
+        // - On the first rename of a streak, record `wrap_end`: `0` when `seed`
+        //   is 0; `seed - 1` when the current name already equals canonical
+        //   `-seed` (so `-seed` is not retried); or `seed` inclusive when the
+        //   current name has a zero-padded suffix (e.g. `-01`, `-05`) whose
+        //   canonical `-seed` is a distinct owner.
+        // - Phase 1 walks upward from `seed + 1` via `checked_add(1)` up to
+        //   `u32::MAX` (before wrapping) or `wrap_end` (after wrapping),
+        //   stopping on overflow or when a wider suffix exceeds the 63-byte
+        //   label limit.
+        // - Phase 2 runs at most ONCE per unresolved streak (`!rename_wrapped`)
+        //   over `1..=wrap_end` (capped at `taken.len() + 2` steps), so remote
+        //   peer defeats across a tight label budget visit every fitting suffix
+        //   at most once and surface terminal `Conflict` instead of cycling.
         let chosen = {
+          let seed = self.rename_attempt;
+          let wrap_end = *self.rename_streak_wrap_end.get_or_insert_with(|| {
+            if seed == 0 {
+              0
+            } else {
+              let canonical_seed = rename_with_suffix(self.records.instance().as_str(), seed);
+              if crate::Name::try_from_str(&canonical_seed)
+                .is_ok_and(|n| n.same_owner(self.records.instance()))
+              {
+                seed.saturating_sub(1)
+              } else {
+                seed
+              }
+            }
+          });
+          let phase1_cap = if self.rename_wrapped {
+            wrap_end
+          } else {
+            u32::MAX
+          };
           let mut found = None;
+          let mut next_attempt = seed;
           for _ in 0..=taken.len() {
-            self.rename_attempt = self.rename_attempt.saturating_add(1);
-            let candidate =
-              rename_with_suffix(self.records.instance().as_str(), self.rename_attempt);
+            let Some(attempt) = next_attempt.checked_add(1) else {
+              break;
+            };
+            if attempt > phase1_cap {
+              break;
+            }
+            next_attempt = attempt;
+            let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
             match crate::Name::try_from_str(&candidate) {
+              Ok(name) if name.same_owner(self.records.instance()) => continue,
               Ok(name) if taken.holds(&name) => continue,
               Ok(name) => {
+                self.rename_attempt = attempt;
                 found = Some(name);
                 break;
               }
               // The suffixed name is not a valid DNS name (too long, most
-              // likely). A longer suffix cannot help, so stop here.
+              // likely). A longer suffix cannot help; fall back once to
+              // `1..=wrap_end` if this streak has not wrapped yet.
               Err(_) => break,
+            }
+          }
+          if found.is_none() && !self.rename_wrapped && wrap_end >= 1 {
+            self.rename_wrapped = true;
+            let fallback_limit = taken.len().saturating_add(2);
+            for attempt in (1..=wrap_end).take(fallback_limit) {
+              let candidate = rename_with_suffix(self.records.instance().as_str(), attempt);
+              match crate::Name::try_from_str(&candidate) {
+                Ok(name) if name.same_owner(self.records.instance()) => continue,
+                Ok(name) if taken.holds(&name) => continue,
+                Ok(name) => {
+                  self.rename_attempt = attempt;
+                  found = Some(name);
+                  break;
+                }
+                Err(_) => break,
+              }
             }
           }
           found
@@ -2552,6 +3974,9 @@ where
             self.pending_transmits = [None, None];
             self.response_deadline = None;
             self.goodbye.reset_instance();
+            self.mcast_freshness.reset_instance();
+            self.mcast_spacing.reset_instance();
+            self.rescue_mcast_spacing.reset_instance();
             self.fully_announced = false;
             self.partial_announce_streak = 0;
             self.clear_response_cycle_state();
@@ -2949,6 +4374,7 @@ where
           // goodbye ownership — but still counts responses_tx on delivery.
           // Legacy replies are not KAS-filtered, so the partial-suppression
           // count is always 0.
+          self.mcast_sub_kind = MulticastSubKind::Ordinary;
           self.awaiting_confirm = match emitted {
             // §6.7 LEGACY UNICAST: one resolver's ephemeral port, never the
             // group — so these bytes can produce no multicast echo, and the
@@ -2978,265 +4404,712 @@ where
         }
       }
     }
-    // PEEK without removing — if encoding fails the kind stays in the queue so
-    // the caller can retry with a larger buffer.
-    let kind = match self.peek_pending() {
-      Some(k) => k,
-      None => return Ok(None),
-    };
-    // A classified, unresolved conflict withholds EVERY queued datagram of the
-    // generation under adjudication — probe included. The queue is left intact —
-    // this is a pause, not a drop — and `poll_timeout` reports the service due
-    // immediately so the next `handle_timeout` spends the classification and
-    // either renames or defers.
-    //
-    // # Why the probe is no longer excepted
-    //
-    // "A probe is a question and asserts nothing" is true, and it is not the
-    // rule. §8.2 does not tell the loser to stop ASSERTING; it tells it to STOP:
-    // "it defers to the winning host by waiting one second, and then begins
-    // probing for this record again". A probe queued by `handle_timeout` before
-    // the winning proposal arrived is a probe of the generation that just lost,
-    // and this method is the only thing standing between it and the wire —
-    // `handle_timeout` clears `pending_transmits`, but a permitted call order
-    // (queue `Probe`, `handle_event` a winning `ProbeProposal`, `poll_transmit`)
-    // reaches the wire first. The loser then keeps probing through the very
-    // second it owes, and against a real winner that is a race it may win.
-    //
-    // Stated as one rule over the whole queue rather than a list of kinds,
-    // because the list is what went stale: withholding `Announcement` and
-    // `Response` was correct for §8.1's pending rename and simply had no entry
-    // for the deferral §8.2 gained. Enumerating what may pass invites the same
-    // omission; nothing of a superseded generation may pass.
-    //
-    // The two things this does NOT gate are unaffected by construction: a §6.7
-    // legacy reply is withheld by its own filter above (it is drained before the
-    // queue is even peeked), and the §9 meta-PTR is a SHARED record that asserts
-    // nothing about this instance.
-    if self.conflict_classified_unresolved() {
-      trace!(
-        target: "mdns_proto::service",
-        handle = self.handle.raw(),
-        state = ?self.state,
-        kind = ?kind,
-        "service: withholding a datagram of a generation under §8 adjudication"
-      );
-      return Ok(None);
+    // RFC 6762 §5.4 / §8.1 immediate directed unicast replies to QU uniqueness
+    // probes: sent with full authoritative TTLs and cache-flush semantics,
+    // never delayed by multicast spacing floors, withheld while a conflict is
+    // unresolved. On a tight buffer where only a subset of challenged RRsets
+    // fit, retain the remaining unencoded RRsets for an immediate bounded
+    // follow-up; drop entries only once complete or unable to make progress.
+    while !self.conflict_classified_unresolved()
+      && let Some((dst, mut need)) = self.pending_qu_probe_defenses.first().copied()
+    {
+      if let Ok((n, emitted)) = respond::write_rescue(
+        &self.records,
+        buf,
+        false,
+        need.srv,
+        need.txt,
+        &[],
+        need.a,
+        need.aaaa,
+        need.nsec,
+      ) && !emitted.is_empty()
+      {
+        let shrank = need.subtract_emitted(&self.records, &emitted);
+        if !shrank || need.is_empty() {
+          let _ = self.pending_qu_probe_defenses.remove(0);
+        } else if let Some((_, slot)) = self.pending_qu_probe_defenses.first_mut() {
+          *slot = need;
+        }
+        self.mcast_sub_kind = MulticastSubKind::Ordinary;
+        self.awaiting_confirm = Some(AwaitingConfirm::Response(emitted, 0, SendClass::Unicast));
+        return Ok(Some(Transmit::new(
+          dst,
+          None,
+          n,
+          TransmitObligation::OneShot,
+          Duration::ZERO,
+        )));
+      }
+      let _ = self.pending_qu_probe_defenses.remove(0);
     }
-    // which owner groups a Response actually emitted (after KAS).
-    let mut resp_emitted = respond::EmittedRecords::default();
-    // Whether an Announcement's best-effort §6.1 instance NSEC survived into the
-    // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
-    // which is where an announcement's emitted set is built.
-    let mut announce_nsec = false;
-    // Per-response KAS suppression count (derived from records actually
-    // omitted by `write_announce_filtered`, then bumped into stats).
-    #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-    let mut kas_suppressed = 0u64;
-    let n = match kind {
-      PendingTransmitKind::Probe => {
-        let n = respond::write_probe(&self.records, buf).map_err(|_| {
-          warn!(
-            target: "mdns_proto::service",
-            handle = self.handle.raw(),
-            "service: poll_transmit probe BufferTooSmall"
-          );
-          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
-            buf.len(),
-            buf.len(),
-          ))
-        })?;
-        debug!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          bytes = n,
-          "service: poll_transmit emitting probe"
-        );
-        // probes_tx is bumped in note_transmit_outcome on confirmed delivery.
-        n
-      }
-      PendingTransmitKind::Announcement => {
-        // Unsolicited announcements (Announcing(_) phase and periodic re-announce
-        // from Established) are sent without KAS filtering. RFC 6762 §7.1
-        // known-answer suppression only applies to question responses.
-        let (n, nsec) = respond::write_announce(&self.records, buf).map_err(|_| {
-          warn!(
-            target: "mdns_proto::service",
-            handle = self.handle.raw(),
-            "service: poll_transmit announcement BufferTooSmall"
-          );
-          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
-            buf.len(),
-            buf.len(),
-          ))
-        })?;
-        // The §6.1 NSEC is best-effort — `write_announce` rolls it back rather
-        // than fail when the buffer is full — so exposure is latched from what
-        // the encoder REPORTS, never from the fact that it was asked for.
-        announce_nsec = nsec;
-        debug!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          bytes = n,
-          "service: poll_transmit emitting announcement"
-        );
-        // announcements_tx is bumped in note_transmit_outcome on confirmed delivery.
-        n
-      }
-      PendingTransmitKind::Response => {
-        // Jittered question responses normally apply KAS filtering
-        // (RFC 6762 §7.1) — skip records the querier already holds.
-        //
-        // when MULTIPLE questioners coalesced in the same
-        // response window, hints from one source must NOT suppress
-        // records that another source needs.  Per-source KAS state
-        // is a deeper refactor; this defensive simplification
-        // disables KAS filtering entirely for coalesced responses.
-        // The cost is sending a few extra records the single hinter
-        // already had; the gain is closing the cross-source DoS
-        // path where peer B's hint suppresses peer A's answer.
-        let single_questioner = self.questioner_srcs.len() <= 1;
-        let hints = self.kas_hints;
-        let (encoded, emitted) =
-          respond::write_announce_filtered(&self.records, buf, |rtype, rdata| {
-            if !single_questioner {
-              return false;
+    // RFC 6762 §8.1 / §6 prompt probe defense: drained BEFORE ordinary queued
+    // transmits and rescues so an active uniqueness defense for a challenged
+    // owner is never held behind unrelated recently multicast records.
+    if !self.conflict_classified_unresolved()
+      && let Some(defense) = self.pending_probe_defense
+      && now >= defense.due
+    {
+      if defense.is_empty() {
+        self.pending_probe_defense = None;
+      } else {
+        let [p4, p6] = defense.per_family;
+        let [fail_v4, fail_v6] = defense.failed_at;
+        let (ready_v4, floor_v4) = if !p4.is_empty() && fail_v4 != Some(now) {
+          self.mcast_spacing.filter_probe_defense_for_family(
+            &self.records,
+            p4,
+            crate::transmit::Family::V4,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            now,
+          )
+        } else {
+          (withdraw::ProbeDefenseRecords::default(), None)
+        };
+        let (ready_v6, floor_v6) = if !p6.is_empty() && fail_v6 != Some(now) {
+          self.mcast_spacing.filter_probe_defense_for_family(
+            &self.records,
+            p6,
+            crate::transmit::Family::V6,
+            self.sibling_host_a_spaced,
+            self.sibling_host_aaaa_spaced,
+            now,
+          )
+        } else {
+          (withdraw::ProbeDefenseRecords::default(), None)
+        };
+        let chosen = match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+          (true, true) => {
+            if ready_v4 == ready_v6 {
+              Some((ready_v4, [true, true]))
+            } else if defense.prefer_v6 {
+              Some((ready_v6, [ready_v6.is_subset_of(ready_v4), true]))
+            } else {
+              Some((ready_v4, [true, ready_v4.is_subset_of(ready_v6)]))
             }
-            let h = hash_rdata(rdata);
-            // Expiry is judged against THIS call's `now`, never a cached one. A
-            // hint suppresses on the claim that the querier still holds the
-            // record, and that claim expires on the clock the caller is holding:
-            // a conforming Sans-I/O caller may queue a response and poll it with
-            // no `handle_event` or `handle_timeout` in between, so any cached
-            // instant can sit arbitrarily far behind the real one and keep an
-            // expired hint alive. Over-suppression is the terminal direction —
-            // §7.1 licenses withholding only a record the querier still has, and
-            // nobody else will send this one — so the parameter is the only
-            // admissible reading.
-            //
-            // A hint may only suppress the RRset it actually names, and a stored
-            // hint was already bound to the owner name its rtype sits at — see
-            // `respond::emitted_owner_name`, which is what admitted it. So
-            // matching the rtype here IS matching the owner, and there is no
-            // second classification left to disagree with the first.
-            hints.iter().any(|slot| match slot {
-              Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
-              None => false,
-            })
-          })
+          }
+          (true, false) => Some((ready_v4, [true, false])),
+          (false, true) => Some((ready_v6, [false, true])),
+          (false, false) => None,
+        };
+        if let Some((selected, target_families)) = chosen {
+          let (n, emitted) = respond::write_rescue(
+            &self.records,
+            buf,
+            false,
+            selected.srv,
+            selected.txt,
+            &[],
+            selected.a,
+            selected.aaaa,
+            selected.nsec,
+          )
           .map_err(|_| {
+            TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+              buf.len(),
+              buf.len(),
+            ))
+          })?;
+          if emitted.is_empty() {
+            self.pending_probe_defense = None;
+          } else {
+            self.mcast_sub_kind = MulticastSubKind::ProbeDefense {
+              attempted: target_families,
+            };
+            self.awaiting_confirm = Some(AwaitingConfirm::Response(
+              emitted,
+              0,
+              SendClass::Multicast,
+            ));
+            return Ok(Some(
+              Transmit::new(
+                respond::multicast_dst(),
+                None,
+                n,
+                TransmitObligation::OneShot,
+                Duration::ZERO,
+              )
+              .with_target_families(target_families),
+            ));
+          }
+        } else {
+          let earliest = match (floor_v4, floor_v6) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+          };
+          match earliest.filter(|&f| f <= defense.until) {
+            Some(next_due) => {
+              if let Some(ref mut d) = self.pending_probe_defense {
+                d.due = next_due;
+              }
+            }
+            None => self.pending_probe_defense = None,
+          }
+        }
+      }
+    }
+    // Drain ordinary queued transmits (Probe / Announcement / Response) BEFORE
+    // any due goodbye rescue so an already-due Announcement or Response
+    // satisfies overlapping rescue obligations in one packet instead of
+    // emitting both at the same instant. Records omitted by §7.1 suppression
+    // or failed delivery stay in `pending_rescue` for a disjoint follow-up.
+    // Loop at most over the 2-slot queue so a fully-suppressed or
+    // §6-deferred Response falls through cleanly to any remaining slot or a
+    // due `pending_rescue`.
+    while let Some(kind) = self.peek_pending() {
+      // A classified, unresolved conflict withholds EVERY queued datagram of
+      // the generation under adjudication — probe included. The queue is left
+      // intact — this is a pause, not a drop — and `poll_timeout` reports the
+      // service due immediately so the next `handle_timeout` spends the
+      // classification and either renames or defers.
+      //
+      // # Why the probe is no longer excepted
+      //
+      // "A probe is a question and asserts nothing" is true, and it is not the
+      // rule. §8.2 does not tell the loser to stop ASSERTING; it tells it to
+      // STOP: "it defers to the winning host by waiting one second, and then
+      // begins probing for this record again". A probe queued by
+      // `handle_timeout` before the winning proposal arrived is a probe of the
+      // generation that just lost, and this method is the only thing standing
+      // between it and the wire — `handle_timeout` clears `pending_transmits`,
+      // but a permitted call order (queue `Probe`, `handle_event` a winning
+      // `ProbeProposal`, `poll_transmit`) reaches the wire first. The loser
+      // then keeps probing through the very second it owes, and against a real
+      // winner that is a race it may win.
+      //
+      // Stated as one rule over the whole queue rather than a list of kinds,
+      // because the list is what went stale: withholding `Announcement` and
+      // `Response` was correct for §8.1's pending rename and simply had no
+      // entry for the deferral §8.2 gained. Enumerating what may pass invites
+      // the same omission; nothing of a superseded generation may pass.
+      //
+      // The two things this does NOT gate are unaffected by construction: a
+      // §6.7 legacy reply is withheld by its own filter above (it is drained
+      // before the queue is even peeked), and the §9 meta-PTR is a SHARED
+      // record that asserts nothing about this instance.
+      if self.conflict_classified_unresolved() {
+        trace!(
+          target: "mdns_proto::service",
+          handle = self.handle.raw(),
+          state = ?self.state,
+          kind = ?kind,
+          "service: withholding a datagram of a generation under §8 adjudication"
+        );
+        return Ok(None);
+      }
+      // which owner groups a Response actually emitted (after KAS).
+      let mut resp_emitted = respond::EmittedRecords::default();
+      // Whether an Announcement's best-effort §6.1 instance NSEC survived into
+      // the encoded message — read by the `AwaitingConfirm::Announcement` arm
+      // below, which is where an announcement's emitted set is built.
+      let mut announce_nsec = false;
+      // Per-response KAS suppression count (derived from records actually
+      // omitted by `write_announce_filtered`, then bumped into stats).
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      let mut kas_suppressed = 0u64;
+      let n = match kind {
+        PendingTransmitKind::Probe => {
+          let n = respond::write_probe(&self.records, buf).map_err(|_| {
             warn!(
               target: "mdns_proto::service",
               handle = self.handle.raw(),
-              "service: poll_transmit response BufferTooSmall"
+              "service: poll_transmit probe BufferTooSmall"
             );
             TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
               buf.len(),
               buf.len(),
             ))
           })?;
-        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        {
-          kas_suppressed = u64::from(!emitted.ptr())
-            .saturating_add(u64::from(!emitted.srv()))
-            .saturating_add(u64::from(!emitted.txt()));
-          if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
-            kas_suppressed = kas_suppressed
-              .saturating_add(u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX));
-          }
-          if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
-            kas_suppressed = kas_suppressed.saturating_add(
-              u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
-            );
-          }
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = n,
+            "service: poll_transmit emitting probe"
+          );
+          // probes_tx is bumped in note_transmit_outcome on confirmed delivery.
+          n
         }
-        resp_emitted = emitted;
-        debug!(
-          target: "mdns_proto::service",
-          handle = self.handle.raw(),
-          bytes = encoded,
-          "service: poll_transmit emitting response"
-        );
-        encoded
-      }
-    };
-    // Encoding succeeded — NOW remove from the queue (peek-then-pop).
-    let kind = self.peek_pending();
-    self.pop_pending();
-    // the datagram has been
-    // ENCODED, but no lifecycle state advances here. Map the queued kind to the
-    // commit token the driver resolves via `note_transmit_outcome` — the SOLE
-    // place probe/announce progression AND goodbye-ownership latching happen,
-    // and only on a confirmed send.
-    self.awaiting_confirm = match kind {
-      Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
-      Some(PendingTransmitKind::Announcement) => {
-        // A full (unfiltered) announcement carries every instance record
-        // (PTR/SRV/TXT) and every host address — §7.1 known-answer suppression
-        // does NOT apply to unsolicited announcements. Latch goodbye ownership
-        // for exactly that record set, same path as a response.
-        Some(AwaitingConfirm::Announcement(respond::EmittedRecords::new(
-          true,
-          true,
-          true,
-          self.records.a_addrs_slice().to_vec(),
-          self.records.aaaa_addrs_slice().to_vec(),
-          !self.records.subtype_names().is_empty(),
-          announce_nsec,
-        )))
-      }
-      Some(PendingTransmitKind::Response) => {
-        // KAS state is per-response-cycle — clear the hint ring
-        // and questioner set now that this Response consumed it.
-        self.kas_hints = [None; KAS_RING_SIZE];
-        self.questioner_srcs.clear();
-        // §7.1: if KAS suppressed EVERY record the response is header-only —
-        // do not put an empty response on the wire, and latch nothing (a
-        // header-only datagram advertises nothing to withdraw).
-        //
-        // Full suppression: no datagram leaves the host, so there is no
-        // delivery to wait for. Count answers_suppressed_kas immediately at
-        // the point of suppression — this is a genuine suppression event, not
-        // a send failure. Document: this is the ONLY counter bump in
-        // poll_transmit that is NOT deferred to note_transmit_outcome, because
-        // Ok(None) means no datagram (and thus no AwaitingConfirm token) is
-        // ever produced.
-        if resp_emitted.is_empty() {
+        PendingTransmitKind::Announcement => {
+          // Unsolicited announcements (Announcing(_) phase and periodic
+          // re-announce from Established) are sent without KAS filtering. RFC
+          // 6762 §7.1 known-answer suppression only applies to question
+          // responses.
+          let (n, nsec) = respond::write_announce(&self.records, buf).map_err(|_| {
+            warn!(
+              target: "mdns_proto::service",
+              handle = self.handle.raw(),
+              "service: poll_transmit announcement BufferTooSmall"
+            );
+            TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+              buf.len(),
+              buf.len(),
+            ))
+          })?;
+          // The §6.1 NSEC is best-effort — `write_announce` rolls it back
+          // rather than fail when the buffer is full — so exposure is latched
+          // from what the encoder REPORTS, never from the fact that it was
+          // asked for.
+          announce_nsec = nsec;
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = n,
+            "service: poll_transmit emitting announcement"
+          );
+          // announcements_tx is bumped in note_transmit_outcome on confirmed
+          // delivery.
+          n
+        }
+        PendingTransmitKind::Response => {
+          // Jittered question responses normally apply KAS filtering
+          // (RFC 6762 §7.1) — skip records the querier already holds.
+          //
+          // when MULTIPLE questioners coalesced in the same
+          // response window, hints from one source must NOT suppress
+          // records that another source needs.  Per-source KAS state
+          // is a deeper refactor; this defensive simplification
+          // disables KAS filtering entirely for coalesced responses.
+          // The cost is sending a few extra records the single hinter
+          // already had; the gain is closing the cross-source DoS
+          // path where peer B's hint suppresses peer A's answer.
+          let single_questioner = self.questioner_srcs.len() <= 1;
+          let hints = self.kas_hints;
+          let (encoded, emitted) =
+            respond::write_announce_filtered(&self.records, buf, |rtype, rdata| {
+              if !single_questioner {
+                return false;
+              }
+              let h = hash_rdata(rdata);
+              // Expiry is judged against THIS call's `now`, never a cached
+              // one. A hint suppresses on the claim that the querier still
+              // holds the record, and that claim expires on the clock the
+              // caller is holding: a conforming Sans-I/O caller may queue a
+              // response and poll it with no `handle_event` or `handle_timeout`
+              // in between, so any cached instant can sit arbitrarily far
+              // behind the real one and keep an expired hint alive.
+              // Over-suppression is the terminal direction — §7.1 licenses
+              // withholding only a record the querier still has, and nobody
+              // else will send this one — so the parameter is the only
+              // admissible reading.
+              //
+              // A hint may only suppress the RRset it actually names, and a
+              // stored hint was already bound to the owner name its rtype sits
+              // at — see `respond::emitted_owner_name`, which is what admitted
+              // it. So matching the rtype here IS matching the owner, and there
+              // is no second classification left to disagree with the first.
+              hints.iter().any(|slot| match slot {
+                Some(hint) => hint.rtype == rtype && hint.rdata_hash == h && hint.expires_at > now,
+                None => false,
+              })
+            })
+            .map_err(|_| {
+              warn!(
+                target: "mdns_proto::service",
+                handle = self.handle.raw(),
+                "service: poll_transmit response BufferTooSmall"
+              );
+              TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+                buf.len(),
+                buf.len(),
+              ))
+            })?;
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-          if let Some(s) = self.stat() {
-            let suppressed = kas_suppressed;
-            if suppressed > 0 {
-              s.answers_suppressed_kas(suppressed);
+          {
+            kas_suppressed = u64::from(!emitted.ptr())
+              .saturating_add(u64::from(!emitted.srv()))
+              .saturating_add(u64::from(!emitted.txt()));
+            if !self.records.a_addrs_slice().is_empty() && emitted.a_slice().is_empty() {
+              kas_suppressed = kas_suppressed.saturating_add(
+                u64::try_from(self.records.a_addrs_slice().len()).unwrap_or(u64::MAX),
+              );
+            }
+            if !self.records.aaaa_addrs_slice().is_empty() && emitted.aaaa_slice().is_empty() {
+              kas_suppressed = kas_suppressed.saturating_add(
+                u64::try_from(self.records.aaaa_addrs_slice().len()).unwrap_or(u64::MAX),
+              );
             }
           }
+          resp_emitted = emitted;
+          debug!(
+            target: "mdns_proto::service",
+            handle = self.handle.raw(),
+            bytes = encoded,
+            "service: poll_transmit emitting response"
+          );
+          encoded
+        }
+      };
+      // Encoding succeeded — NOW remove from the queue (peek-then-pop).
+      let kind = self.peek_pending();
+      self.pop_pending();
+      // the datagram has been ENCODED, but no lifecycle state advances here.
+      // Map the queued kind to the commit token the driver resolves via
+      // `note_transmit_outcome` — the SOLE place probe/announce progression
+      // AND goodbye-ownership latching happen, and only on a confirmed send.
+      self.mcast_sub_kind = MulticastSubKind::Ordinary;
+      let mut out_len = n;
+      let mut out_target_families = [true, true];
+      self.awaiting_confirm = match kind {
+        Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
+        Some(PendingTransmitKind::Announcement) => {
+          // A full (unfiltered) announcement carries every instance record
+          // (PTR/SRV/TXT) and every host address — §7.1 known-answer
+          // suppression does NOT apply to unsolicited announcements. Latch
+          // goodbye ownership for exactly that record set, same path as a
+          // response.
+          let announce_emitted = respond::EmittedRecords::new(
+            true,
+            true,
+            true,
+            self.records.a_addrs_slice().to_vec(),
+            self.records.aaaa_addrs_slice().to_vec(),
+            !self.records.subtype_names().is_empty(),
+            announce_nsec,
+          );
+          // RFC 6762 §6: if any record of this announcement overlaps a recent
+          // rescue (or any recent multicast while rescue spacing is active,
+          // including a same-host sibling's host A / AAAA), defer the
+          // announcement until that post-handoff 1-second floor expires.
+          if let RescueOverlap::Recent { floor } =
+            self.ordinary_mcast_overlap_floor(&announce_emitted, now)
+          {
+            self.rescue_deferred_announce = true;
+            if let Some(defer_to) = floor
+              && defer_to > now
+            {
+              self.lifecycle_deadline = Some(defer_to);
+            }
+            continue;
+          }
+          self.rescue_deferred_announce = false;
+          Some(AwaitingConfirm::Announcement(announce_emitted))
+        }
+        Some(PendingTransmitKind::Response) => {
+          // §7.1: if KAS suppressed EVERY record the response is header-only —
+          // do not put an empty response on the wire, and latch nothing (a
+          // header-only datagram advertises nothing to withdraw).
+          //
+          // Full suppression: no datagram leaves the host, so there is no
+          // delivery to wait for. Count answers_suppressed_kas immediately at
+          // the point of suppression — this is a genuine suppression event,
+          // not a send failure. Continue so any remaining queued transmit or
+          // due goodbye rescue still drains.
+          if resp_emitted.is_empty() {
+            self.clear_response_cycle();
+            #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+            if let Some(s) = self.stat() {
+              let suppressed = kas_suppressed;
+              if suppressed > 0 {
+                s.answers_suppressed_kas(suppressed);
+              }
+            }
+            continue;
+          }
+          // RFC 6762 §6: while rescue / probe-reply spacing is active OR a
+          // split / partially deferred response cycle is already in progress,
+          // evaluate ALL confirmed multicast timestamps per RRset and per
+          // family. Eligible records emit immediately at the browse deadline
+          // rather than waiting behind unrelated deferred RRsets; records
+          // already multicast at or after `query_at` coalesce, and deferred
+          // RRsets schedule only their outstanding portion at their earliest
+          // legal 1-second floor.
+          let mut keep_response_cycle = false;
+          let [ref sent_v4, ref sent_v6] = self.response_cycle_sent;
+          let in_split_cycle = !sent_v4.is_empty() || !sent_v6.is_empty();
+          if self.rescue_spacing_active(now) || self.split_response_active || in_split_cycle {
+            let full_set = RescueRecords::from_emitted(&self.records, &resp_emitted);
+            let [ns_v4, ns_v6] = self.family_has_no_socket;
+            let (ready_v4, coal_v4, def_v4, floor_v4) = if ns_v4 {
+              (
+                RescueRecords::default(),
+                RescueRecords::default(),
+                false,
+                None,
+              )
+            } else {
+              let mut rem = full_set.clone();
+              rem.subtract_set(sent_v4);
+              if rem.is_empty() {
+                (
+                  RescueRecords::default(),
+                  RescueRecords::default(),
+                  false,
+                  None,
+                )
+              } else {
+                self.mcast_spacing.filter_response_for_family(
+                  &self.records,
+                  &rem,
+                  crate::transmit::Family::V4,
+                  self.sibling_host_a_spaced,
+                  self.sibling_host_aaaa_spaced,
+                  self.response_cycle_latest_query,
+                  now,
+                )
+              }
+            };
+            let (ready_v6, coal_v6, def_v6, floor_v6) = if ns_v6 {
+              (
+                RescueRecords::default(),
+                RescueRecords::default(),
+                false,
+                None,
+              )
+            } else {
+              let mut rem = full_set.clone();
+              rem.subtract_set(sent_v6);
+              if rem.is_empty() {
+                (
+                  RescueRecords::default(),
+                  RescueRecords::default(),
+                  false,
+                  None,
+                )
+              } else {
+                self.mcast_spacing.filter_response_for_family(
+                  &self.records,
+                  &rem,
+                  crate::transmit::Family::V6,
+                  self.sibling_host_a_spaced,
+                  self.sibling_host_aaaa_spaced,
+                  self.response_cycle_latest_query,
+                  now,
+                )
+              }
+            };
+            if ready_v4.is_empty() && ready_v6.is_empty() {
+              if def_v4 || def_v6 {
+                let [ref mut s4, ref mut s6] = self.response_cycle_sent;
+                s4.merge(coal_v4);
+                s6.merge(coal_v6);
+                let earliest = min_instant_pair(floor_v4, floor_v6);
+                match earliest {
+                  Some(defer_to) if defer_to > now => {
+                    self.rescue_deferred_response = true;
+                    self.response_deadline = Some(match self.response_deadline {
+                      Some(prev) if prev >= defer_to => prev,
+                      _ => defer_to,
+                    });
+                  }
+                  _ => self.clear_response_cycle(),
+                }
+              } else {
+                self.clear_response_cycle();
+              }
+              continue;
+            }
+            let any_deferred = def_v4 || def_v6;
+            if any_deferred
+              || in_split_cycle
+              || !(ready_v4.same_set(&full_set) && ready_v6.same_set(&full_set))
+            {
+              let (subset, target, other_ready_now) =
+                match (!ready_v4.is_empty(), !ready_v6.is_empty()) {
+                  (true, true) if ready_v4.same_set(&ready_v6) => (ready_v4, [true, true], false),
+                  (true, true) => {
+                    if ready_v4.rrset_count() >= ready_v6.rrset_count() {
+                      (ready_v4, [true, false], true)
+                    } else {
+                      (ready_v6, [false, true], true)
+                    }
+                  }
+                  (true, false) => (ready_v4, [true, false], false),
+                  (false, true) => (ready_v6, [false, true], false),
+                  (false, false) => {
+                    self.clear_response_cycle();
+                    continue;
+                  }
+                };
+              out_target_families = target;
+              if !subset.same_set(&full_set) {
+                let (re_len, re_emitted) = respond::write_rescue(
+                  &self.records,
+                  buf,
+                  subset.ptr,
+                  subset.srv,
+                  subset.txt,
+                  &subset.subtypes,
+                  subset.a,
+                  subset.aaaa,
+                  subset.nsec,
+                )
+                .map_err(|_| {
+                  TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+                    buf.len(),
+                    buf.len(),
+                  ))
+                })?;
+                if re_emitted.is_empty() {
+                  self.clear_response_cycle();
+                  continue;
+                }
+                out_len = re_len;
+                resp_emitted = re_emitted;
+              }
+              if other_ready_now || any_deferred {
+                let [t4, t6] = target;
+                let [ref mut s4, ref mut s6] = self.response_cycle_sent;
+                s4.merge(coal_v4);
+                s6.merge(coal_v6);
+                if t4 {
+                  s4.merge(subset.clone());
+                }
+                if t6 {
+                  s6.merge(subset);
+                }
+                if other_ready_now
+                  && let Some(next_tick) = now.checked_add_duration(Duration::from_millis(1))
+                {
+                  self.split_response_active = true;
+                  keep_response_cycle = true;
+                  self.response_deadline = Some(match self.response_deadline {
+                    Some(prev) if prev <= next_tick => prev,
+                    _ => next_tick,
+                  });
+                } else if any_deferred
+                  && let Some(defer_to) =
+                    min_instant_pair(floor_v4, floor_v6).filter(|&t| t > now)
+                {
+                  self.split_response_active = true;
+                  self.rescue_deferred_response = true;
+                  keep_response_cycle = true;
+                  self.response_deadline = Some(match self.response_deadline {
+                    Some(prev) if prev <= defer_to => prev,
+                    _ => defer_to,
+                  });
+                }
+              }
+            }
+          }
+          if !keep_response_cycle {
+            // KAS state is per-response-cycle — clear the hint ring and
+            // questioner set now that this Response consumed it.
+            self.clear_response_cycle();
+          }
+          // Partial suppression: carry the suppressed count in the
+          // AwaitingConfirm token and defer the answers_suppressed_kas bump to
+          // note_transmit_outcome so a socket failure does NOT inflate the
+          // counter. responses_tx is also deferred there.
+          #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+          let partial_suppressed = kas_suppressed;
+          #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
+          let partial_suppressed = 0u64;
+          // Latch goodbye ownership only for the concrete records actually
+          // emitted.
+          Some(AwaitingConfirm::Response(
+            resp_emitted,
+            partial_suppressed,
+            SendClass::Multicast,
+          ))
+        }
+        None => None,
+      };
+      // Multicast response — serves QM and QU (§5.4) group members. Legacy
+      // unicast queriers are handled separately via `pending_legacy`.
+      return Ok(Some(
+        Transmit::new(
+          respond::multicast_dst(),
+          None,
+          out_len,
+          self.stamped_obligation(),
+          self.stamped_min_family_gap(),
+        )
+        .with_target_families(out_target_families),
+      ));
+    }
+    // Targeted RFC 6762 §10.1 goodbye rescue reassertion: drained once due
+    // (after any already-due ordinary transmits so those coalesce first)
+    // unless a conflict classification is waiting to be adjudicated.
+    if !self.conflict_classified_unresolved()
+      && let Some(ref rescue) = self.pending_rescue
+      && now >= rescue.due
+    {
+      if rescue.is_empty() {
+        self.pending_rescue = None;
+      } else {
+        let recent = |ts: Option<I>| {
+          ts.is_some_and(|at| {
+            now
+              .checked_duration_since(at)
+              .is_none_or(|age| age < Duration::from_secs(1))
+          })
+        };
+        let (chosen, earliest_blocked_floor) = self.select_ready_rescue_packet(rescue, now);
+        let Some((selected, target_families)) = chosen else {
+          // Every pending RRset on every wanted transport is still inside
+          // RFC 6762 §6's 1-second post-handoff floor: re-arm to the earliest
+          // floor within `rescue.until` or retire if past ceiling.
+          let until = rescue.until;
+          match earliest_blocked_floor.filter(|&f| f <= until) {
+            Some(next_due) => {
+              if let Some(ref mut r) = self.pending_rescue {
+                r.due = next_due;
+              }
+            }
+            None => self.pending_rescue = None,
+          }
+          return Ok(None);
+        };
+        let (n, emitted) = respond::write_rescue(
+          &self.records,
+          buf,
+          selected.ptr,
+          selected.srv,
+          selected.txt,
+          &selected.subtypes,
+          selected.a,
+          selected.aaaa,
+          selected.nsec,
+        )
+        .map_err(|_| {
+          TransmitError::BufferTooSmall(crate::error::BufferTooSmallDetail::new(
+            buf.len(),
+            buf.len(),
+          ))
+        })?;
+        if emitted.is_empty() {
+          self.pending_rescue = None;
           return Ok(None);
         }
-        // Partial suppression: carry the suppressed count in the AwaitingConfirm
-        // token and defer the answers_suppressed_kas bump to note_transmit_outcome
-        // so a socket failure does NOT inflate the counter.
-        // responses_tx is also deferred there.
-        #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-        let partial_suppressed = kas_suppressed;
-        #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
-        let partial_suppressed = 0u64;
-        // Latch goodbye ownership only for the concrete records actually emitted.
-        Some(AwaitingConfirm::Response(
-          resp_emitted,
-          partial_suppressed,
+        // Every transport enabled in `target_families` has ALREADY cleared its
+        // 1-second post-handoff §6 floor for every record in `selected`, while
+        // transports marked `false` are withheld by the driver without sending.
+        // Whenever an enabled transport sent a DISJOINT multicast packet within
+        // the last second (e.g. a compact NSEC follow-up or a KAS-filtered
+        // ordinary response), stamp `Duration::ZERO` so the driver's
+        // per-service `FamilyWireGate` does not block the disjoint RRset on
+        // that recovered transport; otherwise stamp RFC 6762 §6's 1-second gap.
+        let [t4, t6] = target_families;
+        let [any4, any6] = self.last_any_mcast_spaced;
+        let enabled_has_recent_disjoint = (t4 && recent(any4)) || (t6 && recent(any6));
+        let min_gap = if selected.is_nsec_only() || enabled_has_recent_disjoint {
+          Duration::ZERO
+        } else {
+          Duration::from_secs(1)
+        };
+        self.mcast_sub_kind = MulticastSubKind::Rescue {
+          min_gap,
+          attempted: target_families,
+        };
+        self.awaiting_confirm = Some(AwaitingConfirm::Response(
+          emitted,
+          0,
           SendClass::Multicast,
-        ))
+        ));
+        return Ok(Some(
+          Transmit::new(
+            respond::multicast_dst(),
+            None,
+            n,
+            TransmitObligation::OneShot,
+            min_gap,
+          )
+          .with_target_families(target_families),
+        ));
       }
-      None => None,
-    };
-    // Multicast response — serves QM and QU (§5.4) group members. Legacy unicast
-    // queriers are handled separately via `pending_legacy`.
-    Ok(Some(Transmit::new(
-      respond::multicast_dst(),
-      None,
-      n,
-      self.stamped_obligation(),
-      self.stamped_min_family_gap(),
-    )))
+    }
+    Ok(None)
   }
 }
 }

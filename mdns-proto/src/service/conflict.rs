@@ -103,6 +103,27 @@ pub(super) fn rename_with_suffix(current: &str, attempt: u32) -> std::string::St
   out
 }
 
+/// The `-N` already on the first label of `current`, or 0 when it carries none
+/// (or one too large to count from).
+///
+/// [`rename_with_suffix`] STRIPS that suffix before appending its own, so a
+/// counter starting below it regenerates a name the service ALREADY has:
+/// `base-1` at attempt 1 is `base-1` again. Seeding past it is what makes the
+/// sequence make progress instead of relying on a rejection to notice it did
+/// not. The parse mirrors the generator's stripping rule exactly — same label,
+/// same `rsplit_once('-')`, same all-digits test — or the two would disagree
+/// about what the base label is.
+pub(super) fn existing_rename_suffix(current: &str) -> u32 {
+  let body = current.strip_suffix('.').unwrap_or(current);
+  let instance = body.split_once('.').map_or(body, |(i, _)| i);
+  match instance.rsplit_once('-') {
+    Some((_, n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+      n.parse().unwrap_or(0)
+    }
+    _ => 0,
+  }
+}
+
 /// What a peer's record says about ours: it matches, it differs, we hold no
 /// RRset of that type at all, or it could not be read.
 ///

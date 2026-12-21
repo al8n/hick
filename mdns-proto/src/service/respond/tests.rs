@@ -794,8 +794,10 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
     true,
     true,
     &super::EmittedSubtypes::All,
+    true,
     a.iter().copied(),
     aaaa.iter().copied(),
+    true,
     true,
     true,
   )
@@ -808,8 +810,10 @@ fn write_goodbye_propagates_encode_error_at_every_boundary() {
       true,
       true,
       &super::EmittedSubtypes::All,
+      true,
       a.iter().copied(),
       aaaa.iter().copied(),
+      true,
       true,
       true,
     )
@@ -1576,8 +1580,10 @@ fn legacy_unicast_subtype_ptr_and_any_prioritize_queried_owner() {
     false,
     false,
     emitted.emitted_subtypes(),
+    false,
     core::iter::empty(),
     core::iter::empty(),
+    true,
     true,
     true,
   )
@@ -2063,4 +2069,39 @@ fn large_txt_canonical_borrows_wire_and_matches_without_spill() {
     ResourceType::Txt,
     &[]
   ));
+}
+
+/// THE §6.1 BITMAP TAKES ONE RECORD SET AND NOTHING ELSE, on both sides.
+///
+/// The alternative to the one-owner-name-one-role guard was an endpoint-wide
+/// owner→rrtype map, and this is what it was rejected for. Feeding either of
+/// these functions endpoint state would make every emitted bitmap a function of
+/// TOPOLOGY: an NSEC already in a peer's cache would be contradicted by the next
+/// one whenever a sibling registered or left, and the §9 recognition set — which
+/// must answer whether THIS record set could have emitted these bytes — would
+/// have to widen with it.
+///
+/// So the signatures are pinned. A change that gives either side access to more
+/// than a `&ServiceRecords` fails here, and the fix is the guard, not the
+/// parameter.
+#[test]
+fn the_nsec_bitmap_is_a_function_of_one_record_set() {
+  let emission: fn(&crate::records::ServiceRecords) -> std::vec::Vec<ResourceType> =
+    super::emitted_nsec_types;
+  let seed: fn(&crate::records::ServiceRecords) -> std::vec::Vec<ResourceType> =
+    super::instance_rrset_types;
+  let recognition: fn(&crate::records::ServiceRecords) -> std::vec::Vec<std::vec::Vec<u8>> =
+    super::our_nsec_identities;
+  let identity: fn(&crate::records::ServiceRecords) -> std::vec::Vec<u8> =
+    super::emitted_nsec_identity;
+
+  let records = crate::records::ServiceRecords::new(
+    crate::Name::try_from_str("_ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("p._ipp._tcp.local.").unwrap(),
+    crate::Name::try_from_str("h.local.").unwrap(),
+    631,
+    120,
+  );
+  assert_eq!(emission(&records), seed(&records));
+  assert!(recognition(&records).contains(&identity(&records)));
 }

@@ -54,7 +54,10 @@ fn top_level_error_enums_implement_eq() {
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[test]
 fn heap_error_enums_implement_eq() {
-  use super::{CancelQueryError, RegisterServiceError, ServiceTypeNotParentDetail};
+  use super::{
+    CancelQueryError, NameRole, NameRoleTakenDetail, RegisterServiceError,
+    ServiceTypeNotParentDetail,
+  };
   use crate::{Name, QueryHandle};
 
   let stype = Name::try_from_str("_http._tcp.local.").unwrap();
@@ -72,7 +75,18 @@ fn heap_error_enums_implement_eq() {
       stype.clone(),
       inst.clone(),
     )),
-    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(stype, inst))
+    RegisterServiceError::ServiceTypeNotParent(ServiceTypeNotParentDetail::new(
+      stype.clone(),
+      inst.clone(),
+    ))
+  );
+  assert_eq!(
+    RegisterServiceError::NameRoleTaken(NameRoleTakenDetail::new(inst.clone(), NameRole::Instance)),
+    RegisterServiceError::NameRoleTaken(NameRoleTakenDetail::new(inst.clone(), NameRole::Instance))
+  );
+  assert_ne!(
+    RegisterServiceError::NameRoleTaken(NameRoleTakenDetail::new(inst, NameRole::Instance)),
+    RegisterServiceError::NameRoleTaken(NameRoleTakenDetail::new(stype, NameRole::PtrOwner))
   );
 
   let c1 = CancelQueryError::QueryNotFound(QueryHandle::from_raw(7));

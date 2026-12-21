@@ -99,6 +99,60 @@ cfg_heap! {
     }
   }
 
+  /// The ROLE a name is published in by an
+  /// [`Endpoint`](crate::endpoint::Endpoint) — the three kinds of owner name
+  /// this crate can put a record at.
+  ///
+  /// One name may carry ONE role across the whole endpoint (see
+  /// [`RegisterServiceError::NameRoleTaken`]), which is what makes the RFC 6762
+  /// §6.1 type bitmap a service emits at its instance name exact: nothing else
+  /// this endpoint publishes can land a record there.
+  #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Display, IsVariant)]
+  #[non_exhaustive]
+  pub enum NameRole {
+    /// A service INSTANCE name — owner of SRV, TXT and the §6.1 NSEC, and the
+    /// name RFC 6762 §8.1 probes for as unique.
+    #[display("a service instance name")]
+    Instance,
+    /// A HOST name — owner of the A and AAAA records a service's SRV targets.
+    #[display("a host name")]
+    Host,
+    /// A PTR owner — a DNS-SD service type, an RFC 6763 §7.1 subtype browse
+    /// name, or the §9 service-type enumeration (meta-query) name
+    /// `_services._dns-sd._udp.local.`, which this endpoint answers for
+    /// whether or not any service is registered.
+    #[display("a PTR owner name")]
+    PtrOwner,
+  }
+
+  /// Detail payload for [`RegisterServiceError::NameRoleTaken`].
+  #[derive(Debug, Clone, Eq, PartialEq, Hash, Display, thiserror::Error)]
+  #[display("name `{name}` is already published by this endpoint as {held_as}")]
+  pub struct NameRoleTakenDetail {
+    name: Name,
+    held_as: NameRole,
+  }
+
+  impl NameRoleTakenDetail {
+    /// Creates a new detail payload.
+    #[inline(always)]
+    pub const fn new(name: Name, held_as: NameRole) -> Self {
+      Self { name, held_as }
+    }
+
+    /// The registration's name that collided.
+    #[inline(always)]
+    pub fn name(&self) -> &Name {
+      &self.name
+    }
+
+    /// The role this endpoint ALREADY publishes that name in.
+    #[inline(always)]
+    pub const fn held_as(&self) -> NameRole {
+      self.held_as
+    }
+  }
+
   /// Errors raised by `Endpoint::try_register_service`.
   #[derive(Debug, Clone, Eq, PartialEq, IsVariant, Unwrap, TryUnwrap, thiserror::Error)]
   #[unwrap(ref)]
@@ -166,6 +220,53 @@ cfg_heap! {
     /// [`Self::ServiceTypeIsRoot`], which is checked first.
     #[error(transparent)]
     ServiceTypeNotParent(ServiceTypeNotParentDetail),
+
+    /// One of this registration's names is ALREADY PUBLISHED BY THIS ENDPOINT IN
+    /// A DIFFERENT ROLE. Carries the offending name and the [`NameRole`] it is
+    /// already held in.
+    ///
+    /// # One owner name, one role
+    ///
+    /// An endpoint publishes at four kinds of owner name — a service instance
+    /// name ([`NameRole::Instance`]), a host name ([`NameRole::Host`]), a
+    /// service type and each RFC 6763 §7.1 subtype browse name
+    /// ([`NameRole::PtrOwner`]) — plus the §9 meta-query name
+    /// `_services._dns-sd._udp.local.`, which is a `PtrOwner` reserved
+    /// unconditionally because the endpoint answers the service-type
+    /// enumeration there for every registered service.
+    ///
+    /// A name may carry only ONE of those roles across the whole endpoint. That
+    /// is what makes the RFC 6762 §6.1 type bitmap emitted at an instance name
+    /// EXACT: the bitmap is built from one service's own records, and it can
+    /// only "legitimately assert that no record with that name, rrtype, and
+    /// rrclass exists" if no OTHER route can put a record there. A sibling whose
+    /// host name is our instance name would land A/AAAA under it; a sibling
+    /// whose service type or subtype browse name is our instance name would land
+    /// a PTR under it; so would the meta PTR. Each of those is a §6.1 negative
+    /// answer denying a record the same responder is publishing — for the NSEC's
+    /// whole negative-cache lifetime, since the record carries the cache-flush
+    /// bit.
+    ///
+    /// # The two exceptions
+    ///
+    /// 1. WITHIN ONE registration, the instance name may BE the host name. That
+    ///    is one proposal with one owner, RFC 6762 §8.1 probes it as a single
+    ///    unique name, and the emitted bitmap widens to name the address
+    ///    families that record set publishes there.
+    /// 2. Several services may SHARE a host name — that is how services on one
+    ///    machine advertise one address set — and where that shared host name is
+    ///    also some service's instance name, every host-only sibling sharing it
+    ///    must publish a SUBSET of the instance owner's address FAMILIES. An
+    ///    IPv4-only and an IPv6-only sibling are refused there (they are
+    ///    admitted at a host name that is nobody's instance name, see
+    ///    [`Self::HostAddressesDiffer`]), because the instance NSEC at that name
+    ///    can vouch only for its own families.
+    ///
+    /// Give the registration a name of its own, or make it share the existing
+    /// owner's role — a second service under the same service type, or the same
+    /// host name within the instance owner's address families.
+    #[error(transparent)]
+    NameRoleTaken(NameRoleTakenDetail),
 
     /// The internal routing pool is full.
     #[error(transparent)]

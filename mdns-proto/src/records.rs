@@ -214,6 +214,23 @@ impl ServiceRecords {
   /// Returns a [`NameError`](crate::name::NameError) if the derived
   /// `<subtype>._sub.<service_type>` is not a valid DNS name (e.g. an over-long
   /// label or total length).
+  ///
+  /// # SPEC-TIME ONLY, and it must stay that way
+  ///
+  /// A browse name is a PTR owner, and
+  /// [`Endpoint::try_register_service`](crate::endpoint::Endpoint::try_register_service)
+  /// checks every one of them against the endpoint's owner set — one owner name,
+  /// one role — before the registration is admitted. That check is what lets the
+  /// RFC 6762 §6.1 bitmap emitted at an instance name deny PTR (see
+  /// [`RegisterServiceError::NameRoleTaken`](crate::RegisterServiceError)), and
+  /// it can only be run where the endpoint is.
+  ///
+  /// So this stays a builder on the spec, taken by value into the state machine
+  /// at registration. **Any future mutation of a LIVE route's subtypes must be an
+  /// `Endpoint` method that re-runs the owner-set check — never a
+  /// `ServiceRecords` method reachable after registration**, which would let a
+  /// caller add a browse name equal to a sibling's instance name and put a PTR
+  /// under an NSEC that denies it.
   pub fn add_subtype(&mut self, subtype: &str) -> Result<&mut Self, crate::name::NameError> {
     let browse = std::format!(
       "{}._sub.{}",
@@ -223,27 +240,6 @@ impl ServiceRecords {
     let name = Name::try_from_str(&browse)?;
     self.subtypes = arc_push(&self.subtypes, name);
     Ok(self)
-  }
-
-  /// Drop every RFC 6763 §7.1 subtype browse name `keep` rejects.
-  ///
-  /// Crate-internal, and for ONE caller: a detached rename goodbye that a
-  /// same-name replacement has PARTLY superseded keeps draining for the subtype
-  /// PTRs the replacement does not publish, so its record set must stop naming
-  /// the ones it does. See
-  /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome).
-  ///
-  /// This narrows what a set ADVERTISES and nothing else. A subtype PTR is a
-  /// shared record at its own browse name, so dropping one drops a record this
-  /// set answers for and retracts — never one another set holds. The common case
-  /// rebuilds nothing: `keep` accepting every name leaves the sealed slice
-  /// untouched, so a set with no subtypes, or one whose subtypes all survive,
-  /// pays no allocation.
-  pub(crate) fn retain_subtypes(&mut self, keep: impl Fn(&Name) -> bool) {
-    if self.subtypes.iter().all(&keep) {
-      return;
-    }
-    self.subtypes = self.subtypes.iter().filter(|n| keep(n)).cloned().collect();
   }
 
   /// Set SRV priority.

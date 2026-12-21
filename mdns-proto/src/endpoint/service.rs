@@ -2,6 +2,146 @@
 
 use super::*;
 
+use crate::records::ServiceRecords;
+
+/// Every name a record set would publish at, paired with the ROLE it holds that
+/// name in.
+///
+/// THE ENUMERATION OF THE OWNER SET, and the only copy of it. These are exactly
+/// the owner names `service::respond`'s encoders write at — `instance()` carries
+/// SRV/TXT and the §6.1 NSEC, `host()` carries A/AAAA, `service_type()` and each
+/// RFC 6763 §7.1 subtype browse name carry PTRs — with the endpoint's own
+/// meta-query PTR owner handled separately in `Endpoint::name_role_taken`, since
+/// it belongs to no record set.
+///
+/// A DNS-SD extension that put a record at a FIFTH kind of owner name would have
+/// to be added here, or the one-role rule stops covering it and the §6.1 bitmap
+/// stops being exact. `route_owner_names` is its mirror over a live route and
+/// the two must name the same four kinds.
+fn spec_owner_names(records: &ServiceRecords) -> impl Iterator<Item = (&Name, NameRole)> {
+  [
+    (records.instance(), NameRole::Instance),
+    (records.host(), NameRole::Host),
+    (records.service_type(), NameRole::PtrOwner),
+  ]
+  .into_iter()
+  .chain(
+    records
+      .subtype_names()
+      .iter()
+      .map(|sub| (sub, NameRole::PtrOwner)),
+  )
+}
+
+/// `spec_owner_names` over a LIVE ROUTE — the same four owner kinds, read off
+/// the routing metadata the endpoint mirrors from the record set.
+fn route_owner_names<I, TQ, EvS>(
+  route: &ServiceRoute<I, TQ, EvS>,
+) -> impl Iterator<Item = (&Name, NameRole)> {
+  [
+    (route.name(), NameRole::Instance),
+    (route.host(), NameRole::Host),
+    (route.service_type(), NameRole::PtrOwner),
+  ]
+  .into_iter()
+  .chain(route.subtypes.iter().map(|sub| (sub, NameRole::PtrOwner)))
+}
+
+/// Which address FAMILIES a set publishes: `(has A, has AAAA)`.
+///
+/// The unit exception (2) compares in, because it is the unit the §6.1 bitmap is
+/// built in — `service::respond::emitted_nsec_types` names A when the A slice is
+/// non-empty and AAAA when the AAAA slice is, and nothing finer.
+fn spec_families(records: &ServiceRecords) -> (bool, bool) {
+  (
+    !records.a_addrs_slice().is_empty(),
+    !records.aaaa_addrs_slice().is_empty(),
+  )
+}
+
+/// Is every address family in `sub` also in `sup`?
+///
+/// The containment the §6.1 bitmap needs: a route publishing a family the
+/// INSTANCE OWNER at that name does not is a record the owner's negative answer
+/// denies, while a family the owner has and the other lacks is an RRset the
+/// other simply does not assert — which `host_addresses_disagree`'s
+/// `rrset_disagrees` also reads as not compared.
+const fn families_subset(sub: (bool, bool), sup: (bool, bool)) -> bool {
+  (!sub.0 || sup.0) && (!sub.1 || sup.1)
+}
+
+/// `spec_families` over a live route's CONFIGURED address sets — not the
+/// confirmed-advertised ones, because what a route has announced so far is a
+/// subset of what it may announce next, and only the configured sets bound every
+/// record it can still put at that name.
+fn route_families<I, TQ, EvS>(route: &ServiceRoute<I, TQ, EvS>) -> (bool, bool) {
+  (!route.a_addrs().is_empty(), !route.aaaa_addrs().is_empty())
+}
+
+/// EXCEPTION (2) to the one-role rule: may this `Instance`/`Host` clash at one
+/// name stand?
+///
+/// Several services SHARING a host name is how services on one machine
+/// advertise one address set, and it is supported (`host_addresses_disagree`
+/// governs the addresses themselves). The clash this admits is that shared host
+/// name ALSO being a service's own instance name — exception (1) seen from the
+/// outside, where the name is one probed unique owner carrying SRV, TXT and the
+/// A/AAAA of that one service.
+///
+/// # Why the families must be a SUBSET, and in which direction
+///
+/// The §6.1 NSEC at that name is built from the instance-owning record set
+/// alone, and names A / AAAA only for the families THAT set publishes. A
+/// host-only sibling publishing a family the instance owner does not is denied
+/// by a negative answer that rode out with the cache-flush bit set. So the
+/// sibling's families must be contained in the instance owner's — and only
+/// contained, not equal: a sibling that publishes A where the owner publishes A
+/// and AAAA introduces no rrtype the bitmap omits, and its ABSENT AAAA RRset
+/// asserts nothing for the owner's AAAA to be exact about. `rrset_disagrees` in
+/// `host_addresses_disagree` reads an absent RRset the same way, so the two
+/// halves stay together.
+///
+/// That is still strictly tighter than `host_addresses_disagree`, which
+/// deliberately admits a fully DISJOINT IPv4-only/IPv6-only pair at one host
+/// name: at a host name that is nobody's instance name no NSEC vouches for it,
+/// and the pair stays admitted there.
+///
+/// The containment is DIRECTIONAL — the instance owner must have the superset —
+/// and which side that is depends on the arrangement, not on the registration
+/// ORDER: the route owns the instance name in `(Host, Instance)` and the
+/// incoming spec owns it in `(Instance, Host)`. Naming the instance owner in
+/// each arm is what keeps the two orders admitting the same set.
+const fn shared_host_admissible(
+  role: NameRole,
+  held_role: NameRole,
+  spec_instance_is_host: bool,
+  route_instance_is_host: bool,
+  families: (bool, bool),
+  held_families: (bool, bool),
+) -> bool {
+  match (role, held_role) {
+    // The spec would hold this name as a HOST and the route already holds it as
+    // its INSTANCE. Admissible only if the route holds it in BOTH roles — its
+    // instance name IS its host name — because otherwise the instance owner
+    // publishes no address record there at all and its bitmap names no family.
+    // The route is the instance owner, so the SPEC's families must fit inside
+    // the route's.
+    (NameRole::Host, NameRole::Instance) => {
+      route_instance_is_host && families_subset(families, held_families)
+    }
+    // The mirror image: the spec's instance name IS its own host name, and the
+    // route already publishes that name as a host. The spec is the instance
+    // owner now, so the containment turns around with it.
+    (NameRole::Instance, NameRole::Host) => {
+      spec_instance_is_host && families_subset(held_families, families)
+    }
+    // No other cross-role pair has an exception. A PTR owner never coincides
+    // with a probed unique name, and a `PtrOwner`/`PtrOwner` or `Host`/`Host`
+    // pair is not a clash in the first place.
+    _ => false,
+  }
+}
+
 impl<I, R, P> Endpoint<I, R, P>
 where
   I: Instant,
@@ -116,6 +256,203 @@ where
     })
   }
 
+  /// ONE OWNER NAME, ONE ROLE. Would any name in `records` be published in a
+  /// role this endpoint already holds it in? `Some(detail)` names the offending
+  /// name and the role that is taken.
+  ///
+  /// # What this buys, and why it is a guard rather than a map
+  ///
+  /// It is what makes `service::respond::emitted_nsec_types` — built from ONE
+  /// `ServiceRecords`, which cannot see a sibling — an EXACT answer to what
+  /// this endpoint puts at this instance name. RFC 6762 §6.1 lets a responder
+  /// emit a negative answer only where it "can legitimately assert that no
+  /// record with that name, rrtype, and rrclass exists"; a sibling publishing
+  /// at our instance name in any other role destroys that warrant, and no
+  /// per-NSEC test over one record set can detect one. Refusing the
+  /// CONFIGURATION at the door restores it at zero cost per emitted record.
+  ///
+  /// An endpoint-wide owner→rrtype map was the alternative and was rejected: it
+  /// would make every bitmap a function of endpoint TOPOLOGY, so an NSEC already
+  /// in peer caches would be contradicted by the next one whenever a sibling
+  /// registered or left — and it would buy only the ability to admit
+  /// configurations (a second route's addresses or PTRs at a name the first
+  /// PROBED as unique) that RFC 6762 §9's conflict path cannot resolve
+  /// coherently anyway.
+  ///
+  /// # The owner set
+  ///
+  /// `route_owner_names` over every live route, plus the RFC 6763 §9 meta-query
+  /// name `_services._dns-sd._udp.local.` as a [`NameRole::PtrOwner`] held
+  /// UNCONDITIONALLY — the endpoint answers the service-type enumeration
+  /// there for every registered service, so it is reserved even with no route in
+  /// the table. `Endpoint::collect_names_in_use` collects the same set for a
+  /// rename, which is the other door onto an instance name.
+  ///
+  /// # THE OWNER SET SPANS THE WHOLE LIFECYCLE, NOT ONLY LIVE ROUTES
+  ///
+  /// A name is held for as long as an unwithdrawn §6.1 NSEC vouches for it, and
+  /// that outlives the live phase of a route. Two retiring states therefore
+  /// carry entries of their own, and the rule for both is the same one: the
+  /// INSTANCE role survives retirement, the other three do not.
+  ///
+  /// * a route with `withdrawing` set still holds its INSTANCE name until its
+  ///   §10.1 goodbye (including the TTL=0 retraction of any emitted §6.1 NSEC,
+  ///   #146) finishes draining. A sibling taking that name as a host or PTR
+  ///   owner mid-drain would race the in-flight withdrawal and any still-cached
+  ///   negative entry.
+  ///
+  ///   Its HOST, service type and subtype browse names are released, which is
+  ///   the point of the skip: those names carry only positive records, the
+  ///   goodbye retracts them, and no NSEC vouches for them — so a replacement
+  ///   service must be able to take over a host name from a predecessor still
+  ///   draining. `host_addresses_disagree` releases exactly that same host name
+  ///   for exactly that reason, and `endpoint::relinquished` is the screen that
+  ///   makes the handover safe.
+  ///
+  /// * a DETACHED rename goodbye (`item.route.is_none()`) holds its INSTANCE
+  ///   name against CROSS-ROLE reuse regardless of `holds_name` until its TTL=0
+  ///   goodbye (including any emitted NSEC) drains or is superseded by a
+  ///   reclaiming same-instance announcement. Same-instance reclaimability
+  ///   (`!holds_name`, including exception (1) where the reclaiming spec takes
+  ///   that name as both its instance and its own host) remains open; a
+  ///   `holds_name` collision teardown continues to refuse same-instance reuse
+  ///   via [`RegisterServiceError::NameAlreadyRegistered`].
+  ///
+  /// A force-removal ([`Self::force_remove_service`]) is the documented
+  /// exception: it releases every name at once, by design, and retains only what
+  /// `endpoint::relinquished` needs to screen the echo.
+  ///
+  /// # The two exceptions
+  ///
+  /// (1) is silent: a record set's own instance name may BE its own host name,
+  /// and this never compares a set against itself.
+  ///
+  /// (2) is `shared_host_admissible` above — a HOST name shared with a route
+  /// that holds it as its INSTANCE name too, which is exception (1) seen from
+  /// the outside. RE-ARGUE AT #92: host-name probing makes `Host` a probed role,
+  /// and how one shared host owner is probed ONCE decides whether this exception
+  /// survives in this shape. It is the fourth such marker, beside
+  /// `host_addresses_disagree`'s.
+  fn name_role_taken(&self, records: &ServiceRecords) -> Option<NameRoleTakenDetail> {
+    // The RFC 6763 §9 meta-query PTR owner. Built rather than stored because it
+    // is a `&'static str` constant everywhere else; the `Err` arm is
+    // unreachable for a constant that is a valid DNS name, and skipping the
+    // reservation is what failing open would look like — so it is asserted in
+    // debug builds rather than passed over silently.
+    let meta = Name::try_from_str(DNS_SD_META_QUERY_NAME);
+    debug_assert!(meta.is_ok(), "DNS_SD_META_QUERY_NAME must be a valid DNS name");
+    if let Ok(meta) = meta {
+      for (name, role) in spec_owner_names(records) {
+        if role != NameRole::PtrOwner && meta.same_owner(name) {
+          return Some(NameRoleTakenDetail::new(name.clone(), NameRole::PtrOwner));
+        }
+      }
+      // The one same-role pair still refused: a SERVICE TYPE equal to the meta
+      // name makes this endpoint answer the §9 enumeration with a PTR whose
+      // target is the enumeration name itself — a self-loop, and RFC 6763 §9
+      // defines that owner's rdata as a service type, not as itself. Subtype
+      // browse names are `PtrOwner` too and cannot equal the meta name by
+      // shape (`<sub>._sub.<type>` has `_sub` as its second label), so they
+      // need no test.
+      if meta.same_owner(records.service_type()) {
+        return Some(NameRoleTakenDetail::new(
+          records.service_type().clone(),
+          NameRole::PtrOwner,
+        ));
+      }
+    }
+
+    // Intra-spec Host vs PtrOwner check: `is_parent_of` and `add_subtype`
+    // separate `instance` from `service_type` and every subtype by label count,
+    // so only `host` can collide with this spec's own PTR owners. Preserves
+    // exception (1) (`instance == host`), because `instance` never equals a PTR
+    // owner of its own spec.
+    if records.host().same_owner(records.service_type())
+      || records
+        .subtype_names()
+        .iter()
+        .any(|sub| records.host().same_owner(sub))
+    {
+      return Some(NameRoleTakenDetail::new(
+        records.host().clone(),
+        NameRole::PtrOwner,
+      ));
+    }
+
+    let families = spec_families(records);
+    let spec_instance_is_host = records.instance().same_owner(records.host());
+    for (_, route) in self.services.iter() {
+      // The skip is DIRECTIONAL, and the direction is the difference between a
+      // name a goodbye can free and a name an unwithdrawn NSEC still vouches
+      // for. See the lifecycle section above.
+      let withdrawing = route.withdrawing;
+      let held_families = route_families(route);
+      let route_instance_is_host = route.name().same_owner(route.host());
+      for (name, role) in spec_owner_names(records) {
+        for (held, held_role) in route_owner_names(route) {
+          if withdrawing && held_role != NameRole::Instance {
+            continue;
+          }
+          // Semantic DNS-name equality, not string equality: a name differing
+          // only in the optional trailing root dot is the SAME owner on the
+          // wire. See [`Name::same_owner`], which is where that rule lives.
+          if held_role == role || !held.same_owner(name) {
+            continue;
+          }
+          if shared_host_admissible(
+            role,
+            held_role,
+            spec_instance_is_host,
+            route_instance_is_host,
+            families,
+            held_families,
+          ) {
+            continue;
+          }
+          return Some(NameRoleTakenDetail::new(name.clone(), held_role));
+        }
+      }
+    }
+    // Detached rename goodbyes (both `holds_name` collision teardowns and
+    // surviving renames): separate same-instance reclaimability from cross-role
+    // protection. While the detached TTL=0 goodbye (including any emitted NSEC)
+    // is still draining, no spec may claim the old instance name as a Host of a
+    // different instance or as a PtrOwner. A reclaimable (`!holds_name`) spec
+    // taking that same name as its Instance — including exception (1) where it
+    // also uses that name as its own Host — stays admissible because its fresh
+    // announcement supersedes the old NSEC.
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    for (_, item) in self.withdrawals.iter() {
+      if item.route.is_some() {
+        continue;
+      }
+      // Once a reclaimable (`!holds_name`) detached goodbye has been narrowed
+      // by a replacement's announcement to dropped shared PTRs only, it no
+      // longer holds any record owned by `old_inst` (SRV, TXT, or NSEC), and
+      // the live replacement route itself governs `old_inst`.
+      let owns_instance_record = item
+        .owned
+        .iter()
+        .any(|half| half.srv() || half.txt() || half.nsec())
+        || item.nsec_owed != [0, 0];
+      if !item.holds_name && !owns_instance_record {
+        continue;
+      }
+      let old_inst = item.records.instance();
+      let reclaiming_instance = !item.holds_name && old_inst.same_owner(records.instance());
+      for (name, role) in spec_owner_names(records) {
+        if role == NameRole::Instance || !old_inst.same_owner(name) {
+          continue;
+        }
+        if reclaiming_instance && role == NameRole::Host {
+          continue;
+        }
+        return Some(NameRoleTakenDetail::new(name.clone(), NameRole::Instance));
+      }
+    }
+    None
+  }
+
   /// Register a new service. Returns its [`ServiceHandle`].
   ///
   /// The [`Service`] state machine is owned by the endpoint and driven via the
@@ -163,6 +500,18 @@ where
   /// Service Instance Name is `<Instance> . <Service> . <Domain>`, and §4.1.1
   /// stores `<Instance>` as a single DNS label, so this can only ever be
   /// EXACTLY one label — never zero, never several.
+  ///
+  /// Returns [`RegisterServiceError::NameRoleTaken`] if any of this spec's names
+  /// — the instance, the host, the service type, or an RFC 6763 §7.1 subtype
+  /// browse name — is a name this endpoint already publishes at in a DIFFERENT
+  /// role, or is the §9 meta-query name `_services._dns-sd._udp.local.` in any
+  /// role but PTR owner (or as a service type). **One owner name, one role,
+  /// across the whole endpoint** — see `Endpoint::name_role_taken` for why the
+  /// RFC 6762 §6.1 bitmap depends on it and for the two exceptions (a record
+  /// set's own instance name may be its own host name; several services may
+  /// share a host name, and where that name is also someone's instance name any
+  /// host-only sibling's address families must be a subset of the instance
+  /// owner's).
   ///
   /// Returns [`RegisterServiceError::HostAddressesDiffer`] if a live route
   /// already publishes this host name with a different A or AAAA set. **Two live
@@ -257,6 +606,33 @@ where
         ));
       }
     }
+    // INTRA-SPEC collisions are impossible by SHAPE, and pinned rather than
+    // checked: `is_parent_of` above has just established that `instance` is
+    // exactly one label above `service_type`, and `add_subtype` derives every
+    // browse name as `<sub>._sub.<service_type>`, two or more labels above it.
+    // So no name in one spec can carry two roles by itself, and the scan below
+    // only has to compare this spec against OTHER owners.
+    debug_assert!(
+      !spec
+        .records()
+        .instance()
+        .same_owner(spec.records().service_type()),
+      "an instance name is one label above its service type"
+    );
+    debug_assert!(
+      !spec
+        .records()
+        .subtype_names()
+        .iter()
+        .any(|sub| sub.same_owner(spec.records().instance())),
+      "a subtype browse name is two or more labels above the service type"
+    );
+    // ONE OWNER NAME, ONE ROLE. Reject a spec that would publish at a name this
+    // endpoint already publishes at in another role — the guard the RFC 6762
+    // §6.1 bitmap's exactness rests on. See `name_role_taken`.
+    if let Some(detail) = self.name_role_taken(spec.records()) {
+      return Err(RegisterServiceError::NameRoleTaken(detail));
+    }
     // Reject a host name shared with a live route that publishes DIFFERENT
     // addresses. See `host_addresses_disagree` for what this buys and why it is
     // checked here rather than left to the conflict path.
@@ -303,8 +679,6 @@ where
     let subtypes = spec.records().subtype_names().to_vec();
 
     let proto = {
-      // `mut` is only used below when the `stats` feature is enabled.
-      #[allow(unused_mut)]
       let mut s = Service::try_new(
         handle,
         spec.into_records(),
@@ -316,6 +690,59 @@ where
       );
       #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
       s.set_stats(self.stats.clone());
+      // Initialize shared-host post-handoff spacing and rescue timestamps from
+      // all existing same-host routes (including withdrawing ones) and bounded
+      // recent host spacing history so a newly registered sibling — even with
+      // probing disabled or right after a rescuer retired — respects RFC 6762
+      // §6's 1-second floor for shared host A / AAAA records.
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      {
+        let mut a_spaced = [None, None];
+        let mut aaaa_spaced = [None, None];
+        let mut a_rescue = [None, None];
+        let mut aaaa_rescue = [None, None];
+        let merge_pair = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+          let [d4, d6] = dst;
+          let [s4, s6] = src;
+          if let Some(c) = s4 {
+            *d4 = Some(match *d4 {
+              Some(p) if p >= c => p,
+              _ => c,
+            });
+          }
+          if let Some(c) = s6 {
+            *d6 = Some(match *d6 {
+              Some(p) if p >= c => p,
+              _ => c,
+            });
+          }
+        };
+        for (_, r) in self.services.iter() {
+          if !r.host().same_owner(&host) {
+            continue;
+          }
+          merge_pair(&mut a_spaced, r.proto.latest_multicast_a_spacing());
+          merge_pair(&mut aaaa_spaced, r.proto.latest_multicast_aaaa_spacing());
+          merge_pair(&mut a_rescue, r.proto.latest_rescue_a_spacing());
+          merge_pair(&mut aaaa_rescue, r.proto.latest_rescue_aaaa_spacing());
+        }
+        for entry in &self.recent_host_spacing {
+          if entry.host.same_owner(&host) {
+            merge_pair(&mut a_spaced, entry.a_spaced);
+            merge_pair(&mut aaaa_spaced, entry.aaaa_spaced);
+            merge_pair(&mut a_rescue, entry.a_rescue);
+            merge_pair(&mut aaaa_rescue, entry.aaaa_rescue);
+          }
+        }
+        s.seed_sibling_host_spacing(
+          now,
+          self.config.probe_unique_names(),
+          a_spaced,
+          aaaa_spaced,
+          a_rescue,
+          aaaa_rescue,
+        );
+      }
       s
     };
 
@@ -561,23 +988,120 @@ where
 
     // The renamed-away name's TTL=0 goodbye, modelled as its own detached item.
     self.drain_rename_goodbye(key, now);
+    // Transfer any pending shared-host rescue if this route regressed/conflicted.
+    self.drain_host_rescue_handoff(key);
     outcome
   }
 
-  /// Fill [`Self::rename_scratch`] with every instance name this endpoint holds
-  /// except the one at route `except`.
+  /// May the route at `key` land a rename candidate on its OWN host name?
   ///
-  /// TWO kinds of holder, and both must be here or a rename can take a name that
-  /// is not free:
+  /// Landing there is exception (1) — one record set whose instance name IS its
+  /// host name — and in isolation it is always admissible. What justified
+  /// refusing it unconditionally was the SIBLING case: a route sharing that host
+  /// name publishes A/AAAA under what has just become a probed unique instance
+  /// name, and the §6.1 bitmap built from the renaming route's own records
+  /// cannot see it.
   ///
-  /// * every other live route's instance name;
+  /// That danger is CONDITIONAL, so the refusal has to be too. An avoid-set
+  /// entry that spends a rename attempt on a configuration registration would
+  /// have admitted is not free: `rename_with_suffix` grows the instance label,
+  /// a 63-byte label is a hard DNS limit, and a base label long enough makes
+  /// each refused suffix the difference between a rename and a terminal
+  /// `ServiceUpdate::Conflict`.
+  ///
+  /// So this asks the registration guard's own question about the state the
+  /// rename would produce:
+  ///
+  /// * no other route may hold that name as its INSTANCE name — that is a
+  ///   duplicate, which no exception admits;
+  /// * no route may hold it as a PTR owner (its service type or an RFC 6763
+  ///   §7.1 subtype browse name): `shared_host_admissible` has no exception for
+  ///   that pair;
+  /// * a route SHARING it as a host name is admissible exactly when its families
+  ///   fit inside the renaming route's — `shared_host_admissible`'s
+  ///   `(Host, Instance)` arm, with the renaming route as the instance owner.
+  ///   The addresses themselves need no test here: they already agree, because
+  ///   `host_addresses_disagree` admitted the share;
+  /// * no detached name-holding §10.1 goodbye may hold it.
+  ///
+  /// A route already holding this name in BOTH roles returns `false` and keeps
+  /// the entry: its host name is its CURRENT instance name, which is the one
+  /// name a rename must move off.
+  ///
+  /// WITHDRAWING routes are counted here rather than skipped, which is
+  /// deliberately stricter than `Endpoint::name_role_taken`'s directional skip.
+  /// A registration that takes a draining predecessor's host name is screened by
+  /// `endpoint::relinquished` on the way in; a rename onto a name a sibling is
+  /// still emitting goodbyes for buys nothing but one avoided suffix, and this
+  /// is the set a fresh probe is started against.
+  fn own_host_admissible_as_instance(&self, key: usize) -> bool {
+    let Some(subject) = self.services.get(key) else {
+      return false;
+    };
+    let host = subject.host();
+    if subject.name().same_owner(host) {
+      return false;
+    }
+    let families = route_families(subject);
+    for (other, route) in self.services.iter() {
+      if other == key {
+        continue;
+      }
+      if route.name().same_owner(host)
+        || route.service_type().same_owner(host)
+        || route.subtypes.iter().any(|sub| sub.same_owner(host))
+      {
+        return false;
+      }
+      if route.host().same_owner(host) && !families_subset(route_families(route), families) {
+        return false;
+      }
+    }
+    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    for (_, item) in self.withdrawals.iter() {
+      if item.route.is_none() && item.holds_name && item.records.instance().same_owner(host) {
+        return false;
+      }
+    }
+    true
+  }
+
+  /// Fill [`Self::rename_scratch`] with the whole OWNER SET — every name this
+  /// endpoint publishes at in any role — except the instance name of route
+  /// `except`, which is the one the rename is moving off.
+  ///
+  /// # The rename is the second door onto an instance name
+  ///
+  /// [`Self::try_register_service`] is the first, and both must enforce the same
+  /// rule or a §8.1 defeat lets in by the back door exactly the configuration
+  /// registration refuses: an instance name that some other role already
+  /// publishes at. So this is the FULL set `Endpoint::name_role_taken` compares
+  /// against, not just the instance names it used to hold —
+  ///
+  /// * every route's instance name, host name, service type and RFC 6763 §7.1
+  ///   subtype browse names;
+  /// * the §9 meta-query name `_services._dns-sd._udp.local.`, the PTR owner the
+  ///   endpoint answers the service-type enumeration at;
   /// * every rename-failure teardown's detached goodbye that still HOLDS its
-  ///   name. The dead service's stale records must be retracted before that name
-  ///   is claimed again, which is the same guard [`Self::try_register_service`]
-  ///   applies to the same items.
+  ///   instance name. The dead service's stale records must be retracted before
+  ///   that name is claimed again, which is the same guard
+  ///   [`Self::try_register_service`] applies to the same items.
   ///
-  /// A route never collides with itself, which is what `except` is for.
+  /// `except` skips ONE name and not one route: the renaming route's own service
+  /// type and subtype browse names stay in the set. Its own HOST name is the
+  /// conditional entry — see [`Self::own_host_admissible_as_instance`], which
+  /// decides it, and which is skipped from EVERY route's host push, since a
+  /// sibling sharing that name would otherwise push it back.
+  ///
+  /// A WITHDRAWING route is not skipped here, though `name_role_taken` skips
+  /// one: this set is what a rename must avoid, and a name still draining a
+  /// §10.1 goodbye is a name a fresh probe should not be started on.
   fn collect_names_in_use(&mut self, except: usize) {
+    let own_host = if self.own_host_admissible_as_instance(except) {
+      self.services.get(except).map(|route| route.host().clone())
+    } else {
+      None
+    };
     let Self {
       services,
       rename_scratch,
@@ -586,6 +1110,16 @@ where
     for (other, route) in services.iter() {
       if other != except {
         rename_scratch.push(route.name().clone());
+      }
+      if !own_host
+        .as_ref()
+        .is_some_and(|free| free.same_owner(route.host()))
+      {
+        rename_scratch.push(route.host().clone());
+      }
+      rename_scratch.push(route.service_type().clone());
+      for sub in &route.subtypes {
+        rename_scratch.push(sub.clone());
       }
     }
     let Self {
@@ -597,6 +1131,14 @@ where
       if item.route.is_none() && item.holds_name {
         rename_scratch.push(item.records.instance().clone());
       }
+    }
+    // The endpoint's own PTR owner. Unreachable `Err` for a constant that is a
+    // valid DNS name; asserted rather than passed over, because dropping it is
+    // what failing open would look like.
+    let meta = Name::try_from_str(DNS_SD_META_QUERY_NAME);
+    debug_assert!(meta.is_ok(), "DNS_SD_META_QUERY_NAME must be a valid DNS name");
+    if let Ok(meta) = meta {
+      self.rename_scratch.push(meta);
     }
   }
 
@@ -769,11 +1311,12 @@ where
     let Some(key) = self.service_key(handle) else {
       return TransmitConfirm::NOTHING;
     };
-    let (confirm, announced_name) = {
-      let Some(route) = self.services.get_mut(key) else {
+    let (confirm, reclaim_work) = {
+      let Self { services, .. } = self;
+      let Some(route) = services.get_mut(key) else {
         return TransmitConfirm::NOTHING;
       };
-      let confirm = route.proto.note_transmit_outcome(now, v4, v6);
+      let (confirm, mcast_emitted) = route.proto.note_transmit_outcome(now, v4, v6);
       // The CONFIRMED-ADVERTISED host addresses, mirrored into the route so
       // sibling retention reads what peers actually hold rather than what was
       // configured. Disjoint fields of one route, so no clone is needed.
@@ -802,16 +1345,79 @@ where
           }
         }
       }
-      // Cloned only when a reclaim is actually owed, which is the rare case: the
-      // gate is the ALL-delivered fact, and this hook runs after every confirm.
-      let announced = route.proto.has_fully_announced();
-      let announced_name = announced
-        .get()
-        .then(|| (announced.handle(), route.name().clone()));
-      (confirm, announced_name)
+      // Reclaim superseded records on detached goodbyes PER RECORD and PER
+      // FAMILY directly from this confirmed multicast transmission (covering
+      // both announcements and multicast query responses), honoring RFC 6762
+      // §10.2's 1-second cache-flush grace period for changed identities.
+      // Also coordinate ALL confirmed complete host A / AAAA multicasts across
+      // live same-host siblings (settling matching rescues by family and
+      // recording bounded post-handoff §6 spacing).
+      let post_mcast = mcast_emitted.map(|mcast| {
+        let svc_handle = route.proto.has_fully_announced().handle();
+        let a_addrs = route.proto.records().a_addrs_slice();
+        let aaaa_addrs = route.proto.records().aaaa_addrs_slice();
+        let full_a = !a_addrs.is_empty()
+          && a_addrs.iter().all(|ip| mcast.emitted.a_slice().contains(ip));
+        let full_aaaa = !aaaa_addrs.is_empty()
+          && aaaa_addrs
+            .iter()
+            .all(|ip| mcast.emitted.aaaa_slice().contains(ip));
+        (
+          svc_handle,
+          route.name().clone(),
+          route.host().clone(),
+          mcast,
+          full_a,
+          full_aaaa,
+        )
+      });
+      (confirm, post_mcast)
     };
-    if let Some((announced_handle, name)) = announced_name {
-      self.reclaim_detached_goodbyes(announced_handle, &name);
+    if let Some((svc_handle, name, host, mcast, full_a, full_aaaa)) = reclaim_work {
+      if full_a || full_aaaa {
+        let [s4, s6] = mcast.spaced_at;
+        let delivered_on = [s4.is_some(), s6.is_some()];
+        for (_, r) in self.services.iter_mut() {
+          if r.withdrawing || r.handle() == svc_handle || !r.host().same_owner(&host) {
+            continue;
+          }
+          if full_a {
+            r.proto.note_sibling_host_mcast(
+              true,
+              now,
+              mcast.spaced_at,
+              delivered_on,
+              mcast.was_rescue,
+            );
+          }
+          if full_aaaa {
+            r.proto.note_sibling_host_mcast(
+              false,
+              now,
+              mcast.spaced_at,
+              delivered_on,
+              mcast.was_rescue,
+            );
+          }
+        }
+        self.record_recent_host_spacing(
+          &host,
+          now,
+          full_a,
+          full_aaaa,
+          mcast.spaced_at,
+          mcast.was_rescue,
+        );
+      }
+      if !self.withdrawals.is_empty() {
+        self.reclaim_detached_goodbyes(
+          svc_handle,
+          &name,
+          &mcast.emitted,
+          mcast.accepted_at,
+          false,
+        );
+      }
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's
@@ -856,6 +1462,7 @@ where
     if let Some(route) = services.get_mut(key) {
       route.proto.handle_event(event, now, flood);
     }
+    self.drain_host_rescue_handoff(key);
   }
 
   /// Test-only: what a registered service says a §10.1 goodbye must retract.
@@ -1008,6 +1615,21 @@ where
     let Some(key) = self.service_key(handle) else {
       return false;
     };
+    // BEFORE the route goes: capture any pending shared-host rescue obligation
+    // and its post-handoff spacing so a surviving same-host sibling adopts it
+    // instead of letting a retiring sender discard a live address rescue.
+    let handoff = self.services.get_mut(key).and_then(|route| {
+      route.proto.take_host_rescue_handoff_for_removal().map(|h| {
+        (
+          route.host().clone(),
+          h,
+          route.proto.latest_multicast_a_spacing(),
+          route.proto.latest_multicast_aaaa_spacing(),
+          route.proto.latest_rescue_a_spacing(),
+          route.proto.latest_rescue_aaaa_spacing(),
+        )
+      })
+    });
     // BEFORE the route goes: what this service put on the wire outlives it, and
     // once the name is released there is nothing left to say it was ours. The
     // MULTICAST half is the screen's, because it asks what could still be
@@ -1020,6 +1642,17 @@ where
       self.retain_relinquished(snapshot.records, snapshot.multicast, now);
     }
     let removed = self.services.try_remove(key).is_some();
+    if let Some((host, h, a_spaced, aaaa_spaced, a_rescue, aaaa_rescue)) = handoff {
+      self.transfer_host_rescue_handoff(
+        None,
+        &host,
+        h,
+        a_spaced,
+        aaaa_spaced,
+        a_rescue,
+        aaaa_rescue,
+      );
+    }
     // Force-remove is a NO-goodbye primitive: also drop any ROUTE-attached
     // withdrawal item for this handle. Otherwise removing the route (and thus
     // the name guard) would let the same name be re-registered while a stale
@@ -1051,5 +1684,102 @@ where
       self.stats.decr_services_active(1);
     }
     removed
+  }
+
+  /// Record a confirmed complete host A / AAAA post-handoff multicast (and
+  /// rescue) timestamp in the bounded per-host cache so siblings registered
+  /// right after inherit it even if the sender retires before registration.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  fn record_recent_host_spacing(
+    &mut self,
+    host: &Name,
+    now: I,
+    full_a: bool,
+    full_aaaa: bool,
+    spaced_at: [Option<I>; 2],
+    was_rescue: bool,
+  ) {
+    let merge_pair = |dst: &mut [Option<I>; 2], src: [Option<I>; 2]| {
+      let [d4, d6] = dst;
+      let [s4, s6] = src;
+      if let Some(c) = s4 {
+        *d4 = Some(match *d4 {
+          Some(p) if p >= c => p,
+          _ => c,
+        });
+      }
+      if let Some(c) = s6 {
+        *d6 = Some(match *d6 {
+          Some(p) if p >= c => p,
+          _ => c,
+        });
+      }
+    };
+    self.recent_host_spacing.retain(|entry| {
+      now
+        .checked_duration_since(entry.updated_at)
+        .is_none_or(|age| age < core::time::Duration::from_secs(2))
+    });
+    if let Some(entry) = self
+      .recent_host_spacing
+      .iter_mut()
+      .find(|e| e.host.same_owner(host))
+    {
+      if full_a {
+        merge_pair(&mut entry.a_spaced, spaced_at);
+        if was_rescue {
+          merge_pair(&mut entry.a_rescue, spaced_at);
+        }
+      }
+      if full_aaaa {
+        merge_pair(&mut entry.aaaa_spaced, spaced_at);
+        if was_rescue {
+          merge_pair(&mut entry.aaaa_rescue, spaced_at);
+        }
+      }
+      entry.updated_at = entry.updated_at.max(now);
+      return;
+    }
+    if self.recent_host_spacing.len() >= MAX_RECENT_HOST_SPACING {
+      let has_active_floor = |entry: &RecentHostSpacing<I>| {
+        let active = |times: [Option<I>; 2]| {
+          let [t4, t6] = times;
+          [t4, t6].into_iter().flatten().any(|ts| {
+            now
+              .checked_duration_since(ts)
+              .is_none_or(|age| age < core::time::Duration::from_secs(1))
+          })
+        };
+        active(entry.a_spaced)
+          || active(entry.aaaa_spaced)
+          || active(entry.a_rescue)
+          || active(entry.aaaa_rescue)
+      };
+      if let Some((victim_idx, _)) = self
+        .recent_host_spacing
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| (has_active_floor(entry), entry.updated_at))
+      {
+        let _ = self.recent_host_spacing.swap_remove(victim_idx);
+      }
+    }
+    let none = [None, None];
+    self.recent_host_spacing.push(RecentHostSpacing {
+      host: host.clone(),
+      a_spaced: if full_a { spaced_at } else { none },
+      aaaa_spaced: if full_aaaa { spaced_at } else { none },
+      a_rescue: if full_a && was_rescue {
+        spaced_at
+      } else {
+        none
+      },
+      aaaa_rescue: if full_aaaa && was_rescue {
+        spaced_at
+      } else {
+        none
+      },
+      updated_at: now,
+    });
   }
 }

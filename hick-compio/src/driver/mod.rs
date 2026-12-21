@@ -1675,7 +1675,7 @@ pub(crate) async fn run(
       // confirm. No borrow crosses the await.
       let mut gate = inner.state.borrow().wire_gate(origin);
       let fanout = awaiting_fanout(
-        send_via(
+        send_via_families(
           &inner,
           &sock_v4,
           &sock_v6,
@@ -1683,6 +1683,7 @@ pub(crate) async fn run(
           &scratch[..tx.size()],
           &mut gate,
           tx.min_family_gap(),
+          tx.target_families(),
         ),
         "transmit",
       )
@@ -2487,13 +2488,20 @@ async fn attempt_gated_send_to<S: SendDatagram>(
   gate: &FamilyWireGate,
   idx: usize,
   min_gap: Duration,
+  target_allowed: bool,
   body: &[u8],
   dst: SocketAddr,
 ) -> SendAttempt {
   if sock.is_none() {
     return SendAttempt::Unbound;
   }
-  attempt_send_to(sock, gate.open(idx, admission_now(idx), min_gap), body, dst).await
+  attempt_send_to(
+    sock,
+    target_allowed && gate.open(idx, admission_now(idx), min_gap),
+    body,
+    dst,
+  )
+  .await
 }
 
 /// Record the trace line, the self-send credit, and the stats for one MULTICAST
@@ -2590,6 +2598,7 @@ fn note_multicast_attempt(
 ///
 /// Every family that was offered the datagram is awaited to its true completion,
 /// so the returned [`Fanout`] carries observed facts only.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn send_via<S: SendDatagram>(
   inner: &Rc<EndpointInner>,
   sock_v4: &Option<Rc<S>>,
@@ -2599,6 +2608,31 @@ async fn send_via<S: SendDatagram>(
   gate: &mut FamilyWireGate,
   min_gap: Duration,
 ) -> Fanout {
+  send_via_families(
+    inner,
+    sock_v4,
+    sock_v6,
+    dst,
+    body,
+    gate,
+    min_gap,
+    [true, true],
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_via_families<S: SendDatagram>(
+  inner: &Rc<EndpointInner>,
+  sock_v4: &Option<Rc<S>>,
+  sock_v6: &Option<Rc<S>>,
+  dst: SocketAddr,
+  body: &[u8],
+  gate: &mut FamilyWireGate,
+  min_gap: Duration,
+  target_families: [bool; 2],
+) -> Fanout {
+  let [allow_v4, allow_v6] = target_families;
   let n = body.len();
   let mut fanout = Fanout::NOT_ADDRESSED;
   if is_mdns_multicast_dst(dst) {
@@ -2619,6 +2653,7 @@ async fn send_via<S: SendDatagram>(
           admission,
           FAMILY_V4,
           min_gap,
+          allow_v4,
           body,
           MDNS_V4_DST,
         ),
@@ -2627,6 +2662,7 @@ async fn send_via<S: SendDatagram>(
           admission,
           FAMILY_V6,
           min_gap,
+          allow_v6,
           body,
           MDNS_V6_DST,
         ),
@@ -2674,7 +2710,7 @@ async fn send_via<S: SendDatagram>(
   // `MAX_SELF_SEND_ENTRIES` a record declines the NEW entry — so a legacy-query
   // flood would starve the genuine multicast credits that suppression actually
   // depends on.
-  let attempt = attempt_gated_send_to(sock, &*gate, idx, min_gap, body, dst).await;
+  let attempt = attempt_gated_send_to(sock, &*gate, idx, min_gap, true, body, dst).await;
   let outcome = attempt_of(Family::of(dst), body, &attempt);
   match dst {
     SocketAddr::V4(_) => fanout.v4 = outcome,
