@@ -780,9 +780,21 @@ pub(crate) fn emitted_owner_name(
 /// Returns the encoded length and whether the RFC 6762 §6.1 instance NSEC rode
 /// with it — best-effort, so it can be rolled back when the buffer is full, and
 /// the caller latches exposure for what actually went out.
+#[cfg(all(test, any(feature = "alloc", feature = "std")))]
 pub(crate) fn write_announce(
   records: &ServiceRecords,
   out: &mut [u8],
+) -> Result<(usize, bool), EncodeError> {
+  write_announce_with_nsec(records, out, true)
+}
+
+/// Encode an unsolicited announcement, optionally omitting the RFC 6762 §6.1
+/// instance NSEC when `include_nsec` is `false` (for example, when another
+/// route on the same endpoint publishes records at `records.instance()`).
+pub(crate) fn write_announce_with_nsec(
+  records: &ServiceRecords,
+  out: &mut [u8],
+  include_nsec: bool,
 ) -> Result<(usize, bool), EncodeError> {
   let header = Header::new().with_flags(
     crate::wire::Flags::new()
@@ -827,7 +839,11 @@ pub(crate) fn write_announce(
     b.push_aaaa_answer(records.host(), records.ttl_secs(), *a, true)?;
   }
   // RFC 6762 §6.1 negative responses (Additional section).
-  let nsec = push_service_nsec(&mut b, records);
+  let nsec = if include_nsec {
+    push_service_nsec(&mut b, records)
+  } else {
+    false
+  };
   Ok((b.finish()?, nsec))
 }
 

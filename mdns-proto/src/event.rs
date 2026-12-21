@@ -418,12 +418,61 @@ impl<'a> HostConflict<'a> {
 pub struct KnownAnswer<'a> {
   src: core::net::SocketAddr,
   record: Ref<'a>,
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  datagram: Option<DatagramId>,
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  is_continuation: bool,
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  truncated: bool,
 }
 impl<'a> KnownAnswer<'a> {
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   #[inline]
   pub(crate) const fn new(src: core::net::SocketAddr, record: Ref<'a>) -> Self {
-    Self { src, record }
+    Self {
+      src,
+      record,
+      datagram: None,
+      is_continuation: false,
+      truncated: false,
+    }
+  }
+  /// Stamps the endpoint's per-datagram identifier so the service can match
+  /// this known-answer to the exact query packet that carried it (or to an
+  /// open `TC=1` sequence from the same source for a `QDCOUNT=0` continuation).
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn with_datagram(mut self, datagram: DatagramId) -> Self {
+    self.datagram = Some(datagram);
+    self
+  }
+  /// Marks whether this known-answer arrived in a `QDCOUNT=0` RFC 6762 §7.2
+  /// multipacket continuation datagram, and whether that packet still has `TC=1`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn with_continuation(mut self, is_continuation: bool, truncated: bool) -> Self {
+    self.is_continuation = is_continuation;
+    self.truncated = truncated;
+    self
+  }
+  /// Returns the per-datagram identifier stamped by the router, if any.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn datagram(&self) -> Option<DatagramId> {
+    self.datagram
+  }
+  /// Returns `true` when this known-answer came from a `QDCOUNT=0` RFC 6762 §7.2
+  /// continuation packet.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn is_continuation(&self) -> bool {
+    self.is_continuation
+  }
+  /// Returns `true` when the packet carrying this known-answer had `TC=1`.
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  #[inline]
+  pub(crate) const fn truncated(&self) -> bool {
+    self.truncated
   }
   /// Returns the known-answer DNS record from the incoming query.
   #[inline]

@@ -3620,20 +3620,51 @@ fn sibling_host_overlap_suppresses_standalone_instance_nsec() {
     .try_register_service(ServiceSpec::new(recs_b), t0)
     .unwrap();
 
-  // Drive both routes to Established.
+  // Drive both routes to Established and verify every startup announcement for
+  // service A omits the incomplete instance NSEC.
   let mut now = t0;
   let mut buf = [0u8; 1500];
+  let mut ha_startup_announces = 0usize;
   for _ in 0..8 {
     for h in [ha, hb] {
       ep.handle_service_timeout(h, now).unwrap();
-      while ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some() {
+      while let Some(tx) = ep.poll_service_transmit(h, now, &mut buf).unwrap() {
+        if h == ha {
+          ha_startup_announces += 1;
+          let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+          assert!(
+            !msg.additional().any(|rr| rr.rtype() == ResourceType::Nsec),
+            "service A startup announcement must omit incomplete NSEC when sibling B overlaps its instance name"
+          );
+        }
         ep.note_service_delivery(h, now, TransmitDelivery::ALL);
       }
     }
     now += core::time::Duration::from_secs(2);
   }
+  assert!(
+    ha_startup_announces >= 2,
+    "expected at least two startup announcements for service A"
+  );
   assert_eq!(ep.service(ha).unwrap().state(), ServiceState::Established);
   assert_eq!(ep.service(hb).unwrap().state(), ServiceState::Established);
+
+  // Periodic re-announcement for service A must likewise omit the incomplete NSEC.
+  let periodic_due = ep.poll_service_timeout(ha).unwrap();
+  now = periodic_due;
+  ep.handle_service_timeout(ha, now).unwrap();
+  let tx_reannounce = ep
+    .poll_service_transmit(ha, now, &mut buf)
+    .unwrap()
+    .expect("service A must emit its periodic re-announcement");
+  let reannounce_msg = MessageReader::try_parse(&buf[..tx_reannounce.size()]).unwrap();
+  assert!(
+    !reannounce_msg
+      .additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec),
+    "service A periodic re-announcement must omit incomplete NSEC when sibling B overlaps its instance name"
+  );
+  ep.note_service_delivery(ha, now, TransmitDelivery::ALL);
 
   // Build an AAAA query for `shared_name` carrying fresh copies of all of
   // service A's positive records in the Answer section and NO NSEC hint.
@@ -3693,5 +3724,271 @@ fn sibling_host_overlap_suppresses_standalone_instance_nsec() {
       "service A must not emit an incomplete NSEC bitmap denying sibling B's live AAAA"
     );
   }
+}
+
+/// Two independent RFC 6763 §9 service-type enumeration meta queries arriving
+/// from the same source within one jitter window must not share known answers
+/// across packets: if one packet carries a fresh matching meta-PTR known answer
+/// and the other carries none (in either arrival order), the meta reply must
+/// still be emitted. When both packets carry a fresh hint, or a `TC=1` meta
+/// query receives its fresh hint in a `QDCOUNT=0` continuation, the reply is
+/// suppressed (unless a below-half-TTL hint demands a refresh).
+#[test]
+fn same_source_independent_meta_queries_do_not_share_known_answers() {
+  use core::net::{Ipv4Addr, SocketAddr};
+
+  use rand::SeedableRng;
+
+  use crate::{
+    config::ServiceSpec,
+    records::ServiceRecords,
+    transmit::TransmitDelivery,
+    wire::{
+      DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder, ResourceClass, ResourceType,
+    },
+  };
+
+  let mut ep = TestEndp::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::from_seed([72u8; 32]),
+  );
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let meta = Name::try_from_str("_services._dns-sd._udp.local.").unwrap();
+  let mut recs = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("printer._ipp._tcp.local.").unwrap(),
+    Name::try_from_str("printer-host.local.").unwrap(),
+    631,
+    120,
+  );
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 11));
+  let h = ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let mut buf = [0u8; 1500];
+  for _ in 0..8 {
+    ep.handle_service_timeout(h, now).unwrap();
+    while ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some() {
+      ep.note_service_delivery(h, now, TransmitDelivery::ALL);
+    }
+    now += core::time::Duration::from_secs(2);
+  }
+  assert_eq!(ep.service(h).unwrap().state(), ServiceState::Established);
+
+  let build_meta_query = |tc: bool, ka_ttl: Option<u32>, include_q: bool| -> std::vec::Vec<u8> {
+    let mut pkt = [0u8; 512];
+    let mut flags = Flags::new();
+    flags.set_truncated(tc);
+    let hdr = Header::new().with_flags(flags);
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pkt, hdr).unwrap();
+    if include_q {
+      b.push_question(&meta, ResourceType::Ptr, ResourceClass::In, false)
+        .unwrap();
+    }
+    if let Some(ttl) = ka_ttl {
+      b.push_ptr_answer(&meta, ttl, &stype).unwrap();
+    }
+    let len = b.finish().unwrap();
+    pkt[..len].to_vec()
+  };
+
+  let peer: SocketAddr = "192.0.2.55:5353".parse().unwrap();
+  let q_with_ka = build_meta_query(false, Some(120), true);
+  let q_empty = build_meta_query(false, None, true);
+
+  // Both arrival orders: (with-KA then empty) and (empty then with-KA).
+  for pair in [(&q_with_ka, &q_empty), (&q_empty, &q_with_ka)] {
+    for pkt in [pair.0, pair.1] {
+      for ev in ep
+        .handle(now, Received::new(peer, pkt, Provenance::Unknown))
+        .unwrap()
+      {
+        let _ = ev;
+      }
+    }
+    now += core::time::Duration::from_millis(200);
+    ep.handle_service_timeout(h, now).unwrap();
+    let tx = ep
+      .poll_service_transmit(h, now, &mut buf)
+      .unwrap()
+      .expect("an uninformed independent meta query from the same source must still get a reply");
+    assert!(tx.size() > 0);
+    ep.note_service_delivery(h, now, TransmitDelivery::ALL);
+  }
+
+  // Control 1: both independent packets carry fresh meta-PTR KA -> suppressed.
+  for _ in 0..2 {
+    for ev in ep
+      .handle(now, Received::new(peer, &q_with_ka, Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+  }
+  now += core::time::Duration::from_millis(200);
+  ep.handle_service_timeout(h, now).unwrap();
+  assert!(
+    ep.poll_service_transmit(h, now, &mut buf).unwrap().is_none(),
+    "meta reply must be suppressed when every independent query supplied a fresh matching hint"
+  );
+
+  // Control 2: TC=1 meta query followed by QDCOUNT=0 continuation with fresh
+  // meta-PTR KA -> suppressed at the 400–500 ms deadline.
+  let q_tc = build_meta_query(true, None, true);
+  let q_cont = build_meta_query(false, Some(120), false);
+  for pkt in [&q_tc, &q_cont] {
+    for ev in ep
+      .handle(now, Received::new(peer, pkt, Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+  }
+  now += core::time::Duration::from_millis(550);
+  ep.handle_service_timeout(h, now).unwrap();
+  assert!(
+    ep.poll_service_transmit(h, now, &mut buf).unwrap().is_none(),
+    "TC=1 meta query satisfied by a QDCOUNT=0 continuation must be suppressed"
+  );
+}
+
+/// An interleaved normal query from peer B must neither advance peer A's
+/// RFC 6762 §7.2 `TC=1` continuation deadline nor detach peer A's `QDCOUNT=0`
+/// known-answer continuation packets.
+#[test]
+fn interleaved_question_preserves_multipacket_tc_continuation_end_to_end() {
+  use core::net::{Ipv4Addr, SocketAddr};
+
+  use rand::SeedableRng;
+
+  use crate::{
+    config::ServiceSpec,
+    records::ServiceRecords,
+    transmit::TransmitDelivery,
+    wire::{
+      DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder, MessageReader, ResourceClass,
+      ResourceType,
+    },
+  };
+
+  let mut ep = TestEndp::try_new(
+    EndpointConfig::new().with_probe_unique_names(false),
+    rand::rngs::StdRng::from_seed([73u8; 32]),
+  );
+  let mut now = StdInstant::now();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("printer._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("printer-host.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype.clone(), inst.clone(), host.clone(), 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 0, 2, 12));
+  let h = ep.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  let mut buf = [0u8; 1500];
+  for _ in 0..8 {
+    ep.handle_service_timeout(h, now).unwrap();
+    while ep.poll_service_transmit(h, now, &mut buf).unwrap().is_some() {
+      ep.note_service_delivery(h, now, TransmitDelivery::ALL);
+    }
+    now += core::time::Duration::from_secs(2);
+  }
+  assert_eq!(ep.service(h).unwrap().state(), ServiceState::Established);
+
+  let peer_a: SocketAddr = "192.0.2.81:5353".parse().unwrap();
+  let peer_b: SocketAddr = "192.0.2.82:5353".parse().unwrap();
+
+  // Packet 1 (Peer A): TC=1 query for service-type PTR (400–500 ms delay).
+  let mut p1 = [0u8; 256];
+  let mut p1_flags = Flags::new();
+  p1_flags.set_truncated(true);
+  let mut b1: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut p1, Header::new().with_flags(p1_flags)).unwrap();
+  b1.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+    .unwrap();
+  let l1 = b1.finish().unwrap();
+
+  // Packet 2 (Peer B): TC=0 query for absent AAAA at instance + fresh matching
+  // NSEC known-answer in the Answer section (`QDCOUNT=1, ANCOUNT=1`).
+  let mut p2 = std::vec::Vec::new();
+  p2.extend_from_slice(&[
+    0, 0, // ID
+    0, 0, // Flags (QR=0, TC=0)
+    0, 1, // QDCOUNT=1
+    0, 1, // ANCOUNT=1
+    0, 0, // NSCOUNT=0
+    0, 0, // ARCOUNT=0
+  ]);
+  let push_wire_name = |name: &str, out: &mut std::vec::Vec<u8>| {
+    for label in name.trim_end_matches('.').split('.') {
+      out.push(u8::try_from(label.len()).unwrap());
+      out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0u8);
+  };
+  push_wire_name(inst.as_str(), &mut p2);
+  p2.extend_from_slice(&ResourceType::Aaaa.to_u16().to_be_bytes());
+  p2.extend_from_slice(&ResourceClass::In.to_u16().to_be_bytes());
+  // Answer section: NSEC at `inst` with TTL=120 and bitmap {SRV, TXT}.
+  let mut nsec_rdata = std::vec::Vec::new();
+  push_wire_name(inst.as_str(), &mut nsec_rdata);
+  let mut bm = [0u8; 16];
+  let bm_len =
+    crate::wire::TypeBitmap::encode_into(&[ResourceType::Srv, ResourceType::Txt], &mut bm)
+      .unwrap();
+  nsec_rdata.extend_from_slice(&bm[..bm_len]);
+  push_wire_name(inst.as_str(), &mut p2);
+  p2.extend_from_slice(&ResourceType::Nsec.to_u16().to_be_bytes());
+  p2.extend_from_slice(&0x8001u16.to_be_bytes());
+  p2.extend_from_slice(&120u32.to_be_bytes());
+  p2.extend_from_slice(&u16::try_from(nsec_rdata.len()).unwrap().to_be_bytes());
+  p2.extend_from_slice(&nsec_rdata);
+  let l2 = p2.len();
+
+  // Packet 3 (Peer A): QDCOUNT=0 continuation supplying fresh matching PTR KA.
+  let mut p3 = [0u8; 512];
+  let mut b3: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+    MessageBuilder::try_new(&mut p3, Header::new()).unwrap();
+  b3.push_ptr_answer(&stype, 120, &inst).unwrap();
+  let l3 = b3.finish().unwrap();
+
+  for (src, pkt) in [
+    (peer_a, &p1[..l1]),
+    (peer_b, &p2[..l2]),
+    (peer_a, &p3[..l3]),
+  ] {
+    for ev in ep
+      .handle(now, Received::new(src, pkt, Provenance::Unknown))
+      .unwrap()
+    {
+      let _ = ev;
+    }
+  }
+
+  // At +200 ms: B's TC=0 window matures silently (NSEC suppressed), and A's
+  // TC=1 window must NOT have fired early.
+  now += core::time::Duration::from_millis(200);
+  ep.handle_service_timeout(h, now).unwrap();
+  assert!(
+    ep.poll_service_transmit(h, now, &mut buf).unwrap().is_none(),
+    "peer B's shorter jitter must neither emit a suppressed NSEC nor advance peer A's TC=1 deadline"
+  );
+
+  // At +550 ms: A's TC=1 window matures with its continuation PTR KA intact,
+  // so PTR is suppressed while the uncached positive records still emit.
+  now += core::time::Duration::from_millis(350);
+  ep.handle_service_timeout(h, now).unwrap();
+  let tx = ep
+    .poll_service_transmit(h, now, &mut buf)
+    .unwrap()
+    .expect("peer A's TC=1 query must still answer its uncached records");
+  let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+  assert!(
+    !msg.answers().any(|rr| rr.rtype() == ResourceType::Ptr),
+    "peer A's QDCOUNT=0 continuation PTR known-answer must suppress PTR even after peer B interleaved"
+  );
+  assert!(
+    msg.answers().any(|rr| rr.rtype() == ResourceType::Srv),
+    "uncached records not present in peer A's continuation must still be emitted"
+  );
 }
 

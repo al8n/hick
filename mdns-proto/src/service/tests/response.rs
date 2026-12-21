@@ -4345,3 +4345,244 @@ fn confirmed_deferred_nsec_dedups_overlapping_nsec_while_preserving_positives_an
     }
   }
 }
+
+/// A confirmed multicast announcement carrying our instance NSEC suppresses
+/// optional riding-along NSECs on armed positive replies maturing within RFC
+/// 6762 §6's 1-second floor, while still allowing positive answers to emit,
+/// restoring riding-along NSECs once 1 second has elapsed, and leaving
+/// partially delivered announcements free to emit the NSEC for the missed
+/// family.
+#[test]
+fn confirmed_announcement_nsec_suppresses_armed_positive_reply_nsec_within_one_second() {
+  use crate::{
+    event::ServiceQuestion,
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let make_ptr_q = |stype: &str| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in stype.trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&ResourceType::Ptr.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes());
+    qbuf
+  };
+
+  for partial in [false, true] {
+    let mut svc = make_service(120);
+    let mut now = FakeInstant::zero();
+    let mut buf = std::vec![0u8; 4096];
+
+    // Drive to Announcing(1) (first startup announcement confirmed).
+    for _ in 0..30 {
+      now = now.advance(500);
+      svc.tick_for_test(now).unwrap();
+      while let Ok(Some(_)) = svc.poll_transmit(now, &mut buf) {
+        svc.note_delivery(now, TransmitDelivery::ALL);
+      }
+      if svc.state() == ServiceState::Announcing(1) {
+        break;
+      }
+    }
+    assert_eq!(svc.state(), ServiceState::Announcing(1));
+
+    // A PTR question arrives 5 ms before the second startup announcement fires.
+    let ann2_due = svc.lifecycle_deadline.unwrap();
+    let q_time = FakeInstant(ann2_due.0.saturating_sub(5));
+    let q_ptr = make_ptr_q(svc.records().service_type().as_str());
+    let (qref, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+    let peer: core::net::SocketAddr = "192.0.2.76:5353".parse().unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, peer, 0)),
+      q_time,
+    );
+
+    // Second startup announcement fires and carries the instance NSEC.
+    now = ann2_due;
+    svc.tick_for_test(now).unwrap();
+    let tx_ann = svc.poll_transmit(now, &mut buf).unwrap().unwrap();
+    let ann_msg = MessageReader::try_parse(&buf[..tx_ann.size()]).unwrap();
+    assert!(
+      ann_msg
+        .additional()
+        .any(|rr| rr.rtype() == ResourceType::Nsec),
+      "control: second startup announcement must carry the instance NSEC"
+    );
+    svc.note_delivery(
+      now,
+      if partial {
+        TransmitDelivery::V4_ONLY
+      } else {
+        TransmitDelivery::ALL
+      },
+    );
+
+    // 120 ms later the armed PTR query matures.
+    now = now.advance(120);
+    svc.tick_for_test(now).unwrap();
+    let tx_resp = svc
+      .poll_transmit(now, &mut buf)
+      .unwrap()
+      .expect("armed positive PTR reply must still emit its positive answers");
+    let resp_msg = MessageReader::try_parse(&buf[..tx_resp.size()]).unwrap();
+    assert!(resp_msg.header().answer_count() > 0);
+    let has_nsec = resp_msg
+      .additional()
+      .any(|rr| rr.rtype() == ResourceType::Nsec);
+    if partial {
+      assert!(
+        has_nsec,
+        "partial announcement delivery must leave armed positive reply free to emit NSEC for the missed family"
+      );
+    } else {
+      assert!(
+        !has_nsec,
+        "full multicast announcement delivery must suppress optional riding-along NSEC within 1 s"
+      );
+      svc.note_delivery(now, TransmitDelivery::ALL);
+
+      // Once >= 1 s has elapsed since the confirmed announcement, a new PTR
+      // response may include the riding-along NSEC again.
+      now = ann2_due.advance(1_100);
+      let (qref2, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+      svc.feed_for_test(
+        ServiceEvent::Question(ServiceQuestion::new(qref2, peer, 0)),
+        now,
+      );
+      now = now.advance(200);
+      svc.tick_for_test(now).unwrap();
+      let tx_after = svc.poll_transmit(now, &mut buf).unwrap().unwrap();
+      let after_msg = MessageReader::try_parse(&buf[..tx_after.size()]).unwrap();
+      assert!(
+        after_msg
+          .additional()
+          .any(|rr| rr.rtype() == ResourceType::Nsec),
+        "riding-along NSEC should resume once 1 s has elapsed since the last multicast NSEC"
+      );
+    }
+  }
+}
+
+/// Merging requests from two distinct sources must intersect their fresh
+/// RFC 6762 §7.1 known answers per record: when both sources supply matching
+/// fresh NSEC or positive records, those records are suppressed; any record
+/// missing or below half-TTL from either source is still emitted.
+#[test]
+fn two_fully_informed_sources_suppress_matching_nsec_and_positive_records() {
+  use crate::{
+    event::{KnownAnswer, ServiceQuestion},
+    wire::{MessageReader, QuestionRef, ResourceType},
+  };
+
+  let mut svc = make_service(120);
+  let mut now = drive_to_established(&mut svc);
+  let src_a: core::net::SocketAddr = "192.0.2.85:5353".parse().unwrap();
+  let src_b: core::net::SocketAddr = "192.0.2.86:5353".parse().unwrap();
+  let inst = svc.records().instance().as_str().to_owned();
+  let stype = svc.records().service_type().as_str().to_owned();
+  let nsec_rdata = respond::emitted_nsec_identity(svc.records());
+
+  let make_q = |name: &str, qtype: ResourceType| -> std::vec::Vec<u8> {
+    let mut qbuf = std::vec::Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+      qbuf.push(u8::try_from(label.len()).unwrap());
+      qbuf.extend_from_slice(label.as_bytes());
+    }
+    qbuf.push(0u8);
+    qbuf.extend_from_slice(&qtype.to_u16().to_be_bytes());
+    qbuf.extend_from_slice(&1u16.to_be_bytes());
+    qbuf
+  };
+
+  let mut nsec_rr_60 = std::vec::Vec::new();
+  for label in inst.trim_end_matches('.').split('.') {
+    nsec_rr_60.push(u8::try_from(label.len()).unwrap());
+    nsec_rr_60.extend_from_slice(label.as_bytes());
+  }
+  nsec_rr_60.push(0u8);
+  nsec_rr_60.extend_from_slice(&ResourceType::Nsec.to_u16().to_be_bytes());
+  nsec_rr_60.extend_from_slice(&0x8001u16.to_be_bytes());
+  nsec_rr_60.extend_from_slice(&60u32.to_be_bytes());
+  nsec_rr_60.extend_from_slice(&u16::try_from(nsec_rdata.len()).unwrap().to_be_bytes());
+  nsec_rr_60.extend_from_slice(&nsec_rdata);
+
+  let q_nsec = make_q(&inst, ResourceType::Nsec);
+  let q_ptr = make_q(&stype, ResourceType::Ptr);
+  let mut buf = std::vec![0u8; 4096];
+
+  // (a) Both sources ask NSEC and both supply matching TTL=60 (>= 120/2) -> silent.
+  for src in [src_a, src_b] {
+    let (qref, _) = QuestionRef::try_parse(&q_nsec, 0).unwrap();
+    let (rref, _) = Ref::try_parse(&nsec_rr_60, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, src, 0)),
+      now,
+    );
+    svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(src, rref)), now);
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "two distinct sources both supplying fresh matching NSEC hints must suppress the reply"
+  );
+
+  // (b) Both sources ask PTR and both supply fresh copies of every positive
+  // record -> silent.
+  let mut ann_buf = std::vec![0u8; 1500];
+  let (ann_len, _) = respond::write_announce(svc.records(), &mut ann_buf).unwrap();
+  let ann = MessageReader::try_parse(&ann_buf[..ann_len]).unwrap();
+  for src in [src_a, src_b] {
+    let (qref, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, src, 0)),
+      now,
+    );
+    for rr in ann.answers() {
+      svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(src, rr)), now);
+    }
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  assert!(
+    svc.poll_transmit(now, &mut buf).unwrap().is_none(),
+    "two distinct sources both supplying all fresh positive records must suppress the reply"
+  );
+
+  // (c) Partial intersection: both supply PTR/SRV/TXT, only src_a supplies A ->
+  // PTR/SRV/TXT are suppressed while A is emitted for src_b.
+  for src in [src_a, src_b] {
+    let (qref, _) = QuestionRef::try_parse(&q_ptr, 0).unwrap();
+    svc.feed_for_test(
+      ServiceEvent::Question(ServiceQuestion::new(qref, src, 0)),
+      now,
+    );
+    for rr in ann.answers() {
+      if src == src_b && rr.rtype() == ResourceType::A {
+        continue;
+      }
+      svc.feed_for_test(ServiceEvent::KnownAnswer(KnownAnswer::new(src, rr)), now);
+    }
+  }
+  now = now.advance(200);
+  svc.tick_for_test(now).unwrap();
+  let tx = svc
+    .poll_transmit(now, &mut buf)
+    .unwrap()
+    .expect("A record missing from src_b must still be emitted");
+  let msg = MessageReader::try_parse(&buf[..tx.size()]).unwrap();
+  assert!(
+    msg.answers().any(|rr| rr.rtype() == ResourceType::A),
+    "A record needed by src_b must be present"
+  );
+  assert!(
+    !msg.answers().any(|rr| matches!(
+      rr.rtype(),
+      ResourceType::Ptr | ResourceType::Srv | ResourceType::Txt
+    )),
+    "PTR/SRV/TXT known to both sources must be suppressed by per-record intersection"
+  );
+}

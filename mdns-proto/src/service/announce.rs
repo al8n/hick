@@ -319,7 +319,7 @@ where
           // §8.3's unsolicited announcement is §6 multicast by construction.
           .record_emitted(&emitted, delivery.delivered_on(), SendClass::Multicast);
         if emitted.nsec() && delivery.all_delivered() {
-          self.satisfy_pending_nsec_demand();
+          self.satisfy_pending_nsec_demand(now);
         }
         // …and this generation has now claimed the name, which is what the
         // conflict rules key on. Ownership and CLAIM are different questions
@@ -447,7 +447,7 @@ where
             && matches!(class, SendClass::Multicast)
             && delivery.all_delivered()
           {
-            self.satisfy_pending_nsec_demand();
+            self.satisfy_pending_nsec_demand(now);
           }
         }
       }

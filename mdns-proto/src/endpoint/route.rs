@@ -1067,7 +1067,14 @@ where
                   found = Some((
                     pos,
                     key,
-                    ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r)),
+                    ServiceEvent::KnownAnswer(
+                      KnownAnswer::new(self.src, r)
+                        .with_datagram(self.datagram)
+                        .with_continuation(
+                          reader.header().question_count() == 0,
+                          reader.header().flags().is_truncated(),
+                        ),
+                    ),
                   ));
                   break;
                 }
