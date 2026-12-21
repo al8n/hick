@@ -3265,7 +3265,7 @@ where
             return;
           }
           let family = crate::transmit::Family::of(src);
-          let schedule_mcast = if sq.unicast_response() {
+          let schedule_mcast = if sq.question().mdns_class().high_bit() {
             if let Some((_, existing)) = self
               .pending_qu_probe_defenses
               .iter_mut()
