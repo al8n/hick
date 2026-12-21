@@ -1026,6 +1026,95 @@ impl<I: Instant> MulticastFreshness<I> {
     (ready, earliest_floor, latest_floor)
   }
 
+  /// Compute per-RRset RFC 6762 §6 scheduling bounds `(earliest_due,
+  /// latest_floor)` for `need` over the wanted families (`[v4, v6]`).
+  ///
+  /// Each RRset is evaluated independently: for a dual-stack RRset
+  /// (`want == [true, true]`), if both families' 1-second floors fit inside
+  /// `clamp_margin`, that RRset coalesces onto the later floor so one packet
+  /// serves both families; if the slower family's floor exceeds `clamp_margin`,
+  /// that RRset falls back to the earlier family's floor so it rescues before
+  /// cache expiry. Across distinct RRsets in `need`, the earliest per-RRset due
+  /// wins so a newly merged later-floored RRset never delays an earlier one.
+  #[allow(clippy::too_many_arguments)]
+  pub(super) fn per_rrset_due_bounds(
+    &self,
+    records: &ServiceRecords,
+    need: &RescueRecords,
+    want: [bool; 2],
+    sibling_a: [Option<I>; 2],
+    sibling_aaaa: [Option<I>; 2],
+    jittered: I,
+    clamp_margin: I,
+  ) -> (Option<I>, Option<I>) {
+    let [want_v4, want_v6] = want;
+    let mut earliest_due: Option<I> = None;
+    let mut latest_floor: Option<I> = None;
+    let mut eval_rrset = |times: [Option<I>; 2]| {
+      let [t4, t6] = times;
+      let f4 = if want_v4 {
+        t4.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+      } else {
+        None
+      };
+      let f6 = if want_v6 {
+        t6.map(|t| t.checked_add_duration(Duration::from_secs(1)).unwrap_or(t))
+      } else {
+        None
+      };
+      let (due, pace_floor) = match (want_v4, want_v6) {
+        (true, false) => (f4.map_or(jittered, |f| f.max(jittered)), f4),
+        (false, true) => (f6.map_or(jittered, |f| f.max(jittered)), f6),
+        (true, true) => {
+          let max_f = max_instant_pair(f4, f6);
+          let min_f = match (f4, f6) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+          };
+          let due = match max_f {
+            None => jittered,
+            Some(f) if f <= jittered => jittered,
+            Some(f) if f <= clamp_margin => f,
+            Some(_) => min_f.map_or(jittered, |e| e.max(jittered)),
+          };
+          (due, max_f)
+        }
+        (false, false) => return,
+      };
+      earliest_due = Some(match earliest_due {
+        Some(prev) if prev <= due => prev,
+        _ => due,
+      });
+      max_instant_opt(&mut latest_floor, pace_floor);
+    };
+    if need.ptr {
+      eval_rrset(self.ptr);
+    }
+    if need.srv {
+      eval_rrset(self.srv);
+    }
+    if need.txt {
+      eval_rrset(self.txt);
+    }
+    if need.nsec {
+      eval_rrset(self.nsec);
+    }
+    for sub in &need.subtypes {
+      eval_rrset(self.latest_subtype(sub));
+    }
+    if need.a && !records.a_addrs_slice().is_empty() {
+      let mut pair = self.latest_a_rrset(records.a_addrs_slice());
+      merge_family_times(&mut pair, sibling_a);
+      eval_rrset(pair);
+    }
+    if need.aaaa && !records.aaaa_addrs_slice().is_empty() {
+      let mut pair = self.latest_aaaa_rrset(records.aaaa_addrs_slice());
+      merge_family_times(&mut pair, sibling_aaaa);
+      eval_rrset(pair);
+    }
+    (earliest_due, latest_floor)
+  }
+
   /// Evaluate a queued ordinary response's `emitted` records on `family` at
   /// `now` against RFC 6762 §6's 1-second floor:
   /// - Any RRset already multicast on `family` within the last second AND at or

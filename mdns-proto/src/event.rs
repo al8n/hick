@@ -20,6 +20,7 @@ pub struct ServiceQuestion<'a> {
   src: SocketAddr,
   query_id: u16,
   truncated: bool,
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   probe_defense: bool,
 }
 impl<'a> ServiceQuestion<'a> {

@@ -2292,23 +2292,42 @@ where
       .unwrap_or(now);
 
     // Evaluate per-RRset and per-family §6 eligibility for the newly added
-    // obligations first, then combine with any existing earlier deadline so a
+    // obligations first (coalescing dual-stack floors that fit inside
+    // `clamp_margin` for a single RRset while keeping distinct RRsets
+    // independent), then combine with any existing earlier deadline so a
     // later-floored newly merged RRset NEVER postpones an already-eligible
     // earlier rescue past cache expiry.
-    let new_bundle = PendingRescue {
-      any_family: any_need,
-      per_family: [pf_v4, pf_v6],
-      bucket_cursor: 0,
-      due: jittered,
-      until: clamp_margin,
+    let mut new_due_opt: Option<I> = None;
+    let mut new_latest_floor: Option<I> = None;
+    let fold_min = |slot: &mut Option<I>, cand: Option<I>| {
+      if let Some(c) = cand {
+        *slot = Some(match *slot {
+          Some(prev) if prev <= c => prev,
+          _ => c,
+        });
+      }
     };
-    let (new_ready_at_jittered, new_earliest_floor, new_latest_floor) =
-      self.rescue_schedule_bounds(&new_bundle, jittered);
-    let new_due = if new_ready_at_jittered {
-      jittered
-    } else {
-      new_earliest_floor.map_or(jittered, |f| f.max(jittered))
-    };
+    for (need, want) in [
+      (&pf_v4, [true, false]),
+      (&pf_v6, [false, true]),
+      (&any_need, [true, true]),
+    ] {
+      if need.is_empty() {
+        continue;
+      }
+      let (d, lf) = self.mcast_spacing.per_rrset_due_bounds(
+        &self.records,
+        need,
+        want,
+        self.sibling_host_a_spaced,
+        self.sibling_host_aaaa_spaced,
+        jittered,
+        clamp_margin,
+      );
+      fold_min(&mut new_due_opt, d);
+      withdraw::max_instant_opt(&mut new_latest_floor, lf);
+    }
+    let new_due = new_due_opt.unwrap_or(jittered);
 
     let merged_probe = PendingRescue {
       any_family,

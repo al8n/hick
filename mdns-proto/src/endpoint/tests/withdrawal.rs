@@ -9400,70 +9400,37 @@ fn later_goodbye_preserves_earlier_rescue_deadline_per_rrset_and_family() {
       FamilyAttempt::NoSocket,
     );
 
-    // Merged deadline MUST stay <= 900 ms (NEVER pushed to `t_kas + 1000 ms`!).
+    // Merged deadline MUST stay == 900 ms (NEVER pushed to `t_kas + 1000 ms`!).
     let due_after_merge = e.poll_service_timeout(h_live).unwrap();
-    assert!(
-      due_after_merge <= t900,
+    assert_eq!(
+      due_after_merge, t900,
       "both_families={both_families_reassert_aaaa}: merging AAAA with >1000 ms floor \
-       must not postpone A rescue past 900 ms"
+       must preserve A's 900 ms rescue deadline"
     );
 
-    if !both_families_reassert_aaaa {
-      // Variant A: IPv4 never sent AAAA -> AAAA rescues early on IPv4 ONLY
-      // while leaving A scheduled at 900 ms!
-      assert!(due_after_merge < t900);
-      let tx_aaaa = e
-        .poll_service_transmit(h_live, due_after_merge, &mut buf)
-        .unwrap()
-        .expect("AAAA must rescue early on eligible IPv4");
-      assert_eq!(tx_aaaa.target_families(), [true, false]);
-      let r_aaaa = MessageReader::try_parse(&buf[..tx_aaaa.size()]).unwrap();
-      assert!(r_aaaa.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
-      assert!(r_aaaa.answers().all(|rr| rr.rtype() != ResourceType::A));
+    // t = 500 ms: W1 & W2 retries arrive -> must STILL keep `due == 900 ms`!
+    let t500 = t0
+      .checked_add_duration(core::time::Duration::from_millis(500))
+      .unwrap();
+    while let Some(tx_retry) = e.poll_withdrawal_transmit(t500, &mut buf) {
       let _ = peer
         .handle(
-          due_after_merge,
-          Received::new(peer_src_v4, &buf[..tx_aaaa.size()], Provenance::NotFromUs),
+          t500,
+          Received::new(peer_src_v4, &buf[..tx_retry.len()], Provenance::NotFromUs),
         )
         .unwrap();
-      let _ = e.note_service_transmit_outcome(
-        h_live,
-        due_after_merge,
-        FamilyAttempt::Accepted { at: due_after_merge },
-        FamilyAttempt::GateShut,
+      e.note_withdrawal_result(
+        tx_retry.token(),
+        t500,
+        FamilyAttempt::Accepted { at: t500 },
+        FamilyAttempt::NoSocket,
       );
-      assert_eq!(
-        e.poll_service_timeout(h_live),
-        Some(t900),
-        "remaining A rescue must still fire at 900 ms"
-      );
-
-      // t = 500 ms: W1 & W2 retries arrive -> must STILL keep `due == 900 ms`!
-      let t500 = t0
-        .checked_add_duration(core::time::Duration::from_millis(500))
-        .unwrap();
-      while let Some(tx_retry) = e.poll_withdrawal_transmit(t500, &mut buf) {
-        let _ = peer
-          .handle(
-            t500,
-            Received::new(peer_src_v4, &buf[..tx_retry.len()], Provenance::NotFromUs),
-          )
-          .unwrap();
-        e.note_withdrawal_result(
-          tx_retry.token(),
-          t500,
-          FamilyAttempt::Accepted { at: t500 },
-          FamilyAttempt::NoSocket,
-        );
-      }
-      assert_eq!(
-        e.poll_service_timeout(h_live),
-        Some(t900),
-        "500 ms retry goodbye must not push A rescue past 900 ms"
-      );
-    } else {
-      assert_eq!(due_after_merge, t900);
     }
+    assert_eq!(
+      e.poll_service_timeout(h_live),
+      Some(t900),
+      "500 ms retry goodbye must not push A rescue past 900 ms"
+    );
 
     // At 900 ms (BEFORE peer cache expires A at 1000 ms!), A MUST rescue!
     let tx_a = e
@@ -9472,50 +9439,70 @@ fn later_goodbye_preserves_earlier_rescue_deadline_per_rrset_and_family() {
       .expect("A rescue must emit at 900 ms before 1000 ms peer cache expiry");
     let r_a = MessageReader::try_parse(&buf[..tx_a.size()]).unwrap();
     assert!(r_a.answers().any(|rr| rr.rtype() == ResourceType::A));
-    assert!(
-      r_a.answers().all(|rr| rr.rtype() != ResourceType::Aaaa),
-      "blocked AAAA (floor > 1000 ms) must be omitted from the 900 ms A rescue"
-    );
-    let _ = peer
-      .handle(
+    if !both_families_reassert_aaaa {
+      // Variant A: IPv4 never sent AAAA while IPv6 is still inside 1 s for
+      // AAAA -> IPv4 alone rescues BOTH A and AAAA in one packet at 900 ms
+      // while withholding IPv6 (`[true, false]`).
+      assert_eq!(tx_a.target_families(), [true, false]);
+      assert!(r_a.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
+      let _ = peer
+        .handle(
+          t900,
+          Received::new(peer_src_v4, &buf[..tx_a.size()], Provenance::NotFromUs),
+        )
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        h_live,
         t900,
-        Received::new(peer_src_v4, &buf[..tx_a.size()], Provenance::NotFromUs),
-      )
-      .unwrap();
-    let _ = e.note_service_transmit_outcome(
-      h_live,
-      t900,
-      FamilyAttempt::Accepted { at: t900 },
-      FamilyAttempt::Accepted { at: t900 },
-    );
+        FamilyAttempt::Accepted { at: t900 },
+        FamilyAttempt::GateShut,
+      );
+      assert!(!e.service(h_live).unwrap().has_pending_rescue());
+    } else {
+      // Variant B: AAAA is blocked on BOTH families until `t_kas + 1000 ms` ->
+      // at 900 ms emit A alone on `[true, true]` (omitting blocked AAAA), then
+      // emit AAAA independently once its 1-second floor expires!
+      assert_eq!(tx_a.target_families(), [true, true]);
+      assert!(
+        r_a.answers().all(|rr| rr.rtype() != ResourceType::Aaaa),
+        "blocked AAAA (floor > 1000 ms) must be omitted from the 900 ms A rescue"
+      );
+      let _ = peer
+        .handle(
+          t900,
+          Received::new(peer_src_v4, &buf[..tx_a.size()], Provenance::NotFromUs),
+        )
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        h_live,
+        t900,
+        FamilyAttempt::Accepted { at: t900 },
+        FamilyAttempt::Accepted { at: t900 },
+      );
 
-    // At `t_kas + 1000 ms`, the remaining AAAA rescues cleanly!
-    let t_aaaa_floor = t_kas
-      .checked_add_duration(core::time::Duration::from_secs(1))
-      .unwrap();
-    assert_eq!(e.poll_service_timeout(h_live), Some(t_aaaa_floor));
-    let tx_aaaa2 = e
-      .poll_service_transmit(h_live, t_aaaa_floor, &mut buf)
-      .unwrap()
-      .expect("AAAA must emit once its 1-second floor expires");
-    let r_aaaa2 = MessageReader::try_parse(&buf[..tx_aaaa2.size()]).unwrap();
-    assert!(r_aaaa2.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
-    let _ = peer
-      .handle(
+      let t_aaaa_floor = t_kas
+        .checked_add_duration(core::time::Duration::from_secs(1))
+        .unwrap();
+      assert_eq!(e.poll_service_timeout(h_live), Some(t_aaaa_floor));
+      let tx_aaaa2 = e
+        .poll_service_transmit(h_live, t_aaaa_floor, &mut buf)
+        .unwrap()
+        .expect("AAAA must emit once its 1-second floor expires");
+      let r_aaaa2 = MessageReader::try_parse(&buf[..tx_aaaa2.size()]).unwrap();
+      assert!(r_aaaa2.answers().any(|rr| rr.rtype() == ResourceType::Aaaa));
+      let _ = peer
+        .handle(
+          t_aaaa_floor,
+          Received::new(peer_src_v6, &buf[..tx_aaaa2.size()], Provenance::NotFromUs),
+        )
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        h_live,
         t_aaaa_floor,
-        Received::new(peer_src_v6, &buf[..tx_aaaa2.size()], Provenance::NotFromUs),
-      )
-      .unwrap();
-    let _ = e.note_service_transmit_outcome(
-      h_live,
-      t_aaaa_floor,
-      if tx_aaaa2.target_families()[0] {
-        FamilyAttempt::Accepted { at: t_aaaa_floor }
-      } else {
-        FamilyAttempt::GateShut
-      },
-      FamilyAttempt::Accepted { at: t_aaaa_floor },
-    );
+        FamilyAttempt::Accepted { at: t_aaaa_floor },
+        FamilyAttempt::Accepted { at: t_aaaa_floor },
+      );
+    }
 
     // Both A and AAAA survive past t0 + 1500 ms in the dual-stack peer cache!
     let after = t0
@@ -9854,6 +9841,7 @@ fn newly_registered_sibling_inherits_shared_host_rescue_spacing_even_after_retir
     FamilyAttempt::Accepted { at: floor_a },
     FamilyAttempt::Accepted { at: floor_a },
   );
+  assert!(e.force_remove_service(hw1, floor_a));
 
   // Part B: AAAA rescue handoff on retire + inheritance after predecessor is
   // force-removed.
