@@ -420,6 +420,7 @@ fn is_valid_service_type_enforces_rfc6763_structure() {
     "_device-info._tcp.sub.example.org.",
     "_a1._tcp.local.",
     "_1a._udp.local.",
+    "_abcdefghijklmno._tcp.local.",
   ] {
     let n = Name::try_from_str(valid).unwrap();
     assert!(
@@ -447,6 +448,7 @@ fn is_valid_service_type_enforces_rfc6763_structure() {
     "_123._tcp.local.",
     "_foo_bar._tcp.local.",
     "_café._tcp.local.",
+    "_abcdefghijklmnop._tcp.local.",
   ] {
     let n = Name::try_from_str(invalid).unwrap();
     assert!(

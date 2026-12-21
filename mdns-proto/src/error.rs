@@ -151,11 +151,11 @@ cfg_heap! {
     )]
     ServiceTypeIsRoot(Name),
 
-    /// `service_type` is non-root but does not follow RFC 6763 §4.1.2
+    /// `service_type` is non-root but does not follow RFC 6763 §4.1.2 / §7.2
     /// `<Service>.<Domain>` structure (`_<app>._tcp.<domain>` or
-    /// `_<app>._udp.<domain>` with a valid underscore-prefixed ASCII service
-    /// label and at least one `<Domain>` label). Carries the rejected service
-    /// type.
+    /// `_<app>._udp.<domain>` with a 1-to-15-character underscore-prefixed
+    /// ASCII service label and at least one `<Domain>` label). Carries the
+    /// rejected service type.
     ///
     /// Checked after [`Self::ServiceTypeIsRoot`] and before
     /// [`Self::ServiceTypeNotParent`].

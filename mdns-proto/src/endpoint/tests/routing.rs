@@ -1835,6 +1835,10 @@ fn registration_rejects_structurally_invalid_service_types() {
     ("_-ipp._tcp.local.", "x._-ipp._tcp.local."),
     ("_ipp--v2._tcp.local.", "x._ipp--v2._tcp.local."),
     (
+      "_abcdefghijklmnop._tcp.local.",
+      "x._abcdefghijklmnop._tcp.local.",
+    ),
+    (
       "_printer._sub._ipp._tcp.local.",
       "x._printer._sub._ipp._tcp.local.",
     ),
@@ -1853,13 +1857,22 @@ fn registration_rejects_structurally_invalid_service_types() {
     );
   }
 
-  // Non-local unicast DNS-SD domains remain valid under RFC 6763 §4.1.3.
+  // Non-local unicast DNS-SD domains and 15-character service names remain valid
+  // under RFC 6763 §4.1.3 and §7.2.
   let mut e = build_endpoint();
   e.try_register_service(
     spec_with_names("_http._udp.example.com.", "web._http._udp.example.com."),
     now,
   )
   .expect("unicast DNS-SD domain must be accepted");
+  e.try_register_service(
+    spec_with_names(
+      "_abcdefghijklmno._tcp.local.",
+      "x._abcdefghijklmno._tcp.local.",
+    ),
+    now,
+  )
+  .expect("15-character RFC 6763 §7.2 service name must be accepted");
 }
 
 

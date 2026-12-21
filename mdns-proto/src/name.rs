@@ -233,15 +233,12 @@ impl Name {
     }
   }
 
-  /// Returns `true` if `self` is a structurally valid RFC 6763 §4.1.2
+  /// Returns `true` if `self` is a structurally valid RFC 6763 §4.1.2 / §7.2
   /// `<Service>.<Domain>` service type: `_<app>._tcp.<domain>` or
   /// `_<app>._udp.<domain>`, with a non-empty `<Domain>` suffix (at least one
-  /// label) and an underscore-prefixed ASCII service label (`[A-Za-z0-9-]`, at
-  /// least one ASCII letter, no leading, trailing, or consecutive hyphens).
-  ///
-  /// The DNS 63-octet per-label cap is enforced by [`Name`] itself; IANA's
-  /// 15-octet public registration limit (RFC 6335 §5.1) is intentionally not
-  /// enforced so private and test service types remain valid.
+  /// label) and an underscore-prefixed ASCII service label (`[A-Za-z0-9-]`, 1
+  /// to 15 characters excluding the leading underscore, at least one ASCII
+  /// letter, no leading, trailing, or consecutive hyphens).
   pub(crate) fn is_valid_service_type(&self) -> bool {
     let trimmed = match self.as_str().strip_suffix('.') {
       Some(rest) => rest,
@@ -267,7 +264,12 @@ impl Name {
     let Some(rest) = app.strip_prefix('_') else {
       return false;
     };
-    if rest.is_empty() || rest.starts_with('-') || rest.ends_with('-') || rest.contains("--") {
+    if rest.is_empty()
+      || rest.len() > 15
+      || rest.starts_with('-')
+      || rest.ends_with('-')
+      || rest.contains("--")
+    {
       return false;
     }
     let mut has_letter = false;
