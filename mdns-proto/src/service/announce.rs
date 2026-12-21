@@ -145,10 +145,7 @@ where
     now: I,
     v4: FamilyAttempt<I>,
     v6: FamilyAttempt<I>,
-  ) -> (
-    TransmitConfirm,
-    Option<(respond::EmittedRecords, [Option<I>; 2])>,
-  ) {
+  ) -> (TransmitConfirm, Option<ConfirmedMulticast<I>>) {
     let kind = match self.awaiting_confirm.take() {
       Some(k) => k,
       None => return (TransmitConfirm::NOTHING, None),
@@ -188,7 +185,13 @@ where
       sustained && FamilyAttempt::undeliverable(v4, v6),
     );
     let mcast_emitted = self.settle_confirm(now, kind, delivery);
-    (confirm, mcast_emitted.map(|e| (e, accepted_at)))
+    (
+      confirm,
+      mcast_emitted.map(|emitted| ConfirmedMulticast {
+        emitted,
+        accepted_at,
+      }),
+    )
   }
 
   /// Test-only: confirm from a projected delivery SHAPE, discarding the verdict.
@@ -419,6 +422,7 @@ where
         return Some(emitted);
       }
       AwaitingConfirm::Response(emitted, _kas_suppressed_count, class) => {
+        let was_rescue = core::mem::take(&mut self.rescue_in_flight);
         #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
         let kas_suppressed_count = _kas_suppressed_count;
         // a DELIVERED response (multicast question reply or §6.7
@@ -469,7 +473,27 @@ where
           // unadjudicated — a §8.2 loss silently not taken.
           self.generation_advertised |= emitted.claims_instance_name();
           if matches!(class, SendClass::Multicast) {
+            if was_rescue && self.response_deadline.is_none() {
+              self.rescue_until = None;
+            }
             return Some(emitted);
+          }
+        } else if matches!(class, SendClass::Multicast)
+          && was_rescue
+          && let Some(until) = self.rescue_until
+        {
+          // Transient all-miss on a §10.1 goodbye rescue: retry within the
+          // remaining 1-second rescue window rather than dropping the rescue.
+          if now < until {
+            let retry_at = now
+              .checked_add_duration(core::time::Duration::from_millis(100))
+              .map_or(until, |t| t.min(until));
+            self.response_deadline = Some(match self.response_deadline {
+              Some(existing) if existing <= retry_at => existing,
+              _ => retry_at,
+            });
+          } else {
+            self.rescue_until = None;
           }
         }
       }
@@ -652,6 +676,7 @@ where
   /// SAME-name capture needs updating when a rename follows it, since the name it
   /// referred to has just been left behind.
   pub(super) fn stale_live_commit_token(&mut self, renamed_from: Option<ServiceRecords>) {
+    self.rescue_in_flight = false;
     let (fact, emitted) = match self.awaiting_confirm.take() {
       None => return,
       Some(AwaitingConfirm::Probe) => (StaleWireFact::Probe, None),

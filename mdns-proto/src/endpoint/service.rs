@@ -1301,9 +1301,14 @@ where
       // both announcements and multicast query responses), honoring RFC 6762
       // §10.2's 1-second cache-flush grace period for changed identities.
       let reclaim_work = if !withdrawals.is_empty() {
-        mcast_emitted.map(|(emitted, accepted_at)| {
+        mcast_emitted.map(|mcast| {
           let svc_handle = route.proto.has_fully_announced().handle();
-          (svc_handle, route.name().clone(), emitted, accepted_at)
+          (
+            svc_handle,
+            route.name().clone(),
+            mcast.emitted,
+            mcast.accepted_at,
+          )
         })
       } else {
         None

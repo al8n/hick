@@ -424,6 +424,13 @@ cfg_heap! {
 }
 
 cfg_heap! {
+  /// Multicast records confirmed by one [`Service::note_transmit_outcome`]
+  /// call together with each family's acceptance timestamp (`[v4, v6]`).
+  pub(crate) struct ConfirmedMulticast<I> {
+    pub(crate) emitted: respond::EmittedRecords,
+    pub(crate) accepted_at: [Option<I>; 2],
+  }
+
   /// Unforgeable proof of [`Service::has_fully_announced`] — the reclaim-cancel
   /// gate of
   /// [`Endpoint::note_service_transmit_outcome`](crate::Endpoint::note_service_transmit_outcome).
@@ -542,6 +549,15 @@ cfg_heap! {
   /// `handle_timeout`. `response_deadline.is_some()` replaces the old
   /// `response_pending` + `response_deadline_active` flags.
   response_deadline: Option<I>,
+  /// Deadline (`now + 900 ms`) bounding RFC 6762 §10.1 goodbye-rescue retries
+  /// when another route on this endpoint transmitted a TTL=0 goodbye on the
+  /// opposite transport family for a record this live service advertises.
+  /// While `Some`, the next multicast response bypasses §7.1 known-answer
+  /// suppression and retries on transient `NoneDelivered` until `rescue_until`.
+  rescue_until: Option<I>,
+  /// Whether the currently stamped `AwaitingConfirm::Response` is an active
+  /// RFC 6762 §10.1 goodbye-rescue multicast response.
+  rescue_in_flight: bool,
   probe_count: u8,
   announce_count: u8,
   rename_attempt: u32,
@@ -924,6 +940,8 @@ where
       stats: None,
       lifecycle_deadline,
       response_deadline: None,
+      rescue_until: None,
+      rescue_in_flight: false,
       probe_count: 0,
       announce_count: 0,
       rename_attempt: 0,
@@ -1197,6 +1215,50 @@ where
       .iter()
       .copied()
       .zip(self.goodbye.all.aaaa_on.iter().copied())
+  }
+
+  /// Records confirmed-emitted on multicast for `family` under the current
+  /// instance name.
+  #[inline]
+  pub(crate) fn multicast_emitted_on(
+    &self,
+    family: crate::transmit::Family,
+  ) -> respond::EmittedRecords {
+    self.goodbye.multicast.project(family)
+  }
+
+  /// Schedule an unfiltered multicast rescue reassertion within RFC 6762
+  /// §10.1's 1-second goodbye rescue window when another route on this endpoint
+  /// sends a TTL=0 goodbye on one transport family for a record this live
+  /// service actively advertises on the other transport family.
+  ///
+  /// A dual-stack peer sharing one cache across IPv4 and IPv6 clamps
+  /// exact-matching entries to 1 second on TTL=0 regardless of transport;
+  /// reasserting within 20–120 ms refreshes shared-cache peers before expiry
+  /// and synchronizes the other transport when it is reachable.
+  pub(crate) fn schedule_goodbye_rescue(&mut self, now: I) {
+    if !matches!(
+      self.state,
+      ServiceState::Announcing(_) | ServiceState::Established
+    ) {
+      return;
+    }
+    use rand_core::Rng as _;
+    let jitter_ms = 20u32.saturating_add(self.rng.next_u32() % 101); // [20, 120]
+    let deadline = now
+      .checked_add_duration(core::time::Duration::from_millis(u64::from(jitter_ms)))
+      .unwrap_or(now);
+    let until = now
+      .checked_add_duration(core::time::Duration::from_millis(900))
+      .unwrap_or(now);
+    self.rescue_until = Some(match self.rescue_until {
+      Some(existing) if existing >= until => existing,
+      _ => until,
+    });
+    self.response_deadline = Some(match self.response_deadline {
+      Some(existing) if existing <= deadline => existing,
+      _ => deadline,
+    });
   }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
@@ -1489,6 +1551,8 @@ where
     self.meta_response_deadline = None;
     self.meta_questioner_srcs.clear();
     self.meta_known_answered = None;
+    self.rescue_until = None;
+    self.rescue_in_flight = false;
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -3034,6 +3098,7 @@ where
           // goodbye ownership — but still counts responses_tx on delivery.
           // Legacy replies are not KAS-filtered, so the partial-suppression
           // count is always 0.
+          self.rescue_in_flight = false;
           self.awaiting_confirm = match emitted {
             // §6.7 LEGACY UNICAST: one resolver's ephemeral port, never the
             // group — so these bytes can produce no multicast echo, and the
@@ -3180,7 +3245,10 @@ where
         // The cost is sending a few extra records the single hinter
         // already had; the gain is closing the cross-source DoS
         // path where peer B's hint suppresses peer A's answer.
-        let single_questioner = self.questioner_srcs.len() <= 1;
+        // Bypass §7.1 known-answer suppression when an RFC 6762 §10.1 goodbye
+        // rescue is active so no stale peer hint can withhold the reassertion.
+        let is_rescue = self.rescue_until.is_some();
+        let single_questioner = !is_rescue && self.questioner_srcs.len() <= 1;
         let hints = self.kas_hints;
         let (encoded, emitted) =
           respond::write_announce_filtered(&self.records, buf, |rtype, rdata| {
@@ -3253,6 +3321,7 @@ where
     // commit token the driver resolves via `note_transmit_outcome` — the SOLE
     // place probe/announce progression AND goodbye-ownership latching happen,
     // and only on a confirmed send.
+    self.rescue_in_flight = false;
     self.awaiting_confirm = match kind {
       Some(PendingTransmitKind::Probe) => Some(AwaitingConfirm::Probe),
       Some(PendingTransmitKind::Announcement) => {
@@ -3305,6 +3374,7 @@ where
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let partial_suppressed = 0u64;
         // Latch goodbye ownership only for the concrete records actually emitted.
+        self.rescue_in_flight = self.rescue_until.is_some();
         Some(AwaitingConfirm::Response(
           resp_emitted,
           partial_suppressed,

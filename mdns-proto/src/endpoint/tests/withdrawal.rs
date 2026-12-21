@@ -5815,3 +5815,323 @@ fn multicast_query_response_on_missed_family_protects_live_records_from_detached
   );
 }
 
+/// Regression: when a withdrawing service sends a TTL=0 host-address goodbye on
+/// IPv6 while a live same-host sibling actively advertises that identical
+/// address on IPv4 (IPv6 excused), confirming the IPv6 goodbye must schedule an
+/// RFC 6762 §10.1 rescue response on the sibling within 20–120 ms so a
+/// dual-stack shared-cache peer rescues the live address before the 1-second
+/// expiry (including retrying on transient all-miss inside the rescue window).
+#[test]
+fn cross_family_sibling_goodbye_schedules_rescue_preserving_dual_stack_peer_cache() {
+  use crate::{
+    service::{EmittedRecords, WithdrawalSnapshot},
+    transmit::FamilyAttempt,
+    wire::ResourceClass,
+  };
+
+  let mut e = build_endpoint();
+  let mut peer = build_endpoint();
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("dualstack.local.").unwrap();
+  let ip = Ipv4Addr::new(10, 0, 0, 9);
+
+  let mut recs_a = ServiceRecords::new(
+    stype.clone(),
+    Name::try_from_str("SvcA._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    631,
+    120,
+  );
+  recs_a.add_a(ip);
+  let ha = e
+    .try_register_service(ServiceSpec::new(recs_a.clone()), now)
+    .unwrap();
+
+  let mut recs_b = ServiceRecords::new(
+    stype,
+    Name::try_from_str("SvcB._ipp._tcp.local.").unwrap(),
+    host.clone(),
+    632,
+    120,
+  );
+  recs_b.add_a(ip);
+  let hb = e.try_register_service(ServiceSpec::new(recs_b), now).unwrap();
+
+  // Drive sibling B to Established with IPv4-only delivery (IPv6 excused),
+  // feeding its IPv4 announcement into the dual-stack peer's shared cache.
+  let mut buf = std::vec![0u8; 4096];
+  for _ in 0..80 {
+    if matches!(svc_state(&e, hb), crate::ServiceState::Established) {
+      break;
+    }
+    now = e.poll_service_timeout(hb).unwrap_or(now).max(now);
+    e.handle_service_timeout(hb, now).unwrap();
+    while let Ok(Some(tx)) = e.poll_service_transmit(hb, now, &mut buf) {
+      let bytes = &buf[..tx.size()];
+      let _ = peer
+        .handle(now, Received::new(peer_src_v4, bytes, Provenance::NotFromUs))
+        .unwrap();
+      let _ = e.note_service_transmit_outcome(
+        hb,
+        now,
+        FamilyAttempt::Accepted { at: now },
+        FamilyAttempt::WouldBlock,
+      );
+    }
+  }
+  assert!(matches!(svc_state(&e, hb), crate::ServiceState::Established));
+  assert!(
+    peer.cache.contains(&host, ResourceType::A, ResourceClass::In),
+    "precondition: dual-stack peer holds B's live host A record"
+  );
+  let long_refresh = e.poll_service_timeout(hb).unwrap();
+  assert!(
+    long_refresh
+      .checked_duration_since(now)
+      .is_some_and(|d| d > core::time::Duration::from_secs(10)),
+    "precondition: Established B's periodic re-announce is far beyond 1 s"
+  );
+
+  // Service A advertised `ip` on both families and now withdraws.
+  let a_both = EmittedRecords::new(
+    true,
+    true,
+    true,
+    std::vec![ip],
+    std::vec::Vec::new(),
+    false,
+    true,
+  );
+  e.begin_withdrawal(
+    ha,
+    WithdrawalSnapshot::announced(recs_a, [a_both.clone(), a_both]),
+    now,
+  );
+
+  // Poll A's v4 goodbye (retains `ip` because B confirmed on v4), then A's v6
+  // goodbye (retracts `ip` with TTL=0 on v6 because B never confirmed on v6).
+  let tx_v4 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(tx_v4.debt().v4_owed() && !tx_v4.debt().v6_owed());
+  e.note_withdrawal_result(
+    tx_v4.token(),
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::NoSocket,
+  );
+
+  let tx_v6 = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(!tx_v6.debt().v4_owed() && tx_v6.debt().v6_owed());
+  let v6_bytes = &buf[..tx_v6.len()];
+  let r_v6 = MessageReader::try_parse(v6_bytes).unwrap();
+  assert!(
+    r_v6
+      .answers()
+      .any(|rr| rr.rtype() == ResourceType::A && rr.ttl() == 0),
+    "precondition: A sent TTL=0 A on IPv6"
+  );
+  // Dual-stack peer receives A's IPv6 goodbye -> clamps shared `host A` to 1 s.
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v6, v6_bytes, Provenance::NotFromUs),
+    )
+    .unwrap();
+  // Confirm A's IPv6 goodbye -> B must schedule a rescue within 120 ms!
+  e.note_withdrawal_result(
+    tx_v6.token(),
+    now,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: now },
+  );
+  let rescue_due = e
+    .poll_service_timeout(hb)
+    .expect("live sibling B must schedule a goodbye rescue");
+  assert!(
+    rescue_due
+      .checked_duration_since(now)
+      .is_some_and(|d| d <= core::time::Duration::from_millis(120)),
+    "rescue deadline must fall well inside §10.1's 1-second clamp"
+  );
+
+  // Transient all-miss on B's first rescue attempt must re-arm inside the 900 ms window.
+  now = rescue_due;
+  e.handle_service_timeout(hb, now).unwrap();
+  assert!(e.poll_service_transmit(hb, now, &mut buf).unwrap().is_some());
+  let _ = e.note_service_transmit_outcome(
+    hb,
+    now,
+    FamilyAttempt::WouldBlock,
+    FamilyAttempt::WouldBlock,
+  );
+  let retry_due = e
+    .poll_service_timeout(hb)
+    .expect("transient miss on rescue must retry inside the rescue window");
+  assert!(
+    retry_due
+      .checked_duration_since(now)
+      .is_some_and(|d| d <= core::time::Duration::from_millis(100)),
+    "rescue retry must land well before the 1-second expiry"
+  );
+
+  // Second attempt succeeds on IPv4 ONLY: feed into dual-stack peer -> rescues
+  // `host A` back to full TTL so it survives past the 1-second clamp!
+  now = retry_due;
+  e.handle_service_timeout(hb, now).unwrap();
+  let tx_rescue = e
+    .poll_service_transmit(hb, now, &mut buf)
+    .unwrap()
+    .expect("rescue retry must emit unfiltered response");
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &buf[..tx_rescue.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  let _ = e.note_service_transmit_outcome(
+    hb,
+    now,
+    FamilyAttempt::Accepted { at: now },
+    FamilyAttempt::WouldBlock,
+  );
+
+  let after_clamp = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  peer.cache.sweep_expired(after_clamp);
+  assert!(
+    peer.cache.contains(&host, ResourceType::A, ResourceClass::In),
+    "sibling B's IPv4 rescue must keep host A alive in a dual-stack shared cache"
+  );
+}
+
+/// Regression: when a detached predecessor goodbye transmits TTL=0 on IPv6 for
+/// identical records that a live same-name replacement has already confirmed on
+/// IPv4, confirming the IPv6 goodbye must schedule an immediate §10.1 rescue on
+/// the replacement so dual-stack shared-cache peers keep the live replacement.
+#[test]
+fn cross_family_detached_goodbye_schedules_rescue_for_partial_replacement() {
+  use crate::{
+    service::{EmittedRecords, RenameGoodbyeHandoff},
+    transmit::FamilyAttempt,
+    wire::ResourceClass,
+  };
+
+  let mut e = {
+    use rand::SeedableRng;
+    TestEndp::try_new(
+      EndpointConfig::new().with_probe_unique_names(false),
+      rand::rngs::StdRng::from_seed([99u8; 32]),
+    )
+  };
+  let mut peer = build_endpoint();
+  let mut now = StdInstant::now();
+  let peer_src_v4: core::net::SocketAddr = "192.168.1.50:5353".parse().unwrap();
+  let peer_src_v6: core::net::SocketAddr = "[fe80::50]:5353".parse().unwrap();
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let inst = Name::try_from_str("RescueRepl._ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("rr.local.").unwrap();
+  let mut recs = ServiceRecords::new(stype, inst.clone(), host, 631, 120);
+  recs.add_a(Ipv4Addr::new(192, 168, 1, 92));
+
+  e.enqueue_rename_withdrawal(
+    RenameGoodbyeHandoff::announced(
+      recs.clone(),
+      on_both(
+        EmittedRecords::new(
+          true,
+          true,
+          true,
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+          false,
+          true,
+        ),
+        std::vec::Vec::new(),
+        std::vec::Vec::new(),
+      ),
+    ),
+    now,
+    false,
+  );
+  let repl = e.try_register_service(ServiceSpec::new(recs), now).unwrap();
+
+  // Replacement announces on IPv4 ONLY: cancels detached IPv4 debt while IPv6
+  // stays owed; dual-stack peer caches the replacement from IPv4.
+  let mut buf = std::vec![0u8; 4096];
+  e.handle_service_timeout(repl, now).unwrap();
+  let tx_ann = e
+    .poll_service_transmit(repl, now, &mut buf)
+    .unwrap()
+    .expect("no-probe replacement announces at t0");
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &buf[..tx_ann.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_service_delivery(repl, now, TransmitDelivery::V4_ONLY);
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    Some([0, super::super::WITHDRAWAL_SENDS])
+  );
+
+  // Detached predecessor sends TTL=0 on IPv6 -> dual-stack peer clamps `inst`
+  // to 1 s; confirming the IPv6 goodbye schedules a 20–120 ms rescue on `repl`.
+  let tx_gb = e.poll_withdrawal_transmit(now, &mut buf).unwrap();
+  assert!(!tx_gb.debt().v4_owed() && tx_gb.debt().v6_owed());
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v6, &buf[..tx_gb.len()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_withdrawal_result(
+    tx_gb.token(),
+    now,
+    FamilyAttempt::NoSocket,
+    FamilyAttempt::Accepted { at: now },
+  );
+
+  let rescue_due = e
+    .poll_service_timeout(repl)
+    .expect("replacement must schedule rescue after cross-family detached goodbye");
+  assert!(
+    rescue_due
+      .checked_duration_since(now)
+      .is_some_and(|d| d <= core::time::Duration::from_millis(120)),
+    "rescue deadline must fire inside §10.1's 1-second clamp"
+  );
+
+  // Replacement sends rescue response (delivering on both IPv4 & IPv6):
+  // dual-stack peer rescues all live records AND detached IPv6 debt cancels.
+  now = rescue_due;
+  e.handle_service_timeout(repl, now).unwrap();
+  let tx_rescue = e
+    .poll_service_transmit(repl, now, &mut buf)
+    .unwrap()
+    .expect("replacement must emit rescue response");
+  let _ = peer
+    .handle(
+      now,
+      Received::new(peer_src_v4, &buf[..tx_rescue.size()], Provenance::NotFromUs),
+    )
+    .unwrap();
+  e.note_service_delivery(repl, now, TransmitDelivery::ALL);
+
+  assert_eq!(
+    e.detached_withdrawal_owed_for(&inst),
+    None,
+    "dual-stack rescue also cancels remaining detached IPv6 goodbye debt"
+  );
+  let after_clamp = now
+    .checked_add_duration(core::time::Duration::from_secs(2))
+    .unwrap();
+  peer.cache.sweep_expired(after_clamp);
+  assert!(peer.cache.contains(&inst, ResourceType::Srv, ResourceClass::In));
+  assert!(peer.cache.contains(&inst, ResourceType::Txt, ResourceClass::In));
+  assert!(peer.cache.contains(&inst, ResourceType::Nsec, ResourceClass::In));
+}
+

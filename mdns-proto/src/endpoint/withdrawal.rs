@@ -1018,58 +1018,213 @@ where
       v4: FamilyAttempt<I>,
       v6: FamilyAttempt<I>,
     ) {
-      let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
-        return;
-      };
-      let offered_primary = core::mem::take(&mut w.offered);
-      let offered_nsec = core::mem::take(&mut w.nsec_offered);
-      let (offered, lane_owed, lane_next_at) = if offered_primary != [false, false] {
-        (offered_primary, &mut w.owed, &mut w.next_at)
-      } else if offered_nsec != [false, false] {
-        (offered_nsec, &mut w.nsec_owed, &mut w.nsec_next_at)
-      } else {
-        return;
-      };
-      let mut progressed = false;
-      // Apply outcomes only to families that were actually offered this round
-      // AND still owe debt, preserving independent per-family retry schedules
-      // when tailored single-family payloads or a separated NSEC lane were
-      // emitted.
-      for ((debt, attempt), was_offered) in lane_owed.iter_mut().zip([v4, v6]).zip(offered) {
-        if !was_offered || *debt == 0 {
-          continue;
-        }
-        match WithdrawalSend::project(attempt) {
-          WithdrawalSend::Sent => {
-            *debt = debt.saturating_sub(1);
-            progressed = true;
+      let (lane, sent_on) = {
+        let Some((_, w)) = self.withdrawals.iter_mut().find(|(t, _)| *t == token) else {
+          return;
+        };
+        let offered_primary = core::mem::take(&mut w.offered);
+        let offered_nsec = core::mem::take(&mut w.nsec_offered);
+        let (lane, offered, lane_owed, lane_next_at) = if offered_primary != [false, false] {
+          (
+            WithdrawalLane::Primary,
+            offered_primary,
+            &mut w.owed,
+            &mut w.next_at,
+          )
+        } else if offered_nsec != [false, false] {
+          (
+            WithdrawalLane::NsecOnly,
+            offered_nsec,
+            &mut w.nsec_owed,
+            &mut w.nsec_next_at,
+          )
+        } else {
+          return;
+        };
+        let mut progressed = false;
+        let mut sent_on = [false, false];
+        // Apply outcomes only to families that were actually offered this round
+        // AND still owe debt, preserving independent per-family retry schedules
+        // when tailored single-family payloads or a separated NSEC lane were
+        // emitted.
+        for (((debt, attempt), was_offered), sent_slot) in lane_owed
+          .iter_mut()
+          .zip([v4, v6])
+          .zip(offered)
+          .zip(sent_on.iter_mut())
+        {
+          if !was_offered || *debt == 0 {
+            continue;
           }
-          WithdrawalSend::Retry => {}
-          WithdrawalSend::WriteOff => *debt = 0,
+          match WithdrawalSend::project(attempt) {
+            WithdrawalSend::Sent => {
+              *debt = debt.saturating_sub(1);
+              progressed = true;
+              *sent_slot = true;
+            }
+            WithdrawalSend::Retry => {}
+            WithdrawalSend::WriteOff => *debt = 0,
+          }
         }
-      }
-      if *lane_owed == [0, 0] {
-        // Every family's debt on this lane is settled: expose an immediate
-        // deadline so a deadline-driven caller drains and frees the route once
-        // both lanes settle without waiting another resend interval or ceiling.
-        *lane_next_at = [now, now];
-        if w.owed == [0, 0] && w.nsec_owed == [0, 0] {
-          w.next_at = [now, now];
-          w.nsec_next_at = [now, now];
+        if *lane_owed == [0, 0] {
+          // Every family's debt on this lane is settled: expose an immediate
+          // deadline so a deadline-driven caller drains and frees the route once
+          // both lanes settle without waiting another resend interval or ceiling.
+          *lane_next_at = [now, now];
+          if w.owed == [0, 0] && w.nsec_owed == [0, 0] {
+            w.next_at = [now, now];
+            w.nsec_next_at = [now, now];
+          }
+        } else {
+          let gap = if progressed {
+            WITHDRAWAL_INTERVAL
+          } else {
+            WITHDRAWAL_RETRY_BACKOFF
+          };
+          let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
+          let [off4, off6] = offered;
+          let [n4, n6] = lane_next_at;
+          for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
+            if was_offered {
+              *next_at = next_due;
+            }
+          }
         }
-        return;
-      }
-      let gap = if progressed {
-        WITHDRAWAL_INTERVAL
-      } else {
-        WITHDRAWAL_RETRY_BACKOFF
+        (lane, sent_on)
       };
-      let next_due = next_schedule_after(now, gap, w.ceiling_at).unwrap_or(w.ceiling_at);
-      let [off4, off6] = offered;
-      let [n4, n6] = lane_next_at;
-      for (was_offered, next_at) in [(off4, n4), (off6, n6)] {
-        if was_offered {
-          *next_at = next_due;
+      if sent_on != [false, false] {
+        self.schedule_cross_family_goodbye_rescues(token, lane, sent_on, now);
+      }
+    }
+
+    /// Schedule RFC 6762 §10.1 goodbye rescue reassertions on any live route
+    /// whose identical records are actively advertised on the OPPOSITE
+    /// transport family from the one that just transmitted a TTL=0 goodbye.
+    ///
+    /// Per-family withdrawal keeps single-stack peers clean when one transport
+    /// missed an announcement, while a dual-stack peer sharing one mDNS cache
+    /// across IPv4 and IPv6 clamps exact-matching entries to 1 second on TTL=0
+    /// regardless of transport. Scheduling a 20–120 ms rescue on the live route
+    /// refreshes shared-cache peers before the 1-second expiry and brings the
+    /// withdrawn transport into sync when it is reachable.
+    fn schedule_cross_family_goodbye_rescues(
+      &mut self,
+      token: WithdrawalToken,
+      lane: WithdrawalLane,
+      sent_on: [bool; 2],
+      now: I,
+    ) {
+      let route = match self.withdrawals.iter().find(|(t, _)| *t == token) {
+        Some((_, w)) => w.route,
+        None => return,
+      };
+      let retained = match route {
+        Some(handle) if lane == WithdrawalLane::Primary => {
+          self.sibling_retained_addrs_by_family(handle)
+        }
+        _ => [std::vec::Vec::new(), std::vec::Vec::new()],
+      };
+      let Self {
+        services,
+        withdrawals,
+        ..
+      } = self;
+      let Some((_, w)) = withdrawals.iter().find(|(t, _)| *t == token) else {
+        return;
+      };
+      let [sent_v4, sent_v6] = sent_on;
+      let [ref owned_v4, ref owned_v6] = w.owned;
+      let [ref ret_v4, ref ret_v6] = retained;
+
+      match route {
+        Some(handle) => {
+          if lane != WithdrawalLane::Primary {
+            return;
+          }
+          for (sent, owned, ret_same, is_v4) in [
+            (sent_v4, owned_v4, ret_v4, true),
+            (sent_v6, owned_v6, ret_v6, false),
+          ] {
+            if !sent {
+              continue;
+            }
+            for (_, r) in services.iter_mut() {
+              if r.withdrawing
+                || r.handle() == handle
+                || !r.host().same_owner(w.records.host())
+              {
+                continue;
+              }
+              let needs_rescue = {
+                let [a_v4, a_v6] = r.advertised_a();
+                let [aaaa_v4, aaaa_v6] = r.advertised_aaaa();
+                let other_a = if is_v4 { a_v6 } else { a_v4 };
+                let other_aaaa = if is_v4 { aaaa_v6 } else { aaaa_v4 };
+                let a_hit = owned.a_slice().iter().any(|ip| {
+                  !ret_same.contains(&core::net::IpAddr::V4(*ip)) && other_a.contains(ip)
+                });
+                let aaaa_hit = owned.aaaa_slice().iter().any(|ip| {
+                  !ret_same.contains(&core::net::IpAddr::V6(*ip)) && other_aaaa.contains(ip)
+                });
+                a_hit || aaaa_hit
+              };
+              if needs_rescue {
+                r.proto.schedule_goodbye_rescue(now);
+              }
+            }
+          }
+        }
+        None => {
+          for (sent, owned, is_v4) in [(sent_v4, owned_v4, true), (sent_v6, owned_v6, false)] {
+            if !sent {
+              continue;
+            }
+            let other_family = if is_v4 {
+              crate::transmit::Family::V6
+            } else {
+              crate::transmit::Family::V4
+            };
+            for (_, r) in services.iter_mut() {
+              if r.withdrawing || !r.name().same_owner(w.records.instance()) {
+                continue;
+              }
+              let needs_rescue = {
+                let repl_rec = r.proto.records();
+                let repl_other = r.proto.multicast_emitted_on(other_family);
+                match lane {
+                  WithdrawalLane::NsecOnly => {
+                    repl_other.nsec()
+                      && crate::service::respond::same_nsec_bitmap(&w.records, repl_rec)
+                  }
+                  WithdrawalLane::Primary => {
+                    let ptr_hit = owned.ptr()
+                      && repl_other.ptr()
+                      && w.records.service_type().same_owner(repl_rec.service_type());
+                    let srv_hit = owned.srv()
+                      && repl_other.srv()
+                      && crate::service::respond::same_srv_rdata(&w.records, repl_rec);
+                    let txt_hit = owned.txt()
+                      && repl_other.txt()
+                      && crate::service::respond::same_txt_rdata(&w.records, repl_rec);
+                    let nsec_hit = owned.nsec()
+                      && repl_other.nsec()
+                      && crate::service::respond::same_nsec_bitmap(&w.records, repl_rec);
+                    let sub_hit = {
+                      let sent_subs = resolved_subtypes(&w.records, owned.emitted_subtypes());
+                      let repl_subs = resolved_subtypes(repl_rec, repl_other.emitted_subtypes());
+                      sent_subs
+                        .iter()
+                        .any(|s| repl_subs.iter().any(|o| s.same_owner(o)))
+                    };
+                    ptr_hit || srv_hit || txt_hit || nsec_hit || sub_hit
+                  }
+                }
+              };
+              if needs_rescue {
+                r.proto.schedule_goodbye_rescue(now);
+              }
+            }
+          }
         }
       }
     }

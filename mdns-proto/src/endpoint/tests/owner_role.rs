@@ -1570,7 +1570,11 @@ fn surviving_rename_blocks_cross_role_reuse_until_ttl0_nsec_goodbye_drains() {
     .unwrap_err();
   assert_role_taken(err, desk.as_str(), crate::NameRole::Instance);
 
-  // (2) A service trying to use `Desk._ipp._tcp.local.` as PTR owner is REJECTED.
+  // (2) Because `h` still holds `Desk` as its live host after renaming its
+  // instance to `Desk-1`, trying to use `Desk` as a PTR owner is rejected as
+  // `NameRole::Host`. Verify separately below that a surviving rename with a
+  // distinct host rejects BOTH Host and PtrOwner strictly as `NameRole::Instance`
+  // solely from the draining detached goodbye until its TTL=0 NSEC finishes.
   let err = e
     .try_register_service(
       spec_of(
@@ -1584,7 +1588,65 @@ fn surviving_rename_blocks_cross_role_reuse_until_ttl0_nsec_goodbye_drains() {
       now,
     )
     .unwrap_err();
-  assert_role_taken(err, desk.as_str(), crate::NameRole::Instance);
+  assert_role_taken(err, desk.as_str(), crate::NameRole::Host);
+
+  // Separate-host surviving rename: no live route holds `Desk` in any role;
+  // ONLY the surviving-rename detached goodbye holds `Desk` as `Instance`.
+  {
+    let mut e_sep = build_endpoint();
+    let sep_host = Name::try_from_str("sep.local.").unwrap();
+    let mut sep_recs = ServiceRecords::new(stype.clone(), desk.clone(), sep_host, 631, 120);
+    sep_recs.add_a(SWEEP_A);
+    e_sep.enqueue_rename_withdrawal(
+      crate::service::RenameGoodbyeHandoff::announced(
+        sep_recs,
+        on_both(
+          crate::service::EmittedRecords::new(
+            true,
+            true,
+            true,
+            std::vec::Vec::new(),
+            std::vec::Vec::new(),
+            false,
+            true,
+          ),
+          std::vec::Vec::new(),
+          std::vec::Vec::new(),
+        ),
+      ),
+      now,
+      false,
+    );
+    let err_host = e_sep
+      .try_register_service(
+        spec_of(
+          "_ipp._tcp.local.",
+          "HostUser._ipp._tcp.local.",
+          desk.as_str(),
+          &[],
+          true,
+          false,
+        ),
+        now,
+      )
+      .unwrap_err();
+    assert_role_taken(err_host, desk.as_str(), crate::NameRole::Instance);
+
+    let err_ptr = e_sep
+      .try_register_service(
+        spec_of(
+          desk.as_str(),
+          "sub.Desk._ipp._tcp.local.",
+          "subhost.local.",
+          &[],
+          true,
+          false,
+        ),
+        now,
+      )
+      .unwrap_err();
+    assert_role_taken(err_ptr, desk.as_str(), crate::NameRole::Instance);
+  }
 
   // (3) Same-instance reclaim (including Exception 1 `instance == host` with
   // superset families) stays ADMISSIBLE on a fresh clone of this state.
