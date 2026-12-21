@@ -1426,16 +1426,24 @@ where
         }
       }
 
-      // Cloned only when a reclaim is actually owed, which is the rare case: the
-      // gate is the ALL-delivered fact, and this hook runs after every confirm.
-      let announced = route.proto.has_fully_announced();
-      let announced_name = announced
-        .get()
-        .then(|| (announced.handle(), route.name().clone()));
-      (confirm, delta, announced_name)
+      // Cloned only when a reclaim is actually owed: narrow detached goodbyes
+      // per family as soon as a complete multicast announcement reaches that
+      // family, or across all obligated links once `has_fully_announced` holds.
+      let announced_reclaim = if is_live {
+        let announced = route.proto.has_fully_announced();
+        let families = if announced.get() {
+          [true, true]
+        } else {
+          route.proto.announced_families()
+        };
+        (families != [false, false]).then(|| (announced.handle(), route.name().clone(), families))
+      } else {
+        None
+      };
+      (confirm, delta, announced_reclaim)
     };
-    if let Some((announced_handle, name)) = announced_name {
-      let _ = self.reclaim_detached_goodbyes(announced_handle, &name);
+    if let Some((announced_handle, name, families)) = announced_name {
+      let _ = self.reclaim_detached_goodbyes(announced_handle, &name, families);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

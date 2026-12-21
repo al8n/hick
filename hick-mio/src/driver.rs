@@ -530,13 +530,7 @@ impl Mdns {
     // from nothing earlier or later — so it is read inside the seal, after the
     // sweep that precedes it, rather than handed in from here.
     self.selfsend.seal();
-    let clear_v4 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V4);
-    let clear_v6 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V6);
-    if clear_v4 || clear_v6 {
-      self
-        .endpoint
-        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
-    }
+    self.sync_goodbye_reconfirm();
     let folded_at = self.drain_recv();
     self.sweep();
     // THE TICK'S PROTOCOL INSTANT, raised to whatever stage 1 already folded.
@@ -586,7 +580,23 @@ impl Mdns {
     self.advance_lookups();
     self.compact_events();
     self.drain_withdrawals();
+    // Re-sync after `drain_recv` / `drain_withdrawals` so an idle endpoint
+    // releases pending goodbye metadata immediately when `drain_recv` consumes
+    // a family's last live goodbye credit.
+    self.sync_goodbye_reconfirm();
     self.sockets.end_tick().map_err(TickError::from)
+  }
+
+  /// Clear endpoint pending goodbye metadata for any transport family whose
+  /// self-send tracker holds no live unsuperseded TTL=0 goodbye credits.
+  fn sync_goodbye_reconfirm(&mut self) {
+    let clear_v4 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V4);
+    let clear_v6 = !self.selfsend.has_goodbye_candidates(hick_udp::Family::V6);
+    if clear_v4 || clear_v6 {
+      self
+        .endpoint
+        .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+    }
   }
 
   /// Stage 1: ingest up to [`RECV_BUDGET`] datagrams.

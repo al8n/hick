@@ -358,6 +358,10 @@ where
         // partial delivery owns what it exposed even though it advances nothing
         // — and owns it only where it exposed it.
         let on = delivery.delivered_on();
+        let [on4, on6] = on;
+        let [af4, af6] = &mut self.announced_families;
+        *af4 |= on4;
+        *af6 |= on6;
         let claims = emitted.claims_instance_name();
         match transition {
           Some(out) => {

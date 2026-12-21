@@ -1253,6 +1253,48 @@ impl EmittedSubtypes {
       }
     }
   }
+
+  /// Narrow this subtype set against `superseded` without mutating the shared
+  /// `ServiceRecords::subtype_names()` slice, materializing a surviving
+  /// [`Self::Subset`] when `Self::All` loses only part of `all_subtypes`.
+  pub(crate) fn keep_excluding_from(
+    &mut self,
+    all_subtypes: &[crate::Name],
+    superseded: &[crate::Name],
+  ) -> bool {
+    match self {
+      Self::None => false,
+      Self::All => {
+        let mut surviving = std::vec::Vec::new();
+        let mut dropped_any = false;
+        for sub in all_subtypes {
+          if superseded.iter().any(|kept| kept.same_owner(sub)) {
+            dropped_any = true;
+          } else {
+            surviving.push(sub.clone());
+          }
+        }
+        if !dropped_any {
+          return false;
+        }
+        if surviving.is_empty() {
+          *self = Self::None;
+        } else {
+          *self = Self::Subset(surviving);
+        }
+        true
+      }
+      Self::Subset(names) => {
+        let before = names.len();
+        names.retain(|sub| !superseded.iter().any(|kept| kept.same_owner(sub)));
+        let changed = names.len() != before;
+        if names.is_empty() {
+          *self = Self::None;
+        }
+        changed
+      }
+    }
+  }
 }
 
 /// Which CONCRETE records a filtered/legacy response actually put on the wire
@@ -1423,6 +1465,33 @@ impl EmittedRecords {
   ) -> bool {
     let mut kept_subtypes = core::mem::take(&mut self.subtypes);
     let subtypes_changed = kept_subtypes.keep_excluding(subtypes_left, superseded_subtypes);
+    let new_ptr = self.ptr && type_ptr;
+    let changed = new_ptr != self.ptr
+      || self.srv
+      || self.txt
+      || self.nsec
+      || !self.a.is_empty()
+      || !self.aaaa.is_empty()
+      || subtypes_changed;
+    *self = Self {
+      ptr: new_ptr,
+      subtypes: kept_subtypes,
+      ..Self::default()
+    };
+    changed
+  }
+
+  /// Per-family counterpart of [`Self::keep_only_shared_ptrs`] that narrows
+  /// `EmittedSubtypes::All` against `all_subtypes` without mutating the
+  /// detached withdrawal item's shared `ServiceRecords`.
+  pub(crate) fn keep_only_shared_ptrs_from(
+    &mut self,
+    type_ptr: bool,
+    all_subtypes: &[crate::Name],
+    superseded_subtypes: &[crate::Name],
+  ) -> bool {
+    let mut kept_subtypes = core::mem::take(&mut self.subtypes);
+    let subtypes_changed = kept_subtypes.keep_excluding_from(all_subtypes, superseded_subtypes);
     let new_ptr = self.ptr && type_ptr;
     let changed = new_ptr != self.ptr
       || self.srv

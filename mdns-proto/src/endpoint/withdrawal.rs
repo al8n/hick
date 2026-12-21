@@ -488,9 +488,14 @@ where
             flush_aaaa,
           );
           let identities = if encoded.is_ok() {
-            collect_offered_goodbye_identities(&w.records, target, retained_for_target)
+            collect_offered_goodbye_identities(
+              &w.records,
+              target,
+              retained_for_target,
+              MAX_IN_FLIGHT_GOODBYE_BYTES,
+            )
           } else {
-            std::vec::Vec::new()
+            None
           };
           (debt, encoded, identities)
         };
@@ -503,13 +508,21 @@ where
               *wf4 |= fin4;
               *wf6 |= fin6;
             }
-            self.record_in_flight_goodbye_offer(
-              token,
-              PendingGoodbyeOffer {
-                offered: offer,
-                identities,
-              },
-            );
+            match identities {
+              Some((identities, approx_bytes)) => {
+                self.record_in_flight_goodbye_offer(
+                  token,
+                  PendingGoodbyeOffer {
+                    offered: offer,
+                    identities,
+                    approx_bytes,
+                  },
+                );
+              }
+              None => {
+                self.record_evicted_in_flight_offer(token, offer);
+              }
+            }
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
               len,
@@ -606,7 +619,7 @@ where
         route.name().clone()
       };
       if fully_announced {
-        let _ = self.reclaim_detached_goodbyes(handle, &name);
+        let _ = self.reclaim_detached_goodbyes(handle, &name, [true, true]);
       }
     }
 
@@ -657,11 +670,17 @@ where
     /// announce confirm never reads the replacement's record set. Returns
     /// `true` when at least one reclaimable detached goodbye was narrowed or
     /// cancelled.
-    pub(crate) fn reclaim_detached_goodbyes(&mut self, handle: ServiceHandle, name: &Name) -> bool {
-      if !self
-        .withdrawals
-        .iter()
-        .any(|(_, item)| reclaimable_for(item, name))
+    pub(crate) fn reclaim_detached_goodbyes(
+      &mut self,
+      handle: ServiceHandle,
+      name: &Name,
+      families: [bool; 2],
+    ) -> bool {
+      if families == [false, false]
+        || !self
+          .withdrawals
+          .iter()
+          .any(|(_, item)| reclaimable_for(item, name))
       {
         return false;
       }
@@ -674,6 +693,7 @@ where
         return false;
       };
       let (service_type, subtypes) = (route.service_type().clone(), route.subtypes.clone());
+      let all_families = families == [true, true];
       let mut reclaimed_any = false;
       self.withdrawals.retain_mut(|(_, item)| {
         if !reclaimable_for(item, name) {
@@ -684,34 +704,60 @@ where
         // instance name, and that the two names are the same is what put this
         // item in scope.
         let type_ptr = !item.records.service_type().same_owner(&service_type);
-        let old_sub_len = item.records.subtype_names().len();
-        item
-          .records
-          .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
-        if item.records.subtype_names().len() != old_sub_len {
-          reclaimed_any = true;
-        }
-        let subtypes_left = !item.records.subtype_names().is_empty();
-        for (half, debt) in item.owned.iter_mut().zip(item.owed.iter_mut()) {
-          if half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes) {
+        if all_families {
+          let old_sub_len = item.records.subtype_names().len();
+          item
+            .records
+            .retain_subtypes(|sub| !subtypes.iter().any(|kept| kept.same_owner(sub)));
+          if item.records.subtype_names().len() != old_sub_len {
             reclaimed_any = true;
           }
-          // A family left with nothing to retract owes no further round, and
-          // must not be sent one: it would carry the OTHER family's surviving
-          // PTR as a TTL=0 record this family never advertised, which is the
-          // over-withdrawal `owed_per_family` closes at the item's birth.
-          // Preserve `item.offered` while the item survives so an unresolved
-          // in-flight offer cannot be overwritten before `note_withdrawal_result`.
-          if half.is_empty() {
-            *debt = 0;
+          let subtypes_left = !item.records.subtype_names().is_empty();
+          for (half, debt) in item.owned.iter_mut().zip(item.owed.iter_mut()) {
+            if half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes) {
+              reclaimed_any = true;
+            }
+            // A family left with nothing to retract owes no further round, and
+            // must not be sent one: it would carry the OTHER family's surviving
+            // PTR as a TTL=0 record this family never advertised, which is the
+            // over-withdrawal `owed_per_family` closes at the item's birth.
+            // Preserve `item.offered` while the item survives so an unresolved
+            // in-flight offer cannot be overwritten before `note_withdrawal_result`.
+            if half.is_empty() {
+              *debt = 0;
+            }
           }
-        }
-        // …and the SCREEN's half narrows in lockstep, so it never answers for
-        // more than the goodbye half does. `multicast` is a subset of `owned` by
-        // construction and this keeps it one; what either stops answering for,
-        // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
-        for half in item.multicast.iter_mut() {
-          let _ = half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          // …and the SCREEN's half narrows in lockstep, so it never answers for
+          // more than the goodbye half does. `multicast` is a subset of `owned` by
+          // construction and this keeps it one; what either stops answering for,
+          // the row `enqueue_rename_withdrawal` retained at the RENAME still holds.
+          for half in item.multicast.iter_mut() {
+            let _ = half.keep_only_shared_ptrs(type_ptr, subtypes_left, &subtypes);
+          }
+        } else {
+          // Partial-family announcement: narrow ONLY the announced family so
+          // the old-name goodbye stops retracting records that family now
+          // serves live, while keeping the unannounced family's full exposure
+          // and `item.records.subtype_names()` intact.
+          let all_subtypes = item.records.subtype_names();
+          for (((half, mhalf), debt), reclaim_fam) in item
+            .owned
+            .iter_mut()
+            .zip(item.multicast.iter_mut())
+            .zip(item.owed.iter_mut())
+            .zip(families)
+          {
+            if !reclaim_fam {
+              continue;
+            }
+            if half.keep_only_shared_ptrs_from(type_ptr, all_subtypes, &subtypes) {
+              reclaimed_any = true;
+            }
+            let _ = mhalf.keep_only_shared_ptrs_from(type_ptr, all_subtypes, &subtypes);
+            if half.is_empty() {
+              *debt = 0;
+            }
+          }
         }
         // Kept only while some family still owes a record the announcement
         // cannot supersede. Otherwise this IS the whole-item cancel.
@@ -840,17 +886,29 @@ where
     }
 
     /// Record the concrete identities encoded for `token` until
-    /// [`Self::note_withdrawal_result`] resolves which families accepted it.
+    /// [`Self::note_withdrawal_result`] resolves which families accepted it,
+    /// bounded by both [`MAX_IN_FLIGHT_GOODBYE_OFFERS`] and
+    /// [`MAX_IN_FLIGHT_GOODBYE_BYTES`]. Offers exceeding the aggregate byte
+    /// budget evict oldest entries (or spill directly) into compact
+    /// [`Self::evicted_in_flight_goodbye_offers`] records.
     fn record_in_flight_goodbye_offer(
       &mut self,
       token: WithdrawalToken,
       offer: PendingGoodbyeOffer,
     ) {
-      if let Some((_, existing)) = self
+      if offer.approx_bytes > MAX_IN_FLIGHT_GOODBYE_BYTES {
+        self.record_evicted_in_flight_offer(token, offer.offered);
+        return;
+      }
+      if let Some(pos) = self
         .in_flight_goodbye_offers
-        .iter_mut()
-        .find(|(t, _)| *t == token)
+        .iter()
+        .position(|(t, _)| *t == token)
       {
+        let (_, mut existing) = self.in_flight_goodbye_offers.remove(pos);
+        self.in_flight_goodbye_bytes = self
+          .in_flight_goodbye_bytes
+          .saturating_sub(existing.approx_bytes);
         let [e4, e6] = &mut existing.offered;
         let [o4, o6] = offer.offered;
         *e4 |= o4;
@@ -861,15 +919,48 @@ where
             .iter()
             .any(|prev| prev.same_identity(&id))
           {
+            existing.approx_bytes = existing.approx_bytes.saturating_add(id.approx_bytes());
             existing.identities.push(id);
           }
         }
+        if existing.approx_bytes > MAX_IN_FLIGHT_GOODBYE_BYTES {
+          self.record_evicted_in_flight_offer(token, existing.offered);
+          return;
+        }
+        while !self.in_flight_goodbye_offers.is_empty()
+          && self
+            .in_flight_goodbye_bytes
+            .saturating_add(existing.approx_bytes)
+            > MAX_IN_FLIGHT_GOODBYE_BYTES
+        {
+          let (ev_tok, evicted) = self.in_flight_goodbye_offers.remove(0);
+          self.in_flight_goodbye_bytes = self
+            .in_flight_goodbye_bytes
+            .saturating_sub(evicted.approx_bytes);
+          self.record_evicted_in_flight_offer(ev_tok, evicted.offered);
+        }
+        self.in_flight_goodbye_bytes = self
+          .in_flight_goodbye_bytes
+          .saturating_add(existing.approx_bytes);
+        self.in_flight_goodbye_offers.push((token, existing));
         return;
       }
-      if self.in_flight_goodbye_offers.len() >= MAX_IN_FLIGHT_GOODBYE_OFFERS {
+      while !self.in_flight_goodbye_offers.is_empty()
+        && (self.in_flight_goodbye_offers.len() >= MAX_IN_FLIGHT_GOODBYE_OFFERS
+          || self
+            .in_flight_goodbye_bytes
+            .saturating_add(offer.approx_bytes)
+            > MAX_IN_FLIGHT_GOODBYE_BYTES)
+      {
         let (ev_tok, evicted) = self.in_flight_goodbye_offers.remove(0);
+        self.in_flight_goodbye_bytes = self
+          .in_flight_goodbye_bytes
+          .saturating_sub(evicted.approx_bytes);
         self.record_evicted_in_flight_offer(ev_tok, evicted.offered);
       }
+      self.in_flight_goodbye_bytes = self
+        .in_flight_goodbye_bytes
+        .saturating_add(offer.approx_bytes);
       self.in_flight_goodbye_offers.push((token, offer));
     }
 
@@ -985,6 +1076,12 @@ where
         .position(|(t, _)| *t == token)
       {
         let (_, offer) = self.in_flight_goodbye_offers.remove(pos);
+        self.in_flight_goodbye_bytes = self
+          .in_flight_goodbye_bytes
+          .saturating_sub(offer.approx_bytes);
+        if self.in_flight_goodbye_offers.is_empty() {
+          self.in_flight_goodbye_bytes = 0;
+        }
         let [off4, off6] = offer.offered;
         let acc4 = off4 && matches!(v4, FamilyAttempt::Accepted { .. });
         let acc6 = off6 && matches!(v6, FamilyAttempt::Accepted { .. });
@@ -1006,6 +1103,9 @@ where
         .position(|(t, _)| *t == token)
       {
         let (_, [off4, off6]) = self.evicted_in_flight_goodbye_offers.remove(pos);
+        if self.evicted_in_flight_goodbye_offers.is_empty() {
+          self.evicted_in_flight_goodbye_offers.shrink_to(0);
+        }
         if off4 && matches!(v4, FamilyAttempt::Accepted { .. }) {
           self.note_pending_goodbye_overflow(0);
         }
@@ -1352,44 +1452,61 @@ cfg_heap! {
     records: &crate::records::ServiceRecords,
     target: &crate::service::EmittedRecords,
     retained: &[core::net::IpAddr],
-  ) -> std::vec::Vec<PendingGoodbyeIdentity> {
+    byte_budget: usize,
+  ) -> Option<(std::vec::Vec<PendingGoodbyeIdentity>, usize)> {
     let mut out = std::vec::Vec::new();
-    if target.ptr() {
-      out.push(PendingGoodbyeIdentity::InstancePtr {
+    let mut used = 0usize;
+    let mut push_checked = |id: PendingGoodbyeIdentity| -> bool {
+      let next = used.saturating_add(id.approx_bytes());
+      if next > byte_budget {
+        return false;
+      }
+      used = next;
+      out.push(id);
+      true
+    };
+    if target.ptr()
+      && !push_checked(PendingGoodbyeIdentity::InstancePtr {
         service_type: records.service_type().clone(),
         instance: records.instance().clone(),
-      });
+      })
+    {
+      return None;
     }
     if target.srv()
       && let Some(rdata) = crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
         .into_iter()
         .next()
-    {
-      out.push(PendingGoodbyeIdentity::InstanceSrv {
+      && !push_checked(PendingGoodbyeIdentity::InstanceSrv {
         instance: records.instance().clone(),
         rdata,
-      });
+      })
+    {
+      return None;
     }
     if target.txt()
       && let Some(rdata) = crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
         .into_iter()
         .next()
-    {
-      out.push(PendingGoodbyeIdentity::InstanceTxt {
+      && !push_checked(PendingGoodbyeIdentity::InstanceTxt {
         instance: records.instance().clone(),
         rdata,
-      });
+      })
+    {
+      return None;
     }
     let subs = resolved_subtypes(records, target.emitted_subtypes());
     for (idx, sub) in subs.iter().enumerate() {
       let dup = subs
         .get(..idx)
         .is_some_and(|prior| prior.iter().any(|prev| prev.same_owner(sub)));
-      if !dup {
-        out.push(PendingGoodbyeIdentity::SubtypePtr {
+      if !dup
+        && !push_checked(PendingGoodbyeIdentity::SubtypePtr {
           subtype: sub.clone(),
           instance: records.instance().clone(),
-        });
+        })
+      {
+        return None;
       }
     }
     for (idx, ip) in target.a_slice().iter().enumerate() {
@@ -1400,11 +1517,13 @@ cfg_heap! {
         .a_slice()
         .get(..idx)
         .is_some_and(|prior| prior.contains(ip));
-      if !dup {
-        out.push(PendingGoodbyeIdentity::HostA {
+      if !dup
+        && !push_checked(PendingGoodbyeIdentity::HostA {
           host: records.host().clone(),
           addr: *ip,
-        });
+        })
+      {
+        return None;
       }
     }
     for (idx, ip) in target.aaaa_slice().iter().enumerate() {
@@ -1415,14 +1534,16 @@ cfg_heap! {
         .aaaa_slice()
         .get(..idx)
         .is_some_and(|prior| prior.contains(ip));
-      if !dup {
-        out.push(PendingGoodbyeIdentity::HostAaaa {
+      if !dup
+        && !push_checked(PendingGoodbyeIdentity::HostAaaa {
           host: records.host().clone(),
           addr: *ip,
-        });
+        })
+      {
+        return None;
       }
     }
-    out
+    Some((out, used))
   }
 
   fn same_goodbye_payload(

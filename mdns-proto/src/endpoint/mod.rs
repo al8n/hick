@@ -72,6 +72,12 @@ cfg_heap! {
   /// Upper bound on concurrently tracked unconfirmed withdrawal transmit offers.
   const MAX_IN_FLIGHT_GOODBYE_OFFERS: usize = 128;
 
+  /// Upper bound on aggregate identity bytes retained across all unresolved
+  /// withdrawal offers in [`Endpoint::in_flight_goodbye_offers`]. Exceeding
+  /// this budget spills offers into compact `(token, offered)` records in
+  /// [`Endpoint::evicted_in_flight_goodbye_offers`].
+  const MAX_IN_FLIGHT_GOODBYE_BYTES: usize = 8 * 1024;
+
   /// Upper bound on compact evicted unresolved-offer tokens tracked until
   /// delayed `note_withdrawal_result` outcomes resolve.
   const MAX_EVICTED_IN_FLIGHT_GOODBYE_OFFERS: usize = 1024;
@@ -205,6 +211,7 @@ cfg_heap! {
   pub(crate) struct PendingGoodbyeOffer {
     pub(crate) offered: [bool; 2],
     pub(crate) identities: std::vec::Vec<PendingGoodbyeIdentity>,
+    pub(crate) approx_bytes: usize,
   }
 }
 
@@ -931,6 +938,11 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// accepted identities into [`Self::pending_goodbye_reconfirm`].
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
   in_flight_goodbye_offers: std::vec::Vec<(WithdrawalToken, PendingGoodbyeOffer)>,
+  /// Aggregate approximate payload bytes retained across
+  /// [`Self::in_flight_goodbye_offers`], bounded by
+  /// [`MAX_IN_FLIGHT_GOODBYE_BYTES`].
+  #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+  in_flight_goodbye_bytes: usize,
   /// Compact `(token, offered)` records for unresolved offers evicted past
   /// [`MAX_IN_FLIGHT_GOODBYE_OFFERS`]. Tracked separately from
   /// [`Self::pending_goodbye_overflow`] so clearing an empty driver tracker
@@ -1042,6 +1054,8 @@ where
       next_withdrawal_token: 0,
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       in_flight_goodbye_offers: std::vec::Vec::new(),
+      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+      in_flight_goodbye_bytes: 0,
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       evicted_in_flight_goodbye_offers: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
