@@ -144,7 +144,7 @@ cfg_heap! {
   pub(crate) use conflict::NamesInUse;
   use conflict::{PeerRdata, rename_with_suffix};
   pub(crate) use withdraw::{
-    ConfirmedInstanceExposure, ExposureTransition, RenameGoodbyeHandoff, WithdrawalSnapshot,
+    ExposureTransition, RenameGoodbyeHandoff, WithdrawalSnapshot,
   };
   use withdraw::{GoodbyeOwnership, SendClass, any_family};
   #[cfg(all(test, any(feature = "alloc", feature = "std"), feature = "slab"))]
@@ -1183,15 +1183,6 @@ where
       .zip(self.goodbye.all.aaaa_on.iter().copied())
   }
 
-  /// Snapshot of this service's actual confirmed multicast instance exposure
-  /// per transport family `[v4, v6]`, used when a reclaiming replacement
-  /// supersedes a detached old-name goodbye.
-  #[inline]
-  pub(crate) fn confirmed_multicast_instance_exposure(&self) -> ConfirmedInstanceExposure {
-    self
-      .goodbye
-      .confirmed_multicast_instance_exposure(self.records.subtype_names())
-  }
   /// Returns the next deadline at which `handle_timeout` should be called.
   ///
   /// This is the minimum of `lifecycle_deadline` and `response_deadline`

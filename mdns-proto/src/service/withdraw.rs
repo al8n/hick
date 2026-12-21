@@ -114,21 +114,6 @@ pub(crate) struct ExposureTransition {
   pub(crate) reconfirm_emitted: Option<(respond::EmittedRecords, [bool; 2], bool)>,
 }
 
-/// Snapshot of a service's actual confirmed multicast instance exposure across
-/// `[v4, v6]`, used when a reclaiming replacement supersedes a detached
-/// old-name goodbye so unpublished families stay untouched.
-#[derive(Debug, Default)]
-pub(crate) struct ConfirmedInstanceExposure {
-  /// Confirmed multicast service-type PTR per family `[v4, v6]`.
-  pub(crate) ptr: [bool; 2],
-  /// Confirmed multicast SRV per family `[v4, v6]`.
-  pub(crate) srv: [bool; 2],
-  /// Confirmed multicast TXT per family `[v4, v6]`.
-  pub(crate) txt: [bool; 2],
-  /// Confirmed multicast subtype PTR owners per family `[v4, v6]`.
-  pub(crate) subtypes: [std::vec::Vec<crate::Name>; 2],
-}
-
 impl RecordExposure {
   /// Latch the concrete records a confirmed send actually emitted, on the
   /// families that actually accepted it — the SOLE way ownership is gained
@@ -351,38 +336,6 @@ impl RecordExposure {
     masks.push(on);
     [false, false]
   }
-  /// Snapshot the concrete instance records actually confirmed in this exposure
-  /// per transport family `[v4, v6]`.
-  pub(super) fn confirmed_instance_exposure(
-    &self,
-    configured_subtypes: &[crate::Name],
-  ) -> ConfirmedInstanceExposure {
-    let mut subtypes: [std::vec::Vec<crate::Name>; 2] =
-      [std::vec::Vec::new(), std::vec::Vec::new()];
-    for (family_idx, out_subs) in subtypes.iter_mut().enumerate() {
-      if self.subtypes_all.get(family_idx).copied().unwrap_or(false) {
-        for sub in configured_subtypes {
-          if !out_subs.iter().any(|existing| existing.same_owner(sub)) {
-            out_subs.push(sub.clone());
-          }
-        }
-      } else {
-        for (name, mask) in self.subtypes_each.iter().zip(self.subtypes_each_on.iter()) {
-          if mask.get(family_idx).copied().unwrap_or(false)
-            && !out_subs.iter().any(|existing| existing.same_owner(name))
-          {
-            out_subs.push(name.clone());
-          }
-        }
-      }
-    }
-    ConfirmedInstanceExposure {
-      ptr: self.ptr,
-      srv: self.srv,
-      txt: self.txt,
-      subtypes,
-    }
-  }
   /// Drop INSTANCE ownership (PTR/SRV/TXT) on a conflict rename; host A/AAAA
   /// ownership persists (the host name does not change on an instance rename).
   #[inline]
@@ -569,13 +522,6 @@ impl GoodbyeOwnership {
         .multicast
         .record_host_emitted_with_transition(e, on, out);
     }
-  }
-  /// Snapshot the instance records confirmed via multicast per family `[v4, v6]`.
-  pub(super) fn confirmed_multicast_instance_exposure(
-    &self,
-    configured_subtypes: &[crate::Name],
-  ) -> ConfirmedInstanceExposure {
-    self.multicast.confirmed_instance_exposure(configured_subtypes)
   }
   /// Drop INSTANCE ownership on a conflict rename — in BOTH halves, since the
   /// new name has put nothing on any wire by any means.

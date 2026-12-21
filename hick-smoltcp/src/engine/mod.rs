@@ -1441,6 +1441,32 @@ impl<I: Instant> Multicaster<I> {
     g6.clear();
   }
 
+  /// Returns `true` when at least one live, currently-unsuperseded candidate
+  /// TTL=0 goodbye entry exists on `family` at `now`, pruning any expired
+  /// goodbye indices on that family.
+  fn has_goodbye_candidates(&mut self, family: Family, now: I) -> bool {
+    let idx = family.index();
+    let slots = &mut self.goodbye_slots[idx];
+    if slots.is_empty() {
+      return false;
+    }
+    let recent = &self.recent;
+    let current_gen = self.generation;
+    slots.retain(|&pos| {
+      recent.get(pos).is_some_and(|s| {
+        s.class != SendClass::Question
+          && s.generation == current_gen
+          && s.sent_on.get(idx).copied().unwrap_or(false)
+          && s.owed.get(idx).copied().unwrap_or(false)
+          && !s.superseded_on.get(idx).copied().unwrap_or(false)
+          && now
+            .checked_duration_since(s.at)
+            .is_none_or(|age| age <= RECENT_SEND_TTL)
+      })
+    });
+    !slots.is_empty()
+  }
+
   /// Demote ONLY those outstanding, unsuperseded TTL=0 goodbye entries on
   /// `family` for which `predicate(data)` returns `true` into standing
   /// tombstones ([`SelfLog::Superseded`]), leaving unrelated entries, the other
@@ -2478,21 +2504,49 @@ where
   ) -> TransmitConfirm {
     match origin {
       Origin::Service(handle) => {
-        let (confirm, delta) =
+        let check_v4 = match v4 {
+          FamilyAttempt::Accepted { at } => at.min(fallback_at),
+          _ => fallback_at,
+        };
+        let check_v6 = match v6 {
+          FamilyAttempt::Accepted { at } => at.min(fallback_at),
+          _ => fallback_at,
+        };
+        let has_v4_gb = self.tx.has_goodbye_candidates(Family::V4, check_v4);
+        let has_v6_gb = self.tx.has_goodbye_candidates(Family::V6, check_v6);
+        if !has_v4_gb || !has_v6_gb {
           self
             .endpoint
-            .note_service_transmit_outcome_with_delta(handle, fallback_at, v4, v6);
-        if delta.has_v4() {
-          self
-            .tx
-            .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+            .clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
         }
-        if delta.has_v6() {
+        if has_v4_gb || has_v6_gb {
+          let (confirm, delta) =
+            self
+              .endpoint
+              .note_service_transmit_outcome_with_delta(handle, fallback_at, v4, v6);
+          if has_v4_gb && delta.has_v4() {
+            self
+              .tx
+              .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+          }
+          if has_v6_gb && delta.has_v6() {
+            self
+              .tx
+              .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+          }
+          let clear_v4 = has_v4_gb && !self.tx.has_goodbye_candidates(Family::V4, check_v4);
+          let clear_v6 = has_v6_gb && !self.tx.has_goodbye_candidates(Family::V6, check_v6);
+          if clear_v4 || clear_v6 {
+            self
+              .endpoint
+              .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+          }
+          confirm
+        } else {
           self
-            .tx
-            .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+            .endpoint
+            .note_service_transmit_outcome(handle, fallback_at, v4, v6)
         }
-        confirm
       }
       Origin::Query(handle) => {
         self

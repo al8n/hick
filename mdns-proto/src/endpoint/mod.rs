@@ -76,12 +76,6 @@ cfg_heap! {
   /// reconfirmation by a live multicast transmission.
   const MAX_PENDING_GOODBYE_IDENTITIES: usize = 256;
 
-  /// Minimum retention window for pending goodbye identities and per-family
-  /// overflow fallback, strictly outlasting driver self-send recency windows
-  /// (`2 s` in `hick-udp`, `5 s` in `hick-smoltcp`) even when
-  /// `EndpointConfig::relinquished_retention` is configured lower.
-  const PENDING_GOODBYE_MIN_RETENTION: core::time::Duration = core::time::Duration::from_secs(10);
-
   /// Steady-state capacity floor retained for [`Endpoint::route_query_scratch`]
   /// before shrinking after a transient burst of matching queries.
   const ROUTE_QUERY_SCRATCH_CAP: usize = 64;
@@ -169,14 +163,6 @@ cfg_heap! {
         _ => false,
       }
     }
-  }
-
-  /// One accepted goodbye identity together with its acceptance timestamp so
-  /// stale entries expire once every driver self-send credit for that goodbye
-  /// has aged out.
-  pub(crate) struct PendingGoodbyeEntry<I> {
-    pub(crate) identity: PendingGoodbyeIdentity,
-    pub(crate) recorded_at: I,
   }
 
   /// Concrete identities encoded by the most recent `poll_withdrawal_transmit`
@@ -915,15 +901,15 @@ pub struct Endpoint<I: Instant, R, P: EndpointPools<I>> {
   /// Concrete TTL=0 goodbye identities accepted on `[v4, v6]` that have not yet
   /// been reconfirmed by a subsequent live multicast transmit on that family.
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeEntry<I>>; 2],
-  /// Timestamp of the most recent overflow eviction from
+  pending_goodbye_reconfirm: [std::vec::Vec<PendingGoodbyeIdentity>; 2],
+  /// Per-family overflow flag `[v4, v6]` armed when
   /// [`Self::pending_goodbye_reconfirm`] or [`Self::in_flight_goodbye_offers`]
-  /// per transport family `[v4, v6]`. While active within
-  /// [`Self::pending_goodbye_retention`], confirmed multicast transmits on that
-  /// family include their actual emitted records in [`PublicationDelta`] so no
-  /// evicted live goodbye credit can escape targeted invalidation.
+  /// evicts a live entry. While `true`, confirmed multicast transmits on that
+  /// family include their actual emitted records in [`PublicationDelta`] until
+  /// the driver reports that family's live goodbye credits have retired via
+  /// [`Self::clear_pending_goodbye_reconfirm`].
   #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-  pending_goodbye_overflow_since: [Option<I>; 2],
+  pending_goodbye_overflow: [bool; 2],
   /// Record sets this endpoint recently ASSERTED AND RELINQUISHED, screened
   /// against every conflict candidate before it reaches a service so our own
   /// past cannot retire our own present. See the [`relinquished`] module for the
@@ -1009,7 +995,7 @@ where
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       pending_goodbye_reconfirm: [std::vec::Vec::new(), std::vec::Vec::new()],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-      pending_goodbye_overflow_since: [None, None],
+      pending_goodbye_overflow: [false, false],
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       relinquished: std::vec::Vec::new(),
       #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]

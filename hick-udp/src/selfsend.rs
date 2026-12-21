@@ -1362,6 +1362,18 @@ impl SelfSendTracker {
     g6.clear();
   }
 
+  /// Returns `true` when at least one currently-unsuperseded candidate TTL=0
+  /// goodbye credit (sealed or unsealed) is resident on `family`.
+  #[inline]
+  #[must_use]
+  pub fn has_goodbye_candidates(&self, family: Family) -> bool {
+    let [ref g4, ref g6] = self.goodbye_slots;
+    match family {
+      Family::V4 => !g4.is_empty(),
+      Family::V6 => !g6.is_empty(),
+    }
+  }
+
   /// Demote ONLY those currently-recorded, unsuperseded TTL=0 goodbye credits
   /// on `family` for which `predicate(body)` returns `true` into standing
   /// tombstones ([`SelfSendMatch::Superseded`]), leaving every other credit —

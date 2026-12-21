@@ -199,84 +199,6 @@ impl PublicationDelta {
     false
   }
 
-  /// Merge the instance records actually confirmed via multicast on each
-  /// transport family when a reclaiming replacement supersedes a detached
-  /// old-name goodbye. Families with no confirmed multicast exposure remain
-  /// untouched.
-  pub(crate) fn merge_confirmed_multicast_instance(
-    &mut self,
-    records: &crate::records::ServiceRecords,
-    confirmed: crate::service::ConfirmedInstanceExposure,
-  ) {
-    let [p4, p6] = confirmed.ptr;
-    let [s4, s6] = confirmed.srv;
-    let [t4, t6] = confirmed.txt;
-    let [ref sub4, ref sub6] = confirmed.subtypes;
-    if !p4 && !p6 && !s4 && !s6 && !t4 && !t6 && sub4.is_empty() && sub6.is_empty() {
-      return;
-    }
-    match &mut self.instance {
-      Some(d) => {
-        let [dp4, dp6] = &mut d.ptr;
-        *dp4 |= p4;
-        *dp6 |= p6;
-        let [ds4, ds6] = &mut d.srv;
-        *ds4 |= s4;
-        *ds6 |= s6;
-        if (*ds4 || *ds6) && d.srv_rdata.is_none() {
-          d.srv_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
-            .into_iter()
-            .next();
-        }
-        let [dt4, dt6] = &mut d.txt;
-        *dt4 |= t4;
-        *dt6 |= t6;
-        if (*dt4 || *dt6) && d.txt_rdata.is_none() {
-          d.txt_rdata = crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
-            .into_iter()
-            .next();
-        }
-        let [dsub4, dsub6] = &mut d.subtypes;
-        let [csub4, csub6] = confirmed.subtypes;
-        for sub in csub4 {
-          if !dsub4.iter().any(|existing| existing.same_owner(&sub)) {
-            dsub4.push(sub);
-          }
-        }
-        for sub in csub6 {
-          if !dsub6.iter().any(|existing| existing.same_owner(&sub)) {
-            dsub6.push(sub);
-          }
-        }
-      }
-      None => {
-        let srv_rdata = (s4 || s6)
-          .then(|| {
-            crate::service::transmitted_rdata_forms(records, ResourceType::Srv)
-              .into_iter()
-              .next()
-          })
-          .flatten();
-        let txt_rdata = (t4 || t6)
-          .then(|| {
-            crate::service::transmitted_rdata_forms(records, ResourceType::Txt)
-              .into_iter()
-              .next()
-          })
-          .flatten();
-        self.instance = Some(InstancePublicationDelta {
-          instance: records.instance().clone(),
-          service_type: records.service_type().clone(),
-          ptr: confirmed.ptr,
-          srv: confirmed.srv,
-          txt: confirmed.txt,
-          srv_rdata,
-          txt_rdata,
-          subtypes: confirmed.subtypes,
-        });
-      }
-    }
-  }
   fn ensure_instance_mut(
     &mut self,
     records: &crate::records::ServiceRecords,
@@ -1315,15 +1237,13 @@ where
     let Some(key) = self.service_key(handle) else {
       return (TransmitConfirm::NOTHING, PublicationDelta::default());
     };
-    #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-    let retention = self.pending_goodbye_retention();
-    let (confirm, mut delta, announced_name) = {
+    let (confirm, delta, announced_name) = {
       let Self {
         services,
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         pending_goodbye_reconfirm,
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-        pending_goodbye_overflow_since,
+        pending_goodbye_overflow,
         ..
       } = self;
       let Some(route) = services.get_mut(key) else {
@@ -1334,34 +1254,9 @@ where
       let (confirm, transition) = if collect_delta {
         #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
         let capture_emitted = {
-          let [p4, p6] = &mut *pending_goodbye_reconfirm;
-          let [ov4, ov6] = &mut *pending_goodbye_overflow_since;
-          let mut flags = [false, false];
-          for (flag, (attempt, (pending, ov))) in flags
-            .iter_mut()
-            .zip([(v4, (p4, ov4)), (v6, (p6, ov6))])
-          {
-            let FamilyAttempt::Accepted { at } = attempt else {
-              continue;
-            };
-            let check_at = at.min(now);
-            if let Some(since) = *ov
-              && check_at
-                .checked_duration_since(since)
-                .is_some_and(|age| age > retention)
-            {
-              *ov = None;
-            }
-            if !pending.is_empty() {
-              pending.retain(|entry| {
-                !check_at
-                  .checked_duration_since(entry.recorded_at)
-                  .is_some_and(|age| age > retention)
-              });
-            }
-            *flag = ov.is_some() || !pending.is_empty();
-          }
-          flags
+          let [ref p4, ref p6] = *pending_goodbye_reconfirm;
+          let [ov4, ov6] = *pending_goodbye_overflow;
+          [ov4 || !p4.is_empty(), ov6 || !p6.is_empty()]
         };
         #[cfg(not(any(feature = "alloc", feature = "std", feature = "no-atomic")))]
         let capture_emitted = [false, false];
@@ -1453,23 +1348,21 @@ where
         if let Some((ref emitted, [on4, on6], include_instance)) = transition.reconfirm_emitted {
           let records = route.proto.records();
           let [p4, p6] = pending_goodbye_reconfirm;
-          let [ov4, ov6] = *pending_goodbye_overflow_since;
+          let [ov4, ov6] = *pending_goodbye_overflow;
           for (family_idx, (delivered, pending, overflow_active)) in
-            [(on4, p4, ov4.is_some()), (on6, p6, ov6.is_some())]
-              .into_iter()
-              .enumerate()
+            [(on4, p4, ov4), (on6, p6, ov6)].into_iter().enumerate()
           {
             if !delivered {
               continue;
             }
             if !pending.is_empty() {
               let mut i = 0usize;
-              while let Some(reconfirmed) = pending.get(i).map(|entry| {
-                pending_identity_reconfirmed(&entry.identity, records, emitted, include_instance)
+              while let Some(reconfirmed) = pending.get(i).map(|id| {
+                pending_identity_reconfirmed(id, records, emitted, include_instance)
               }) {
                 if reconfirmed {
                   let matched = pending.remove(i);
-                  delta.merge_pending_identity(family_idx, records, matched.identity);
+                  delta.merge_pending_identity(family_idx, records, matched);
                 } else {
                   i = i.saturating_add(1);
                 }
@@ -1490,14 +1383,8 @@ where
         .then(|| (announced.handle(), route.name().clone()));
       (confirm, delta, announced_name)
     };
-    if let Some((announced_handle, name)) = announced_name
-      && self.reclaim_detached_goodbyes(announced_handle, &name)
-      && want_delta
-      && let Some(route) = self.services.get(key)
-      && !route.withdrawing
-    {
-      let confirmed = route.proto.confirmed_multicast_instance_exposure();
-      delta.merge_confirmed_multicast_instance(route.proto.records(), confirmed);
+    if let Some((announced_handle, name)) = announced_name {
+      let _ = self.reclaim_detached_goodbyes(announced_handle, &name);
     }
     // A confirm can INSTALL a rename handoff (a datagram parked across the
     // rename), and it lands after the rename's own drain, so the old name's

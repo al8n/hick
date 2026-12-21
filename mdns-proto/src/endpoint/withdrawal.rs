@@ -501,7 +501,6 @@ where
                 offered: offer,
                 identities,
               },
-              now,
             );
             return Some(WithdrawalTransmit::new(
               crate::service::multicast_dst(),
@@ -775,21 +774,31 @@ where
       v4
     }
 
-    /// Effective retention window for accepted goodbye identities and
-    /// per-family overflow fallback.
-    #[inline]
-    pub(crate) fn pending_goodbye_retention(&self) -> core::time::Duration {
-      self
-        .config
-        .relinquished_retention()
-        .max(PENDING_GOODBYE_MIN_RETENTION)
+    /// Clear pending goodbye reconfirmation entries and overflow fallback state
+    /// for any transport family whose driver self-send tracker currently holds
+    /// no live unsuperseded TTL=0 goodbye credits.
+    ///
+    /// Leaves in-flight goodbye offers untouched so a pipelined goodbye whose
+    /// send outcome has not yet been reported via
+    /// [`Self::note_withdrawal_result`] still promotes cleanly when confirmed.
+    pub fn clear_pending_goodbye_reconfirm(&mut self, clear_v4: bool, clear_v6: bool) {
+      let [p4, p6] = &mut self.pending_goodbye_reconfirm;
+      let [ov4, ov6] = &mut self.pending_goodbye_overflow;
+      if clear_v4 {
+        p4.clear();
+        *ov4 = false;
+      }
+      if clear_v6 {
+        p6.clear();
+        *ov6 = false;
+      }
     }
 
-    /// Record a per-family overflow watermark when bounded tracking evicts a
-    /// live goodbye offer or pending identity on `family_idx`.
-    fn note_pending_goodbye_overflow(&mut self, family_idx: usize, at: I) {
-      if let Some(slot) = self.pending_goodbye_overflow_since.get_mut(family_idx) {
-        *slot = Some(slot.map_or(at, |prev| prev.max(at)));
+    /// Arm per-family overflow fallback when bounded tracking evicts a live
+    /// goodbye offer or pending identity on `family_idx`.
+    fn note_pending_goodbye_overflow(&mut self, family_idx: usize) {
+      if let Some(slot) = self.pending_goodbye_overflow.get_mut(family_idx) {
+        *slot = true;
       }
     }
 
@@ -799,7 +808,6 @@ where
       &mut self,
       token: WithdrawalToken,
       offer: PendingGoodbyeOffer,
-      now: I,
     ) {
       if let Some((_, existing)) = self
         .in_flight_goodbye_offers
@@ -813,51 +821,40 @@ where
         let (_, evicted) = self.in_flight_goodbye_offers.remove(0);
         let [ev4, ev6] = evicted.offered;
         if ev4 {
-          self.note_pending_goodbye_overflow(0, now);
+          self.note_pending_goodbye_overflow(0);
         }
         if ev6 {
-          self.note_pending_goodbye_overflow(1, now);
+          self.note_pending_goodbye_overflow(1);
         }
       }
       self.in_flight_goodbye_offers.push((token, offer));
     }
 
     /// Record an accepted goodbye identity for `family_idx` (deduplicated, MRU
-    /// order, bounded by [`MAX_PENDING_GOODBYE_IDENTITIES`]). If eviction of a
-    /// still-live identity is required, arms the bounded per-family overflow
-    /// fallback so no live driver goodbye credit can escape invalidation.
+    /// order, bounded by [`MAX_PENDING_GOODBYE_IDENTITIES`]). If eviction is
+    /// required, arms the per-family overflow fallback so no live driver
+    /// goodbye credit can escape invalidation until the driver clears it via
+    /// [`Self::clear_pending_goodbye_reconfirm`].
     fn record_pending_goodbye_identity(
       &mut self,
       family_idx: usize,
       identity: PendingGoodbyeIdentity,
-      recorded_at: I,
     ) {
-      let retention = self.pending_goodbye_retention();
-      let mut overflow_at: Option<I> = None;
+      let mut overflowed = false;
       if let Some(list) = self.pending_goodbye_reconfirm.get_mut(family_idx) {
         if let Some(pos) = list
           .iter()
-          .position(|existing| existing.identity.same_identity(&identity))
+          .position(|existing| existing.same_identity(&identity))
         {
           let _ = list.remove(pos);
         } else if list.len() >= MAX_PENDING_GOODBYE_IDENTITIES {
-          list.retain(|existing| {
-            !recorded_at
-              .checked_duration_since(existing.recorded_at)
-              .is_some_and(|age| age > retention)
-          });
-          if list.len() >= MAX_PENDING_GOODBYE_IDENTITIES {
-            let evicted = list.remove(0);
-            overflow_at = Some(evicted.recorded_at.max(recorded_at));
-          }
+          let _ = list.remove(0);
+          overflowed = true;
         }
-        list.push(PendingGoodbyeEntry {
-          identity,
-          recorded_at,
-        });
+        list.push(identity);
       }
-      if let Some(at) = overflow_at {
-        self.note_pending_goodbye_overflow(family_idx, at);
+      if overflowed {
+        self.note_pending_goodbye_overflow(family_idx);
       }
     }
 
@@ -930,28 +927,17 @@ where
       {
         let (_, offer) = self.in_flight_goodbye_offers.remove(pos);
         let [off4, off6] = offer.offered;
-        let acc4 = match (off4, v4) {
-          (true, FamilyAttempt::Accepted { at }) => Some(at.max(now)),
-          _ => None,
-        };
-        let acc6 = match (off6, v6) {
-          (true, FamilyAttempt::Accepted { at }) => Some(at.max(now)),
-          _ => None,
-        };
-        if acc4.is_some() || acc6.is_some() {
+        let acc4 = off4 && matches!(v4, FamilyAttempt::Accepted { .. });
+        let acc6 = off6 && matches!(v6, FamilyAttempt::Accepted { .. });
+        if acc4 || acc6 {
           for identity in offer.identities {
-            match (acc4, acc6) {
-              (Some(at4), Some(at6)) => {
-                self.record_pending_goodbye_identity(0, identity.clone(), at4);
-                self.record_pending_goodbye_identity(1, identity, at6);
-              }
-              (Some(at4), None) => {
-                self.record_pending_goodbye_identity(0, identity, at4);
-              }
-              (None, Some(at6)) => {
-                self.record_pending_goodbye_identity(1, identity, at6);
-              }
-              (None, None) => {}
+            if acc4 && acc6 {
+              self.record_pending_goodbye_identity(0, identity.clone());
+              self.record_pending_goodbye_identity(1, identity);
+            } else if acc4 {
+              self.record_pending_goodbye_identity(0, identity);
+            } else {
+              self.record_pending_goodbye_identity(1, identity);
             }
           }
         }

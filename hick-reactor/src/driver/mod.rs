@@ -1261,18 +1261,35 @@ impl<N: Net> DriverState<N> {
         // renamed-away name's goodbye that a COMPLETE announcement of the new
         // name has superseded. Both are the endpoint's, gated on facts only it
         // holds, so the driver hands over the I/O outcome and nothing else.
-        let (confirm, delta) = endpoint.note_service_transmit_outcome_with_delta(
-          h,
-          StdInstant::now(),
-          fanout.v4,
-          fanout.v6,
-        );
-        if delta.has_v4() {
-          selfsend.supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+        let has_v4_gb = selfsend.has_goodbye_candidates(Family::V4);
+        let has_v6_gb = selfsend.has_goodbye_candidates(Family::V6);
+        if !has_v4_gb || !has_v6_gb {
+          endpoint.clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
         }
-        if delta.has_v6() {
-          selfsend.supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
-        }
+        let confirm = if has_v4_gb || has_v6_gb {
+          let (confirm, delta) = endpoint.note_service_transmit_outcome_with_delta(
+            h,
+            StdInstant::now(),
+            fanout.v4,
+            fanout.v6,
+          );
+          if has_v4_gb && delta.has_v4() {
+            selfsend
+              .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+          }
+          if has_v6_gb && delta.has_v6() {
+            selfsend
+              .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+          }
+          let clear_v4 = has_v4_gb && !selfsend.has_goodbye_candidates(Family::V4);
+          let clear_v6 = has_v6_gb && !selfsend.has_goodbye_candidates(Family::V6);
+          if clear_v4 || clear_v6 {
+            endpoint.clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+          }
+          confirm
+        } else {
+          endpoint.note_service_transmit_outcome(h, StdInstant::now(), fanout.v4, fanout.v6)
+        };
         let retire = confirm.retire_producer();
         budget.charge(fanout.sent_count());
         served_here = true;

@@ -5945,8 +5945,9 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
     false,
   );
 
-  // Replacement registers and partially announces on IPv4 BEFORE predecessor's
-  // final detached goodbye is accepted.
+  // Replacement registers and partially announces on IPv4 (IPv6 transiently
+  // fails) BEFORE predecessor's final detached goodbye is accepted, so
+  // `has_fully_announced` stays false and the detached goodbye stays queued.
   let repl = e
     .try_register_service(ServiceSpec::new(pred_recs), t)
     .unwrap();
@@ -5958,7 +5959,7 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
     repl,
     t,
     FamilyAttempt::Accepted { at: t },
-    FamilyAttempt::NoSocket,
+    FamilyAttempt::Refused { permanent: false },
   );
 
   // Drain all 3 rounds of predecessor's IPv4 detached goodbye and capture its
@@ -6018,19 +6019,22 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
     );
   }
   assert!(
-    e.pending_goodbye_overflow_since[0].is_some(),
+    e.pending_goodbye_overflow[0],
     "exceeding 256 distinct IPv4 identities must arm IPv4 overflow fallback"
   );
   assert!(
-    e.pending_goodbye_overflow_since[1].is_none(),
+    !e.pending_goodbye_overflow[1],
     "IPv6 was untouched and must not arm overflow fallback"
   );
 
-  // Replacement's next IPv4 confirmation (still inside retention) has no new
-  // exposure and predecessor's identities were evicted, yet overflow fallback
-  // emits a delta covering the replacement's actual IPv4 emitted records.
-  let next_t = e.poll_service_timeout(repl).expect("repl second announce").max(t);
-  t = next_t;
+  // Even after a long stall (e.g. 20s before an unsealed UDP credit seals),
+  // replacement's next IPv4 confirmation has no new exposure and predecessor's
+  // identities were evicted, yet overflow fallback emits a delta covering the
+  // replacement's actual IPv4 emitted records.
+  t = e
+    .poll_service_timeout(repl)
+    .expect("repl retry announce")
+    .max(t + core::time::Duration::from_secs(20));
   e.handle_service_timeout(repl, t).unwrap();
   assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
   let (_, delta) = e.note_service_transmit_outcome_with_delta(
@@ -6069,12 +6073,17 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   };
   assert!(!delta.invalidates_goodbye_v4(&other_gb));
 
-  // Once the pending retention window elapses past the burst, steady-state
-  // periodic announcements clear the overflow watermark and return empty deltas.
+  // Once the driver reports IPv4 goodbye credits have retired, overflow state
+  // and pending identities clear immediately and steady-state announces return
+  // empty deltas.
+  e.clear_pending_goodbye_reconfirm(true, false);
+  assert!(!e.pending_goodbye_overflow[0]);
+  assert!(e.pending_goodbye_reconfirm[0].is_empty());
+
   t = e
     .poll_service_timeout(repl)
     .expect("repl periodic refresh scheduled")
-    .max(t + e.pending_goodbye_retention() + core::time::Duration::from_secs(1));
+    .max(t);
   e.handle_service_timeout(repl, t).unwrap();
   assert!(e.poll_service_transmit(repl, t, &mut buf).unwrap().is_some());
   let (_, steady_delta) = e.note_service_transmit_outcome_with_delta(
@@ -6085,9 +6094,7 @@ fn goodbye_reconfirmation_survives_pending_identity_cap_overflow_and_recovers_af
   );
   assert!(
     steady_delta.is_empty(),
-    "steady-state refreshes after retention must clear overflow and return an empty delta"
+    "steady-state refreshes after driver clears retired credits must return an empty delta"
   );
-  assert!(e.pending_goodbye_overflow_since[0].is_none());
-  assert!(e.pending_goodbye_reconfirm[0].is_empty());
 }
 

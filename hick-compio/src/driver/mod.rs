@@ -991,21 +991,41 @@ impl State {
     v4: FamilyAttempt<StdInstant>,
     v6: FamilyAttempt<StdInstant>,
   ) -> TransmitConfirm {
-    let (confirm, delta) =
+    let has_v4_gb = self.selfsend.has_goodbye_candidates(Family::V4);
+    let has_v6_gb = self.selfsend.has_goodbye_candidates(Family::V6);
+    if !has_v4_gb || !has_v6_gb {
       self
         .endpoint
-        .note_service_transmit_outcome_with_delta(h, fallback_at, v4, v6);
-    if delta.has_v4() {
-      self
-        .selfsend
-        .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+        .clear_pending_goodbye_reconfirm(!has_v4_gb, !has_v6_gb);
     }
-    if delta.has_v6() {
+    if has_v4_gb || has_v6_gb {
+      let (confirm, delta) =
+        self
+          .endpoint
+          .note_service_transmit_outcome_with_delta(h, fallback_at, v4, v6);
+      if has_v4_gb && delta.has_v4() {
+        self
+          .selfsend
+          .supersede_goodbyes_where(Family::V4, |body| delta.invalidates_goodbye_v4(body));
+      }
+      if has_v6_gb && delta.has_v6() {
+        self
+          .selfsend
+          .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+      }
+      let clear_v4 = has_v4_gb && !self.selfsend.has_goodbye_candidates(Family::V4);
+      let clear_v6 = has_v6_gb && !self.selfsend.has_goodbye_candidates(Family::V6);
+      if clear_v4 || clear_v6 {
+        self
+          .endpoint
+          .clear_pending_goodbye_reconfirm(clear_v4, clear_v6);
+      }
+      confirm
+    } else {
       self
-        .selfsend
-        .supersede_goodbyes_where(Family::V6, |body| delta.invalidates_goodbye_v6(body));
+        .endpoint
+        .note_service_transmit_outcome(h, fallback_at, v4, v6)
     }
-    confirm
   }
 
   /// Confirm a previously polled query transmit so the proto layer advances its
