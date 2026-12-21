@@ -383,7 +383,7 @@ fn admits_ingress_witness_and_delivery_contract_is_falsifiable() {
       link,
       IfaceWitness::Lost,
     ),
-    Verdict::Refuse(Refuse::IfaceWitnessLost)
+    Verdict::Refuse(Refuse::LinkWitnessLost)
   );
 
   // 3 & 4. Declined and Blind destination witnesses follow the exact

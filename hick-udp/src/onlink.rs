@@ -200,12 +200,15 @@ pub fn collect_local_subnets_checked(iface_index: u32) -> (Vec<(IpAddr, u8)>, Fa
   resolve_family_subnets(iface_index, observed)
 }
 
+type SubnetList = Vec<(IpAddr, u8)>;
+type FamilySubnetsResult = (io::Result<SubnetList>, io::Result<SubnetList>);
+
 /// Pure resolver mapping an interface lookup carrying independent IPv4 and
 /// IPv6 address results into the combined subnet list and per-family status.
 pub(crate) fn resolve_family_subnets(
   iface_index: u32,
-  observed: InterfaceLookup<(io::Result<Vec<(IpAddr, u8)>>, io::Result<Vec<(IpAddr, u8)>>)>,
-) -> (Vec<(IpAddr, u8)>, FamilyEnumeration) {
+  observed: InterfaceLookup<FamilySubnetsResult>,
+) -> (SubnetList, FamilyEnumeration) {
   match observed {
     InterfaceLookup::Found((v4_res, v6_res)) => {
       let mut out = Vec::new();
@@ -490,17 +493,20 @@ mod tests;
 
 #[cfg(feature = "test-support")]
 mod forced {
-  use super::{ErrorKind, InterfaceLookup, IpAddr, io};
+  use super::{ErrorKind, FamilySubnetsResult, InterfaceLookup, IpAddr, SubnetList, io};
   use std::cell::RefCell;
+
+  /// Per-family forced subnet lookup outcome for [`force_family_enumeration_for_test`].
+  pub type ForcedFamilySubnets = Result<Vec<(IpAddr, u8)>, ErrorKind>;
 
   /// The forced answer: full-interface subnets, whole-interface error, or
   /// independent per-family outcomes (for testing mixed-family failures).
   enum ForcedAnswer {
-    Subnets(Vec<(IpAddr, u8)>),
+    Subnets(SubnetList),
     Error(ErrorKind),
     PerFamily {
-      v4: Result<Vec<(IpAddr, u8)>, ErrorKind>,
-      v6: Result<Vec<(IpAddr, u8)>, ErrorKind>,
+      v4: ForcedFamilySubnets,
+      v6: ForcedFamilySubnets,
     },
   }
 
@@ -543,11 +549,7 @@ mod forced {
   /// [`collect_local_subnets_checked`]: super::collect_local_subnets_checked
   /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
   pub fn force_family_enumeration_for_test(
-    forced: Option<(
-      u32,
-      Result<Vec<(IpAddr, u8)>, ErrorKind>,
-      Result<Vec<(IpAddr, u8)>, ErrorKind>,
-    )>,
+    forced: Option<(u32, ForcedFamilySubnets, ForcedFamilySubnets)>,
   ) {
     FORCED.with(|f| {
       *f.borrow_mut() = forced.map(|(idx, v4, v6)| (idx, ForcedAnswer::PerFamily { v4, v6 }));
@@ -596,7 +598,7 @@ mod forced {
 
   pub(super) fn forced_family_enumeration(
     iface_index: u32,
-  ) -> Option<InterfaceLookup<(io::Result<Vec<(IpAddr, u8)>>, io::Result<Vec<(IpAddr, u8)>>)>> {
+  ) -> Option<InterfaceLookup<FamilySubnetsResult>> {
     LAST.with(|l| l.set(Some(iface_index)));
     FORCED.with(|f| {
       f.borrow().as_ref().map(|(want, answer)| {
@@ -635,8 +637,8 @@ mod forced {
 
 #[cfg(feature = "test-support")]
 pub use forced::{
-  force_enumeration_error_for_test, force_enumeration_for_test, force_family_enumeration_for_test,
-  last_enumerated_interface_for_test,
+  ForcedFamilySubnets, force_enumeration_error_for_test, force_enumeration_for_test,
+  force_family_enumeration_for_test, last_enumerated_interface_for_test,
 };
 #[cfg(feature = "test-support")]
 use forced::{forced_enumeration, forced_family_enumeration};
