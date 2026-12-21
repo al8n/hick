@@ -158,10 +158,10 @@ where
   /// would otherwise pass the parent check.
   ///
   /// Returns [`RegisterServiceError::InvalidServiceType`] if `service_type` is
-  /// non-root but does not follow RFC 6763 §4.1.2 `<Service>.<Domain>`
-  /// structure (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a valid
-  /// underscore-prefixed ASCII service label and at least one `<Domain>`
-  /// label).
+  /// non-root but does not follow RFC 6763 §4.1.2 / §7.2 `<Service>.<Domain>`
+  /// structure (`_<app>._tcp.<domain>` or `_<app>._udp.<domain>` with a
+  /// 1-to-15-character underscore-prefixed ASCII service label and at least one
+  /// `<Domain>` label).
   ///
   /// Returns [`RegisterServiceError::ServiceTypeNotParent`] if `service_type`
   /// is not the parent label sequence of `instance` — i.e. `instance` is not

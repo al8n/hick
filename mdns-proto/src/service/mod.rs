@@ -41,6 +41,85 @@ cfg_heap! {
     expires_at: I,
   }
 
+  /// Latched suppression and RFC 6762 §6.1 negative-answer state for one
+  /// queued `PendingTransmitKind::Response`, isolated from any newer armed
+  /// `response_deadline` window.
+  #[derive(Debug, Clone)]
+  struct PendingResponseWindow<I> {
+    kas_hints: [Option<KasHint<I>>; KAS_RING_SIZE],
+    kas_next_slot: usize,
+    questioner_srcs: std::vec::Vec<core::net::SocketAddr>,
+    needs_nsec: bool,
+    positives_requested: bool,
+    /// `true` after a tight-buffer mixed response emitted its positive records
+    /// and deferred the mandatory §6.1 NSEC to an immediate follow-up datagram.
+    nsec_only: bool,
+  }
+
+  impl<I: Instant> PendingResponseWindow<I> {
+    const fn new() -> Self {
+      Self {
+        kas_hints: [None; KAS_RING_SIZE],
+        kas_next_slot: 0,
+        questioner_srcs: std::vec::Vec::new(),
+        needs_nsec: false,
+        positives_requested: false,
+        nsec_only: false,
+      }
+    }
+
+    fn clear(&mut self) {
+      self.kas_hints = [None; KAS_RING_SIZE];
+      self.kas_next_slot = 0;
+      self.questioner_srcs.clear();
+      self.needs_nsec = false;
+      self.positives_requested = false;
+      self.nsec_only = false;
+    }
+
+    fn prune_expired(&mut self, now: I) {
+      for slot in self.kas_hints.iter_mut() {
+        if let Some(hint) = slot
+          && hint.expires_at <= now
+        {
+          *slot = None;
+        }
+      }
+    }
+
+    fn merge_armed(
+      &mut self,
+      kas_hints: &mut [Option<KasHint<I>>; KAS_RING_SIZE],
+      kas_next_slot: &mut usize,
+      questioner_srcs: &mut std::vec::Vec<core::net::SocketAddr>,
+      needs_nsec: &mut bool,
+      positives_requested: &mut bool,
+    ) {
+      for src in questioner_srcs.drain(..) {
+        if !self.questioner_srcs.contains(&src) && self.questioner_srcs.len() < MAX_QUESTIONER_SRCS
+        {
+          self.questioner_srcs.push(src);
+        }
+      }
+      for slot in kas_hints.iter_mut() {
+        if let Some(hint) = slot.take()
+          && let Some(dst) = self.kas_hints.get_mut(self.kas_next_slot)
+        {
+          *dst = Some(hint);
+          self.kas_next_slot = self.kas_next_slot.saturating_add(1) % KAS_RING_SIZE;
+        }
+      }
+      *kas_next_slot = 0;
+      let armed_needs_nsec = core::mem::take(needs_nsec);
+      let armed_positives = core::mem::take(positives_requested);
+      self.needs_nsec |= armed_needs_nsec;
+      self.positives_requested |= armed_positives;
+      if armed_positives {
+        self.nsec_only = false;
+      }
+    }
+  }
+
   /// Number of KAS hints we'll remember at once (per service).
   const KAS_RING_SIZE: usize = 16;
 
@@ -833,13 +912,10 @@ cfg_heap! {
   /// `response_deadline` asked for something other than an absent RRtype at
   /// `records.instance()`.
   response_positives_requested: bool,
-  /// Latched value of `response_needs_nsec` for the `PendingTransmitKind::Response`
-  /// already queued in `pending_transmits`, kept separate so a new response
-  /// window armed before `poll_transmit` runs is not clobbered.
-  pending_response_needs_nsec: bool,
-  /// Latched value of `response_positives_requested` for the queued
-  /// `PendingTransmitKind::Response`.
-  pending_response_positives_requested: bool,
+  /// Latched suppression and §6.1 negative-answer state for the queued
+  /// `PendingTransmitKind::Response`, kept isolated from any newer armed
+  /// `response_deadline` window.
+  pending_response: PendingResponseWindow<I>,
   /// Test-only: silence [`Service::assert_no_live_commit_token`] so a test can
   /// drive the entry points the way a NON-COMPLIANT driver would and pin what
   /// the release-mode backstops actually do. Those backstops only exist for a
@@ -961,8 +1037,7 @@ where
       meta_known_answered: None,
       response_needs_nsec: false,
       response_positives_requested: false,
-      pending_response_needs_nsec: false,
-      pending_response_positives_requested: false,
+      pending_response: PendingResponseWindow::new(),
       #[cfg(test)]
       contract_assertions_off: false,
     }
@@ -1223,6 +1298,11 @@ where
   pub(crate) fn poll_timeout(&self) -> Option<I> {
     // a queued legacy unicast response is due immediately (no jitter).
     if !self.pending_legacy.is_empty() {
+      return self.last_now;
+    }
+    // A deferred standalone §6.1 NSEC follow-up (split from a tight-buffer
+    // mixed response) is due immediately once the positive datagram confirms.
+    if self.pending_response.nsec_only && self.awaiting_confirm.is_none() {
       return self.last_now;
     }
     // An unresolved conflict classification is due immediately too, and for a
@@ -1493,8 +1573,7 @@ where
     self.meta_known_answered = None;
     self.response_needs_nsec = false;
     self.response_positives_requested = false;
-    self.pending_response_needs_nsec = false;
-    self.pending_response_positives_requested = false;
+    self.pending_response.clear();
   }
 
   /// clear the state that is about a NAME, on a conflict-driven RENAME. The NEW
@@ -2335,7 +2414,7 @@ where
     // other clock-sensitive path is handed a `now` of its own and reads that.
     self.last_now = Some(now);
 
-    // Item 5: prune expired KAS hints.
+    // Item 5: prune expired KAS hints in both the armed and queued windows.
     for slot in self.kas_hints.iter_mut() {
       if let Some(hint) = slot
         && hint.expires_at <= now
@@ -2343,6 +2422,7 @@ where
         *slot = None;
       }
     }
+    self.pending_response.prune_expired(now);
 
     // The ONE place a probing service gives up its name, fed by the two RFC 6762
     // rules that can take it — which are different rules, over different inputs,
@@ -2803,9 +2883,13 @@ where
     // preserves both transmits — the old single-slot design would silently drop
     // the lifecycle transmit by overwriting it with Response (fix).
     if response_fired {
-      self.pending_response_needs_nsec |= core::mem::take(&mut self.response_needs_nsec);
-      self.pending_response_positives_requested |=
-        core::mem::take(&mut self.response_positives_requested);
+      self.pending_response.merge_armed(
+        &mut self.kas_hints,
+        &mut self.kas_next_slot,
+        &mut self.questioner_srcs,
+        &mut self.response_needs_nsec,
+        &mut self.response_positives_requested,
+      );
       self.push_pending(PendingTransmitKind::Response);
     }
     let _ = lifecycle_fired; // used for clarity
@@ -3066,6 +3150,9 @@ where
     }
     // which owner groups a Response actually emitted (after KAS).
     let mut resp_emitted = respond::EmittedRecords::default();
+    // Whether a mixed tight-buffer Response deferred its mandatory §6.1 NSEC
+    // to an immediate standalone follow-up datagram.
+    let mut resp_nsec_deferred = false;
     // Whether an Announcement's best-effort §6.1 instance NSEC survived into the
     // encoded message — read by the `AwaitingConfirm::Announcement` arm below,
     // which is where an announcement's emitted set is built.
@@ -3136,13 +3223,14 @@ where
         // The cost is sending a few extra records the single hinter
         // already had; the gain is closing the cross-source DoS
         // path where peer B's hint suppresses peer A's answer.
-        let single_questioner = self.questioner_srcs.len() <= 1;
-        let hints = self.kas_hints;
+        let single_questioner = self.pending_response.questioner_srcs.len() <= 1;
+        let hints = self.pending_response.kas_hints;
         let options = respond::ResponseOptions {
-          require_instance_nsec: self.pending_response_needs_nsec,
-          positives_requested: self.pending_response_positives_requested,
+          require_instance_nsec: self.pending_response.needs_nsec,
+          positives_requested: self.pending_response.positives_requested,
+          nsec_only: self.pending_response.nsec_only,
         };
-        let (encoded, emitted, suppressed) =
+        let (encoded, emitted, suppressed, nsec_deferred) =
           respond::write_announce_filtered(&self.records, buf, options, |rtype, rdata| {
             if !single_questioner {
               return false;
@@ -3187,6 +3275,7 @@ where
         #[cfg(not(all(feature = "stats", any(feature = "alloc", feature = "std"))))]
         let _ = suppressed;
         resp_emitted = emitted;
+        resp_nsec_deferred = nsec_deferred;
         debug!(
           target: "mdns_proto::service",
           handle = self.handle.raw(),
@@ -3196,9 +3285,13 @@ where
         encoded
       }
     };
-    // Encoding succeeded — NOW remove from the queue (peek-then-pop).
+    // Encoding succeeded — NOW remove from the queue (peek-then-pop), unless
+    // a tight-buffer mixed response still owes an immediate standalone §6.1
+    // NSEC follow-up.
     let kind = self.peek_pending();
-    self.pop_pending();
+    if !resp_nsec_deferred {
+      self.pop_pending();
+    }
     // the datagram has been
     // ENCODED, but no lifecycle state advances here. Map the queued kind to the
     // commit token the driver resolves via `note_transmit_outcome` — the SOLE
@@ -3222,13 +3315,17 @@ where
         )))
       }
       Some(PendingTransmitKind::Response) => {
-        // KAS state is per-response-cycle — clear the hint ring, questioner
-        // set, and latched negative-response requirements now that this
-        // Response consumed them.
-        self.kas_hints = [None; KAS_RING_SIZE];
-        self.questioner_srcs.clear();
-        self.pending_response_needs_nsec = false;
-        self.pending_response_positives_requested = false;
+        // Clear ONLY the consumed queued window (leaving any newly armed
+        // `response_deadline` window's `kas_hints` and `questioner_srcs`
+        // untouched). When a mixed tight-buffer response deferred its required
+        // NSEC, retain the queued window in `nsec_only` mode for the follow-up.
+        if resp_nsec_deferred {
+          self.pending_response.positives_requested = false;
+          self.pending_response.needs_nsec = true;
+          self.pending_response.nsec_only = true;
+        } else {
+          self.pending_response.clear();
+        }
         // §7.1: if KAS suppressed EVERY record (and no §6.1 negative NSEC was
         // emitted) the response is header-only — do not put an empty response
         // on the wire, and latch nothing.

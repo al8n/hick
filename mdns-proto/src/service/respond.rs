@@ -377,8 +377,12 @@ fn push_service_nsec<const COMP_N: usize>(
   b: &mut MessageBuilder<'_, COMP_N>,
   records: &ServiceRecords,
 ) -> bool {
-  b.try_with_checkpoint(|scope| push_service_nsec_required(scope, records))
-    .is_ok()
+  let (types, len) = instance_rrset_types_array(records);
+  let types = types.get(..len).unwrap_or(&INSTANCE_NSEC_TYPES);
+  b.try_with_checkpoint(|scope| {
+    scope.push_nsec_additional(records.instance(), records.ttl_secs(), types, true)
+  })
+  .is_ok()
 }
 
 /// Returns `true` when `records` publishes an RRset of `rtype` directly at
@@ -1518,9 +1522,15 @@ pub(crate) struct ResponseOptions {
   /// Whether at least one multicast question in this cycle asked for something
   /// other than an absent RRtype at `records.instance()` (e.g. PTR, SRV, TXT,
   /// host A/AAAA, ANY, or NSEC). When `false` and `require_instance_nsec` is
-  /// `true`, a tight buffer that cannot fit both supplementary positives and
-  /// the required NSEC falls back to encoding the required NSEC alone.
+  /// `true`, a fresh matching NSEC known-answer suppresses the whole response
+  /// up front, and a tight buffer that cannot fit both supplementary positives
+  /// and the required NSEC falls back to encoding the required NSEC alone.
   pub(crate) positives_requested: bool,
+  /// Emit only the required §6.1 instance NSEC (subject to §7.1 NSEC KAS)
+  /// without positive records — used for the follow-up datagram when a mixed
+  /// query's positive records already went out in a tight buffer that had no
+  /// room for the trailing NSEC.
+  pub(crate) nsec_only: bool,
 }
 
 fn write_lone_service_nsec(
@@ -1547,27 +1557,54 @@ fn write_lone_service_nsec(
 /// Write an announcement, suppressing records matching fresh KAS hints.
 ///
 /// `hint_matches(rtype, rdata)` is called for each candidate record; return
-/// `true` to suppress that record from the outgoing message. Returns the encoded
-/// length, which records were actually emitted, and how many candidate records
-/// were suppressed by §7.1 known-answer hints.
+/// `true` to suppress that record from the outgoing message. Returns:
+/// `(encoded_len, emitted_records, kas_suppressed_count, nsec_deferred)`.
 ///
-/// When `options.require_instance_nsec` is `true`, an RFC 6762 §6.1 instance
-/// NSEC is still emitted (unless suppressed by a fresh NSEC known-answer hint)
-/// even if §7.1 KAS suppresses every positive record.
+/// `nsec_deferred` is `true` only for a mixed cycle (`require_instance_nsec`
+/// and `positives_requested`) where positive answers filled `out` and the
+/// mandatory §6.1 NSEC did not fit in the remaining space; the caller keeps the
+/// response queued in `nsec_only` mode so the required negative answer goes out
+/// in the follow-up datagram.
 pub(crate) fn write_announce_filtered<F>(
   records: &ServiceRecords,
   out: &mut [u8],
   options: ResponseOptions,
   mut hint_matches: F,
-) -> Result<(usize, EmittedRecords, u64), EncodeError>
+) -> Result<(usize, EmittedRecords, u64, bool), EncodeError>
 where
   F: FnMut(ResourceType, &[u8]) -> bool,
 {
   let mut scratch: std::vec::Vec<u8> = std::vec::Vec::new();
   let mut kas_suppressed = 0u64;
   let mut nsec_checked_not_suppressed = false;
+  let absent_only = options.require_instance_nsec && !options.positives_requested;
 
-  let primary = (|| -> Result<(usize, EmittedRecords), EncodeError> {
+  // For absent-only cycles or split NSEC-only follow-ups, check §7.1 NSEC
+  // known-answer suppression up front before touching supplementary positive
+  // records: if the querier already holds our fresh matching NSEC, the only
+  // requested answer is known and suppression is independent of `out.len()`.
+  if options.nsec_only || absent_only {
+    scratch.clear();
+    write_emitted_nsec_identity(records, &mut scratch);
+    if hint_matches(ResourceType::Nsec, &scratch) {
+      let header = crate::wire::Header::new().with_flags(
+        crate::wire::Flags::new()
+          .with_response(true)
+          .with_authoritative(true),
+      );
+      let b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+        MessageBuilder::try_new(out, header)?;
+      let n = b.finish()?;
+      return Ok((n, EmittedRecords::default(), 1, false));
+    }
+    if options.nsec_only {
+      let (n, emitted) = write_lone_service_nsec(records, out)?;
+      return Ok((n, emitted, 0, false));
+    }
+    nsec_checked_not_suppressed = true;
+  }
+
+  let primary = (|| -> Result<(usize, EmittedRecords, bool), EncodeError> {
     let header = crate::wire::Header::new().with_flags(
       crate::wire::Flags::new()
         .with_response(true)
@@ -1575,6 +1612,7 @@ where
     );
     let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> = MessageBuilder::try_new(out, header)?;
     let mut emitted = EmittedRecords::default();
+    let mut nsec_deferred = false;
 
     // PTR — canonical: the target name in case-folded WIRE form (length-octet +
     // label bytes …, root 0x00), which is what the one decoder yields for an
@@ -1695,18 +1733,21 @@ where
     // (`options.require_instance_nsec`), unless a fresh §7.1 NSEC known-answer
     // hint already suppresses it.
     if !emitted.is_empty() || options.require_instance_nsec {
-      scratch.clear();
-      write_emitted_nsec_identity(records, &mut scratch);
-      if hint_matches(ResourceType::Nsec, &scratch) {
+      let nsec_suppressed = if nsec_checked_not_suppressed {
+        false
+      } else {
+        scratch.clear();
+        write_emitted_nsec_identity(records, &mut scratch);
+        hint_matches(ResourceType::Nsec, &scratch)
+      };
+      if nsec_suppressed {
         kas_suppressed = kas_suppressed.saturating_add(1);
       } else if emitted.is_empty() {
-        nsec_checked_not_suppressed = true;
         push_service_nsec_required(&mut b, records)?;
         emitted.nsec = true;
       } else if push_service_nsec(&mut b, records) {
         emitted.nsec = true;
-      } else if options.require_instance_nsec && !options.positives_requested {
-        nsec_checked_not_suppressed = true;
+      } else if absent_only {
         // Every question in this cycle asked `records.instance()` for an absent
         // type, and the supplementary positives filled `out` before the
         // required NSEC could fit. Signal the fallback below to roll back those
@@ -1714,35 +1755,24 @@ where
         return Err(EncodeError::BufferTooSmall(
           crate::error::BufferTooSmallDetail::new(out.len().saturating_add(1), out.len()),
         ));
+      } else if options.require_instance_nsec {
+        // Mixed cycle: requested positive answers fit in `out`, while the
+        // mandatory §6.1 NSEC did not fit in the remaining bytes. Emit the
+        // positive datagram now and signal the caller to send the required NSEC
+        // in an immediate follow-up datagram.
+        nsec_deferred = true;
       }
     }
 
     let n = b.finish()?;
-    Ok((n, emitted))
+    Ok((n, emitted, nsec_deferred))
   })();
 
   match primary {
-    Ok((n, emitted)) => Ok((n, emitted, kas_suppressed)),
-    Err(EncodeError::BufferTooSmall(_))
-      if options.require_instance_nsec && !options.positives_requested =>
-    {
-      if !nsec_checked_not_suppressed {
-        scratch.clear();
-        write_emitted_nsec_identity(records, &mut scratch);
-        if hint_matches(ResourceType::Nsec, &scratch) {
-          let header = crate::wire::Header::new().with_flags(
-            crate::wire::Flags::new()
-              .with_response(true)
-              .with_authoritative(true),
-          );
-          let b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
-            MessageBuilder::try_new(out, header)?;
-          let n = b.finish()?;
-          return Ok((n, EmittedRecords::default(), kas_suppressed.saturating_add(1)));
-        }
-      }
+    Ok((n, emitted, nsec_deferred)) => Ok((n, emitted, kas_suppressed, nsec_deferred)),
+    Err(EncodeError::BufferTooSmall(_)) if absent_only => {
       let (n, emitted) = write_lone_service_nsec(records, out)?;
-      Ok((n, emitted, kas_suppressed))
+      Ok((n, emitted, kas_suppressed, false))
     }
     Err(e) => Err(e),
   }

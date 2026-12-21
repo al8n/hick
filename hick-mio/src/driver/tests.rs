@@ -1019,10 +1019,7 @@ fn a_delivered_withdrawal_round_bumps_goodbyes_tx() {
     return;
   };
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-goodbye-stats._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-gb-stats._tcp.local.", 8080))
     .expect("register_service");
   if !test_support::drive_to_advertised(&mut mdns, handle) {
     return;
@@ -1088,10 +1085,7 @@ fn a_withdrawal_where_one_family_delivers_while_the_other_is_refused() {
     return;
   }
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-goodbye-mixed._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-gb-mixed._tcp.local.", 8080))
     .expect("register_service");
   if !test_support::drive_to_advertised(&mut mdns, handle) {
     return;
@@ -1159,7 +1153,7 @@ fn a_withdrawal_that_never_delivers_still_reaches_idle_with_degraded_families() 
   };
   let handle = mdns
     .register_service(test_support::service_spec(
-      "_hick-mio-goodbye-refused._tcp.local.",
+      "_hm-gb-refused._tcp.local.",
       8080,
     ))
     .expect("register_service");
@@ -1367,7 +1361,7 @@ fn assert_goodbye_wire_spacing(kind: &str, wire_times: &[Instant], ceiling_floor
 #[test]
 fn a_stalled_goodbye_keeps_the_next_rounds_wire_gap() {
   let Some((mut mdns, ceiling_floor, already_on_wire)) =
-    advertised_then_withdrawn("_hick-mio-goodbye-gap._tcp.local.")
+    advertised_then_withdrawn("_hm-gb-gap._tcp.local.")
   else {
     return;
   };
@@ -1395,7 +1389,7 @@ fn a_stalled_goodbye_keeps_the_next_rounds_wire_gap() {
 #[test]
 fn a_goodbye_stalled_into_its_ceiling_still_waits_for_the_final_attempt() {
   let Some((mut mdns, ceiling_floor, already_on_wire)) =
-    advertised_then_withdrawn("_hick-mio-goodbye-ceiling._tcp.local.")
+    advertised_then_withdrawn("_hm-gb-ceiling._tcp.local.")
   else {
     return;
   };
@@ -2315,10 +2309,7 @@ fn a_refused_probe_does_not_advance_the_probe_sequence() {
     return;
   };
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-refused._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-refused._tcp.local.", 8080))
     .expect("register_service");
   mdns
     .sockets
@@ -2409,10 +2400,7 @@ fn a_probe_one_of_two_families_carried_advances_the_sequence() {
     return;
   }
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-partial._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-partial._tcp.local.", 8080))
     .expect("register_service");
   mdns
     .sockets
@@ -2537,7 +2525,7 @@ fn a_rename_leaves_no_transmit_still_awaiting_a_confirm() {
   let Some(mut mdns) = test_support::loopback_mdns_v4_only() else {
     return;
   };
-  let ty = "_hick-mio-rnreset._tcp.local.";
+  let ty = "_hm-rnreset._tcp.local.";
   let old = format!("resetme.{ty}");
   let handle = mdns
     .register_service(test_support::named_service_spec("resetme", ty, 8080))
@@ -2897,7 +2885,7 @@ fn a_transient_all_family_failure_retries_and_never_retires() {
   };
   let handle = mdns
     .register_service(test_support::service_spec(
-      "_hick-mio-transient._tcp.local.",
+      "_hm-transient._tcp.local.",
       8081,
     ))
     .expect("register_service");
@@ -2977,10 +2965,7 @@ fn an_emsgsize_below_the_hard_limit_never_retires_a_sustained_producer() {
     return;
   };
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-pathmtu._tcp.local.",
-      8085,
-    ))
+    .register_service(test_support::service_spec("_hm-pathmtu._tcp.local.", 8085))
     .expect("register_service");
   for family in [Family::V4, Family::V6] {
     mdns.sockets.force_send_emsgsize_for_test(family, true);
@@ -3045,10 +3030,7 @@ fn a_service_the_other_family_can_serve_is_never_retired() {
     return;
   };
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-halfbig._tcp.local.",
-      8082,
-    ))
+    .register_service(test_support::service_spec("_hm-halfbig._tcp.local.", 8082))
     .expect("register_service");
   // Only IPv6 refuses. IPv4 multicast on loopback works everywhere this suite
   // runs, so every round is `{v4: Sent, v6: TooLarge}` — a datagram that
@@ -3099,7 +3081,7 @@ fn an_undeliverable_one_shot_reply_costs_the_reply_and_not_the_service() {
   let Some(mut mdns) = test_support::loopback_mdns_v4_only() else {
     return;
   };
-  let ty = "_hick-mio-bigreply._tcp.local.";
+  let ty = "_hm-bigreply._tcp.local.";
   let handle = mdns
     .register_service(test_support::service_spec(ty, 8083))
     .expect("register_service");
@@ -4289,7 +4271,7 @@ fn a_degraded_claim_still_admits_our_own_echo_that_predates_its_credit() {
     return;
   };
   mdns.sockets.force_no_rx_time_for_test();
-  let body = legacy_query_datagram("_hick-mio-legacy-echo._tcp.local.");
+  let body = legacy_query_datagram("_hm-legacy-echo._tcp.local.");
   let survived = credits_after_our_own_echo(&mut mdns, &mut poll, &body);
   mdns.deregister().expect("deregister");
   let Some(survived) = survived else {
@@ -4486,7 +4468,7 @@ fn a_response_processed_after_the_drain_crossed_the_window_is_not_collected() {
 #[test]
 #[cfg(feature = "stats")]
 fn a_duplicate_question_after_the_drain_crossed_the_window_spends_no_slot() {
-  const QNAME: &str = "_hick-mio-late-dup._tcp.local.";
+  const QNAME: &str = "_hm-late-dup._tcp.local.";
 
   let Some((mut mdns, mut poll)) = registered_v4_only() else {
     return;
@@ -4575,7 +4557,7 @@ fn the_wire_gate_is_weighed_at_the_send_not_at_the_tick() {
   }
   mdns
     .register_service(test_support::service_spec(
-      "_hick-mio-gate-anchor._tcp.local.",
+      "_hm-gate-anchor._tcp.local.",
       8080,
     ))
     .expect("register_service");
@@ -4818,8 +4800,7 @@ fn advertised_service(
 /// the only path that creates a withdrawal from inside a tick.
 #[test]
 fn a_goodbye_begun_in_stage_seven_is_scheduled_from_stage_seven() {
-  let Some((mut mdns, handle, already_on_wire)) =
-    advertised_service("_hick-mio-slow-tick._tcp.local.")
+  let Some((mut mdns, handle, already_on_wire)) = advertised_service("_hm-slow-tick._tcp.local.")
   else {
     return;
   };
@@ -4940,10 +4921,7 @@ fn a_paid_family_carries_no_goodbye_while_the_blocked_one_retries() {
     return;
   }
   let handle = mdns
-    .register_service(test_support::service_spec(
-      "_hick-mio-goodbye-debt._tcp.local.",
-      8080,
-    ))
+    .register_service(test_support::service_spec("_hm-gb-debt._tcp.local.", 8080))
     .expect("register_service");
   if !test_support::drive_to_advertised(&mut mdns, handle) {
     return;
@@ -5009,8 +4987,7 @@ fn a_paid_family_carries_no_goodbye_while_the_blocked_one_retries() {
 /// on quietly measuring against the wrong number.
 #[test]
 fn the_endpoints_goodbye_budget_is_what_the_tests_restate() {
-  let Some((mut mdns, handle, _)) = advertised_service("_hick-mio-goodbye-budget._tcp.local.")
-  else {
+  let Some((mut mdns, handle, _)) = advertised_service("_hm-gb-budget._tcp.local.") else {
     return;
   };
   mdns.unregister_service(handle);
@@ -5088,8 +5065,7 @@ fn a_question_drawn_past_the_callers_window_never_reaches_the_wire() {
   }
   let handle = mdns
     .start_query(
-      test_support::query_spec("_hick-mio-late-question._tcp.local.")
-        .with_timeout(CALLER_QUERY_WINDOW),
+      test_support::query_spec("_hm-late-q._tcp.local.").with_timeout(CALLER_QUERY_WINDOW),
     )
     .expect("start_query");
   let deadline = mdns
@@ -5342,7 +5318,7 @@ fn the_withdrawal_seam_supersedes_outstanding_credits() {
   };
   let handle = mdns
     .register_service(test_support::service_spec(
-      "_hick-mio-generation._tcp.local.",
+      "_hm-generation._tcp.local.",
       8080,
     ))
     .expect("register_service");
@@ -5415,7 +5391,7 @@ fn a_registration_leaves_a_live_services_credits_observable() {
   // route asserts, and contradicts nothing it asserts either.
   mdns
     .register_service(test_support::service_spec(
-      "_hick-mio-unrelated._tcp.local.",
+      "_hm-unrelated._tcp.local.",
       8081,
     ))
     .expect("register_service");
