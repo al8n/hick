@@ -1518,11 +1518,56 @@ impl Refuse {
 /// established the link. Everything a caller puts in these lists is read as
 /// evidence about the BOUND interface; a caller that adds a prefix which is in
 /// fact on every interface weakens that reading, and no gate here can tell.
+/// Whether the bound interface's local addresses were actually enumerated, or
+/// whether enumeration failed / was unavailable.
+///
+/// Separates "enumeration succeeded and confirmed zero addresses"
+/// ([`Self::Known`] with an empty slice) from "enumeration failed or was
+/// unavailable" ([`Self::Unenumerated`]). RFC 6762 §11's destination check
+/// treats the two differently: an interface confirmed to hold no addresses
+/// holds no unicast destination, whereas an unreadable interface falls back
+/// conservatively on the residual.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum LocalAddrs<'a> {
+  /// Enumeration succeeded (possibly empty when the interface currently carries
+  /// no addresses).
+  Known(&'a [(IpAddr, u8)]),
+  /// Enumeration failed or was unavailable (e.g. an interrupted OS dump or
+  /// interface index `0`).
+  Unenumerated,
+}
+
+impl<'a> LocalAddrs<'a> {
+  /// Returns `true` when enumeration succeeded (even if the slice is empty).
+  #[inline]
+  #[must_use]
+  pub const fn is_known(self) -> bool {
+    matches!(self, Self::Known(_))
+  }
+
+  /// Returns `true` when enumeration failed or was unavailable.
+  #[inline]
+  #[must_use]
+  pub const fn is_unenumerated(self) -> bool {
+    matches!(self, Self::Unenumerated)
+  }
+
+  /// Borrow the enumerated addresses, or an empty slice when unenumerated.
+  #[inline]
+  #[must_use]
+  pub const fn as_slice(self) -> &'a [(IpAddr, u8)] {
+    match self {
+      Self::Known(addrs) => addrs,
+      Self::Unenumerated => &[],
+    }
+  }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BoundLink<'a> {
   iface: u32,
   is_loopback: bool,
-  local_addrs: &'a [(IpAddr, u8)],
+  local_addrs: LocalAddrs<'a>,
   onlink_prefixes: &'a [(IpAddr, u8)],
 }
 
@@ -1532,6 +1577,10 @@ impl<'a> BoundLink<'a> {
   /// `is_loopback_interface`, for a hosted driver),
   /// and `local_addrs` are the addresses configured on it (see
   /// `hick-udp`'s `collect_local_subnets`).
+  ///
+  /// An empty slice is treated as [`LocalAddrs::Unenumerated`] for backward
+  /// compatibility; callers that can distinguish a confirmed-empty interface
+  /// from an enumeration failure should construct via [`Self::from_parts`].
   ///
   /// **This constructor ALIASES the two lists**: the addresses this host holds
   /// are also handed to the source arm as if they were the interface's on-link
@@ -1543,10 +1592,15 @@ impl<'a> BoundLink<'a> {
   /// them.
   #[inline]
   pub const fn new(iface: u32, is_loopback: bool, local_addrs: &'a [(IpAddr, u8)]) -> Self {
+    let state = if local_addrs.is_empty() {
+      LocalAddrs::Unenumerated
+    } else {
+      LocalAddrs::Known(local_addrs)
+    };
     Self {
       iface,
       is_loopback,
-      local_addrs,
+      local_addrs: state,
       onlink_prefixes: local_addrs,
     }
   }
@@ -1554,17 +1608,39 @@ impl<'a> BoundLink<'a> {
   /// The two lists from separate sources: `local_addrs` for the destination
   /// test, `onlink_prefixes` for §11's source comparison.
   ///
-  /// Nothing in this workspace calls it yet — it exists so that supplying real
-  /// on-link prefixes is a change to a driver's bind and refresh, and not a
-  /// change to this boundary's shape. A caller that reads a route table for
-  /// them must decide what an unreadable table means; the fail-closed reading
-  /// (an empty list, so the source arm admits nothing) is the one consistent
-  /// with `hick-udp`'s `collect_local_subnets`.
+  /// An empty `local_addrs` slice is treated as [`LocalAddrs::Unenumerated`];
+  /// use [`Self::from_parts`] to pass a confirmed-empty snapshot
+  /// (`LocalAddrs::Known(&[])`) distinctly from an enumeration failure.
   #[inline]
   pub const fn with_onlink_prefixes(
     iface: u32,
     is_loopback: bool,
     local_addrs: &'a [(IpAddr, u8)],
+    onlink_prefixes: &'a [(IpAddr, u8)],
+  ) -> Self {
+    let state = if local_addrs.is_empty() {
+      LocalAddrs::Unenumerated
+    } else {
+      LocalAddrs::Known(local_addrs)
+    };
+    Self {
+      iface,
+      is_loopback,
+      local_addrs: state,
+      onlink_prefixes,
+    }
+  }
+
+  /// Construct a [`BoundLink`] carrying an explicit [`LocalAddrs`] state
+  /// alongside the interface's on-link prefixes, so "enumeration confirmed no
+  /// local addresses" (`LocalAddrs::Known(&[])`) and "could not enumerate local
+  /// addresses" (`LocalAddrs::Unenumerated`) reach [`admits_ingress`] as
+  /// distinct inputs.
+  #[inline]
+  pub const fn from_parts(
+    iface: u32,
+    is_loopback: bool,
+    local_addrs: LocalAddrs<'a>,
     onlink_prefixes: &'a [(IpAddr, u8)],
   ) -> Self {
     Self {
@@ -1606,6 +1682,13 @@ impl<'a> BoundLink<'a> {
   /// destination test compares addresses and never masks.
   #[inline]
   pub const fn local_addrs(&self) -> &'a [(IpAddr, u8)] {
+    self.local_addrs.as_slice()
+  }
+
+  /// Whether local addresses were confirmed-enumerated (possibly empty) or
+  /// could not be enumerated.
+  #[inline]
+  pub const fn local_addrs_state(&self) -> LocalAddrs<'a> {
     self.local_addrs
   }
 
@@ -2162,16 +2245,28 @@ pub fn admits_ingress(
     // means the enumeration succeeded, so a destination missing from it is a
     // real "not ours" until the next refresh. That fails closed for at most
     // `SUBNET_REFRESH_INTERVAL` and heals itself; see this module's header.
-    DestinationWitness::Witnessed(dst) if link.local_addrs().is_empty() => {
+    DestinationWitness::Witnessed(dst) if link.local_addrs_state().is_unenumerated() => {
       match classify_unheld(dst, link) {
-        Refuse::DestinationNotHeld => source_arm(
-          src,
-          link,
-          iface,
-          provenance,
-          Admit::UnenumeratedDestination,
-          Refuse::SourceOffLink,
-        ),
+        Refuse::DestinationNotHeld => {
+          // Subnet-directed broadcast arithmetic is deliberately absent from
+          // `classify_unheld`, so while local addresses are unenumerated but
+          // IPv4 on-link prefix evidence remains, an IPv4 residual destination
+          // could be a subnet-directed broadcast (e.g. `192.168.1.255`) that
+          // `source_arm` would otherwise admit. Refuse IPv4 residuals
+          // conservatively instead of admitting non-mDNS broadcast traffic.
+          if dst.is_ipv4() && has_ipv4_prefix(link.onlink_prefixes()) {
+            Verdict::Refuse(Refuse::DestinationNotHeld)
+          } else {
+            source_arm(
+              src,
+              link,
+              iface,
+              provenance,
+              Admit::UnenumeratedDestination,
+              Refuse::SourceOffLink,
+            )
+          }
+        }
         named => Verdict::Refuse(named),
       }
     }
@@ -2249,6 +2344,12 @@ pub fn admits_ingress(
       ),
     },
   }
+}
+
+/// Whether `prefixes` carries at least one IPv4 prefix entry.
+#[inline]
+fn has_ipv4_prefix(prefixes: &[(IpAddr, u8)]) -> bool {
+  prefixes.iter().any(|(addr, _)| addr.is_ipv4())
 }
 
 /// §11's source arm as a [`Verdict`]: `admit` when the source is on-link,

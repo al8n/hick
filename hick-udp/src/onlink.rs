@@ -22,13 +22,17 @@
 //! each of its residuals costs.
 
 use std::{
+  io::{self, ErrorKind},
   net::{IpAddr, SocketAddr},
   time::{Duration, Instant},
 };
 
 pub use hick_onlink::{
-  Admit, BoundLink, DestinationWitness, IfaceWitness, LinkDelivery, Refuse, Verdict, admits_ingress,
+  Admit, BoundLink, DestinationWitness, IfaceWitness, LinkDelivery, LocalAddrs, Refuse, Verdict,
+  admits_ingress,
 };
+
+use crate::multicast::{InterfaceLookup, lookup_interface};
 
 /// Whether **this crate's own** [`recv_with_meta`](crate::recv_with_meta)
 /// reports the interface a datagram from `src`'s address family arrived on. The
@@ -97,25 +101,113 @@ pub const fn reports_rx_interface(src: SocketAddr) -> bool {
 /// attribute, and both consumers work unchanged once `getifs` reports it. A
 /// loopback-BOUND endpoint is unaffected — `is_bound_address` holds the whole
 /// `127.0.0.0/8` block for it regardless of what was enumerated.
-pub fn collect_local_subnets(iface_index: u32) -> Vec<(IpAddr, u8)> {
+/// Enumerate the addresses + prefix lengths configured on `iface_index`,
+/// propagating OS enumeration failures honestly via [`InterfaceLookup`].
+///
+/// * `iface_index == 0` returns [`ErrorKind::InvalidInput`] (index `0` names
+///   no interface and must never stand in for every NIC).
+/// * A missing interface returns [`ErrorKind::NotFound`].
+/// * An interface that exists and currently reports no IPv4/IPv6 addresses
+///   returns `Ok(Vec::new())` — distinct from an enumeration error (`Err`).
+/// * Any failure reading the interface or either address family propagates
+///   with the OS [`ErrorKind`] preserved.
+pub fn try_collect_local_subnets(iface_index: u32) -> io::Result<Vec<(IpAddr, u8)>> {
   #[cfg(feature = "test-support")]
   if let Some(forced) = forced_enumeration(iface_index) {
     return forced;
   }
-  let mut out = Vec::new();
   if iface_index == 0 {
-    return out;
+    return Err(io::Error::new(
+      ErrorKind::InvalidInput,
+      "interface index 0 names no interface",
+    ));
   }
-  let Ok(Some(iface)) = getifs::interface_by_index(iface_index) else {
-    return out;
+  resolve_local_subnets(
+    iface_index,
+    lookup_interface(iface_index, |iface| {
+      let mut out = Vec::new();
+      for n in iface.ipv4_addrs()? {
+        out.push((IpAddr::V4(n.addr()), n.prefix_len()));
+      }
+      for n in iface.ipv6_addrs()? {
+        out.push((IpAddr::V6(n.addr()), n.prefix_len()));
+      }
+      Ok((!out.is_empty()).then_some(out))
+    }),
+  )
+}
+
+/// Map an [`InterfaceLookup`] of an interface's local subnets into an explicit
+/// `io::Result`, preserving confirmed-empty (`Ok(Vec::new())`) separately from
+/// lookup errors (`Err`).
+pub(crate) fn resolve_local_subnets(
+  iface_index: u32,
+  observed: InterfaceLookup<Vec<(IpAddr, u8)>>,
+) -> io::Result<Vec<(IpAddr, u8)>> {
+  match observed {
+    InterfaceLookup::Found(addrs) => Ok(addrs),
+    InterfaceLookup::Addressless => Ok(Vec::new()),
+    InterfaceLookup::NoSuchInterface => Err(io::Error::new(
+      ErrorKind::NotFound,
+      format!("interface index {iface_index} not found"),
+    )),
+    InterfaceLookup::LookupFailed(e) => Err(io::Error::new(
+      e.kind(),
+      format!("looking up local subnets of interface {iface_index}: {e}"),
+    )),
+  }
+}
+
+/// Enumerate `iface_index`'s configured subnets together with whether
+/// enumeration succeeded (`true` = confirmed addresses, possibly empty;
+/// `false` = enumeration failed or `iface_index == 0`, so [`LocalAddrs::Unenumerated`]).
+///
+/// Logs a warning when a non-zero interface lookup fails so transient `EINTR`
+/// or OS errors are never silently collapsed into absence.
+pub fn collect_local_subnets_checked(iface_index: u32) -> (Vec<(IpAddr, u8)>, bool) {
+  match try_collect_local_subnets(iface_index) {
+    Ok(addrs) => (addrs, true),
+    Err(_e) => {
+      if iface_index != 0 {
+        hick_trace::warn!(
+          interface_index = iface_index,
+          error = %_e,
+          error_kind = ?_e.kind(),
+          "failed to enumerate local subnets for RFC 6762 §11 snapshot; \
+           marking interface addresses as unenumerated"
+        );
+      }
+      (Vec::new(), false)
+    }
+  }
+}
+
+/// Build a [`BoundLink`] from a driver's `(local_subnets, enumerated)`
+/// snapshot pair so a confirmed-empty interface (`LocalAddrs::Known(&[])`) and
+/// a failed enumeration (`LocalAddrs::Unenumerated`) reach [`admits_ingress`]
+/// as distinct inputs.
+#[inline]
+pub const fn bound_link_from_snapshot<'a>(
+  iface: u32,
+  is_loopback: bool,
+  local_subnets: &'a [(IpAddr, u8)],
+  enumerated: bool,
+) -> BoundLink<'a> {
+  let local_addrs = if !local_subnets.is_empty() || enumerated {
+    LocalAddrs::Known(local_subnets)
+  } else {
+    LocalAddrs::Unenumerated
   };
-  if let Ok(v4) = iface.ipv4_addrs() {
-    out.extend(v4.iter().map(|n| (IpAddr::V4(n.addr()), n.prefix_len())));
-  }
-  if let Ok(v6) = iface.ipv6_addrs() {
-    out.extend(v6.iter().map(|n| (IpAddr::V6(n.addr()), n.prefix_len())));
-  }
-  out
+  BoundLink::from_parts(iface, is_loopback, local_addrs, local_subnets)
+}
+
+/// Backward-compatible wrapper returning only the enumerated subnet vector
+/// (collapsing errors to an empty vector after logging via
+/// [`collect_local_subnets_checked`]). Prefer [`try_collect_local_subnets`] or
+/// [`collect_local_subnets_checked`] whenever the caller feeds
+/// [`admits_ingress`].
+pub fn collect_local_subnets(iface_index: u32) -> Vec<(IpAddr, u8)> {
+  collect_local_subnets_checked(iface_index).0
 }
 
 /// How long a snapshot of the bound interface's prefixes may be trusted before
@@ -180,18 +272,107 @@ fn refresh_subnets_if_stale_at(
   refresh_at_inner(iface_index, subnets, refreshed_at, now)
 }
 
-fn refresh_at_inner(
+/// Re-read `iface_index`'s prefixes and enumeration-success flag if
+/// `refreshed_at` has aged past [`SUBNET_REFRESH_INTERVAL`]. Returns whether a
+/// read happened.
+///
+/// Updates both `subnets` and `enumerated` together via
+/// [`collect_local_subnets_checked`] so a confirmed-empty interface
+/// (`enumerated = true`) and a failed enumeration (`enumerated = false`) reach
+/// [`admits_ingress`] as distinct inputs via [`bound_link_from_snapshot`].
+pub fn refresh_subnet_snapshot_if_stale(
   iface_index: u32,
   subnets: &mut Vec<(IpAddr, u8)>,
+  enumerated: &mut bool,
+  refreshed_at: &mut Instant,
+) -> bool {
+  refresh_subnet_snapshot_at_inner(
+    iface_index,
+    subnets,
+    enumerated,
+    refreshed_at,
+    Instant::now(),
+  )
+}
+
+/// [`refresh_subnet_snapshot_if_stale`] with the clock supplied for tests.
+#[cfg(feature = "test-support")]
+pub fn refresh_subnet_snapshot_if_stale_at(
+  iface_index: u32,
+  subnets: &mut Vec<(IpAddr, u8)>,
+  enumerated: &mut bool,
+  refreshed_at: &mut Instant,
+  now: Instant,
+) -> bool {
+  refresh_subnet_snapshot_at_inner(iface_index, subnets, enumerated, refreshed_at, now)
+}
+
+fn refresh_subnet_snapshot_at_inner(
+  iface_index: u32,
+  subnets: &mut Vec<(IpAddr, u8)>,
+  enumerated: &mut bool,
   refreshed_at: &mut Instant,
   now: Instant,
 ) -> bool {
   if now.saturating_duration_since(*refreshed_at) < SUBNET_REFRESH_INTERVAL {
     return false;
   }
-  *subnets = collect_local_subnets(iface_index);
+  let (next, ok) = collect_local_subnets_checked(iface_index);
+  *subnets = next;
+  *enumerated = ok;
   *refreshed_at = now;
   true
+}
+
+fn refresh_at_inner(
+  iface_index: u32,
+  subnets: &mut Vec<(IpAddr, u8)>,
+  refreshed_at: &mut Instant,
+  now: Instant,
+) -> bool {
+  let mut enumerated = false;
+  refresh_subnet_snapshot_at_inner(iface_index, subnets, &mut enumerated, refreshed_at, now)
+}
+
+/// Determine whether `iface_index` names a loopback interface, propagating OS
+/// enumeration errors honestly via [`InterfaceLookup`].
+///
+/// * `iface_index == 0` returns [`ErrorKind::InvalidInput`].
+/// * A missing interface returns [`ErrorKind::NotFound`].
+/// * A lookup error propagates with its original [`ErrorKind`].
+pub fn try_is_loopback_interface(iface_index: u32) -> io::Result<bool> {
+  if iface_index == 0 {
+    return Err(io::Error::new(
+      ErrorKind::InvalidInput,
+      "interface index 0 names no interface",
+    ));
+  }
+  resolve_is_loopback(
+    iface_index,
+    lookup_interface(iface_index, |iface| {
+      Ok(Some(iface.flags().contains(getifs::Flags::LOOPBACK)))
+    }),
+  )
+}
+
+/// Map an [`InterfaceLookup<bool>`] for loopback detection into an explicit
+/// `io::Result`.
+pub(crate) fn resolve_is_loopback(
+  iface_index: u32,
+  observed: InterfaceLookup<bool>,
+) -> io::Result<bool> {
+  match observed {
+    InterfaceLookup::Found(is_loopback) => Ok(is_loopback),
+    InterfaceLookup::Addressless => Ok(false),
+    InterfaceLookup::NoSuchInterface => Err(io::Error::new(
+      ErrorKind::NotFound,
+      format!("interface index {iface_index} not found"),
+    )),
+    InterfaceLookup::LookupFailed(e) => Err(io::Error::new(
+      e.kind(),
+      format!("looking up loopback flag of interface {iface_index}: {e}"),
+    )),
+  }
 }
 
 /// Whether `iface_index` names the loopback interface, which is what opens the
@@ -200,15 +381,24 @@ fn refresh_at_inner(
 /// Resolved once at bind time by the driver, never inside the rule. An index of
 /// `0`, an interface that could not be read, or one without the loopback flag
 /// all answer `false` — the exception is a widening, so anything unproven must
-/// not open it.
+/// not open it. Non-zero lookup errors emit a `warn!` rather than collapsing
+/// silently; callers needing the exact error should use
+/// [`try_is_loopback_interface`].
 pub fn is_loopback_interface(iface_index: u32) -> bool {
-  if iface_index == 0 {
-    return false;
+  match try_is_loopback_interface(iface_index) {
+    Ok(flag) => flag,
+    Err(_e) => {
+      if iface_index != 0 {
+        hick_trace::warn!(
+          interface_index = iface_index,
+          error = %_e,
+          error_kind = ?_e.kind(),
+          "failed to read loopback flag for interface; defaulting to non-loopback"
+        );
+      }
+      false
+    }
   }
-  matches!(
-    getifs::interface_by_index(iface_index),
-    Ok(Some(ref iface)) if iface.flags().contains(getifs::Flags::LOOPBACK)
-  )
 }
 
 #[cfg(test)]
@@ -216,62 +406,72 @@ mod tests;
 
 #[cfg(feature = "test-support")]
 mod forced {
-  use super::IpAddr;
+  use super::{ErrorKind, IpAddr, io};
   use std::cell::RefCell;
 
-  /// The forced answer: which interface it applies to, and its prefixes.
-  type Forced = Option<(u32, Vec<(IpAddr, u8)>)>;
+  /// The forced answer: either a list of prefixes for `iface_index` or a
+  /// simulated enumeration error kind (e.g. `ErrorKind::Interrupted`).
+  enum ForcedAnswer {
+    Subnets(Vec<(IpAddr, u8)>),
+    Error(ErrorKind),
+  }
+
+  /// The forced answer: which interface it applies to, and its outcome.
+  type Forced = Option<(u32, ForcedAnswer)>;
 
   thread_local! {
     static FORCED: RefCell<Forced> = const { RefCell::new(None) };
     static LAST: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
   }
 
-  /// Make [`collect_local_subnets`] on this thread answer `subnets` for
-  /// `iface_index`, and an EMPTY list for any other index, instead of reading
-  /// the host.
+  /// Make [`try_collect_local_subnets`] / [`collect_local_subnets`] on this
+  /// thread answer `Ok(subnets)` for `iface_index`, and an EMPTY `Ok(vec![])`
+  /// for any other index, instead of reading the host.
   ///
-  /// The only way to drive an interface RENUMBERING through a driver's real
-  /// receive path: a test cannot change the host's addressing, and a snapshot
-  /// swapped in by hand would prove the field is read rather than that the
-  /// refresh reads it.
-  ///
-  /// Keyed on the index ON PURPOSE. An answer independent of the interface
-  /// asked for would keep a test green while production refreshed interface 0,
-  /// or a foreign interface — which is precisely the wrong-field wiring such a
-  /// test exists to detect. [`last_enumerated_interface_for_test`] exposes what
-  /// was actually asked, so the test can assert it rather than infer it.
-  ///
-  /// Thread-local so concurrent tests do not collide, and behind `test-support`
-  /// so no shipped build can reach it.
-  ///
+  /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
   /// [`collect_local_subnets`]: super::collect_local_subnets
-  /// [`last_enumerated_interface_for_test`]: super::last_enumerated_interface_for_test
   pub fn force_enumeration_for_test(forced: Option<(u32, Vec<(IpAddr, u8)>)>) {
-    FORCED.with(|f| *f.borrow_mut() = forced);
+    FORCED.with(|f| {
+      *f.borrow_mut() = forced.map(|(idx, subnets)| (idx, ForcedAnswer::Subnets(subnets)));
+    });
     LAST.with(|l| l.set(None));
   }
 
-  /// The interface index most recently passed to [`collect_local_subnets`] on
-  /// this thread, or `None` if it has not been called since the last
-  /// [`force_enumeration_for_test`].
+  /// Make [`try_collect_local_subnets`] on this thread return `Err(kind)` for
+  /// `iface_index`, so tests can drive genuine enumeration failures (e.g.
+  /// `ErrorKind::Interrupted`) through the real refresh and §11 gate path.
   ///
-  /// [`collect_local_subnets`]: super::collect_local_subnets
+  /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
+  pub fn force_enumeration_error_for_test(forced: Option<(u32, ErrorKind)>) {
+    FORCED.with(|f| {
+      *f.borrow_mut() = forced.map(|(idx, kind)| (idx, ForcedAnswer::Error(kind)));
+    });
+    LAST.with(|l| l.set(None));
+  }
+
+  /// The interface index most recently passed to [`try_collect_local_subnets`]
+  /// on this thread, or `None` if it has not been called since the last forced
+  /// setup.
+  ///
+  /// [`try_collect_local_subnets`]: super::try_collect_local_subnets
   pub fn last_enumerated_interface_for_test() -> Option<u32> {
     LAST.with(std::cell::Cell::get)
   }
 
-  pub(super) fn forced_enumeration(iface_index: u32) -> Option<Vec<(IpAddr, u8)>> {
+  pub(super) fn forced_enumeration(iface_index: u32) -> Option<io::Result<Vec<(IpAddr, u8)>>> {
     LAST.with(|l| l.set(Some(iface_index)));
     FORCED.with(|f| {
-      f.borrow().as_ref().map(|(want, subnets)| {
+      f.borrow().as_ref().map(|(want, answer)| {
         if *want == iface_index {
-          subnets.clone()
+          match answer {
+            ForcedAnswer::Subnets(subnets) => Ok(subnets.clone()),
+            ForcedAnswer::Error(kind) => Err(io::Error::new(*kind, "forced enumeration failure")),
+          }
         } else {
           // A different interface genuinely has different addresses. Answering
           // the caller's own snapshot here is what would hide a refresh aimed at
           // the wrong one.
-          Vec::new()
+          Ok(Vec::new())
         }
       })
     })
@@ -281,4 +481,6 @@ mod forced {
 #[cfg(feature = "test-support")]
 use forced::forced_enumeration;
 #[cfg(feature = "test-support")]
-pub use forced::{force_enumeration_for_test, last_enumerated_interface_for_test};
+pub use forced::{
+  force_enumeration_error_for_test, force_enumeration_for_test, last_enumerated_interface_for_test,
+};

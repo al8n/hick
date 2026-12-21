@@ -1,6 +1,16 @@
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use core::{
+  net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+  num::NonZeroU32,
+};
+use std::io::{self, ErrorKind};
 
-use super::{collect_local_subnets, is_loopback_interface, reports_rx_interface};
+use crate::multicast::InterfaceLookup;
+
+use super::{
+  Admit, DestinationWitness, IfaceWitness, LocalAddrs, Refuse, Verdict, admits_ingress,
+  bound_link_from_snapshot, collect_local_subnets, is_loopback_interface, reports_rx_interface,
+  resolve_is_loopback, resolve_local_subnets, try_collect_local_subnets, try_is_loopback_interface,
+};
 
 /// `ip` as a port-5353 peer. IPv6 peers built this way carry scope id `0`, the
 /// "no zone" a global source has.
@@ -49,4 +59,152 @@ fn reports_rx_interface_answers_for_this_crates_own_receive_path() {
   // IPv6 is provable on every supported target through that path, so a zero
   // index there is always a failed proof and never silence.
   assert!(crate::reports_rx_interface_v6());
+}
+
+#[test]
+fn try_collect_local_subnets_propagates_lookup_states_honestly() {
+  assert!(matches!(
+    try_collect_local_subnets(0),
+    Err(e) if e.kind() == ErrorKind::InvalidInput
+  ));
+  assert!(matches!(
+    try_collect_local_subnets(u32::MAX),
+    Err(e) if e.kind() == ErrorKind::NotFound
+  ));
+
+  let sample = vec![(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 24)];
+  assert!(matches!(
+    resolve_local_subnets(3, InterfaceLookup::Found(sample.clone())),
+    Ok(got) if got == sample
+  ));
+  assert!(matches!(
+    resolve_local_subnets(3, InterfaceLookup::Addressless),
+    Ok(got) if got.is_empty()
+  ));
+  assert!(matches!(
+    resolve_local_subnets(3, InterfaceLookup::NoSuchInterface),
+    Err(e) if e.kind() == ErrorKind::NotFound
+  ));
+  assert!(matches!(
+    resolve_local_subnets(
+      3,
+      InterfaceLookup::LookupFailed(io::Error::new(ErrorKind::Interrupted, "EINTR"))
+    ),
+    Err(e) if e.kind() == ErrorKind::Interrupted
+  ));
+}
+
+#[test]
+fn try_is_loopback_interface_propagates_lookup_states_honestly() {
+  assert!(matches!(
+    try_is_loopback_interface(0),
+    Err(e) if e.kind() == ErrorKind::InvalidInput
+  ));
+  assert!(matches!(
+    try_is_loopback_interface(u32::MAX),
+    Err(e) if e.kind() == ErrorKind::NotFound
+  ));
+  assert!(matches!(
+    resolve_is_loopback(3, InterfaceLookup::Found(true)),
+    Ok(true)
+  ));
+  assert!(matches!(
+    resolve_is_loopback(3, InterfaceLookup::Found(false)),
+    Ok(false)
+  ));
+  assert!(matches!(
+    resolve_is_loopback(3, InterfaceLookup::NoSuchInterface),
+    Err(e) if e.kind() == ErrorKind::NotFound
+  ));
+  assert!(matches!(
+    resolve_is_loopback(
+      3,
+      InterfaceLookup::LookupFailed(io::Error::new(ErrorKind::Interrupted, "EINTR"))
+    ),
+    Err(e) if e.kind() == ErrorKind::Interrupted
+  ));
+}
+
+#[test]
+fn bound_link_from_snapshot_distinguishes_confirmed_empty_from_unenumerated() {
+  let Some(iface) = NonZeroU32::new(3) else {
+    return;
+  };
+  let src = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+    5353,
+    0,
+    3,
+  ));
+  let dst = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+
+  let confirmed_empty = bound_link_from_snapshot(3, false, &[], true);
+  assert_eq!(confirmed_empty.local_addrs_state(), LocalAddrs::Known(&[]));
+  assert_eq!(
+    admits_ingress(
+      src,
+      DestinationWitness::Witnessed(dst),
+      None,
+      confirmed_empty,
+      IfaceWitness::Witnessed(iface),
+    ),
+    Verdict::Refuse(Refuse::DestinationNotHeld)
+  );
+
+  let unenumerated = bound_link_from_snapshot(3, false, &[], false);
+  assert_eq!(unenumerated.local_addrs_state(), LocalAddrs::Unenumerated);
+  assert_eq!(
+    admits_ingress(
+      src,
+      DestinationWitness::Witnessed(dst),
+      None,
+      unenumerated,
+      IfaceWitness::Witnessed(iface),
+    ),
+    Verdict::Admit(Admit::UnenumeratedDestination)
+  );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn refresh_subnet_snapshot_distinguishes_empty_success_from_eintr_error() {
+  use std::time::{Duration, Instant};
+
+  let now = Instant::now();
+  let mut subnets = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), 24)];
+  let mut known = true;
+  let mut refreshed_at = now;
+
+  // Forced confirmed-empty enumeration keeps `known == true`.
+  super::force_enumeration_for_test(Some((3, Vec::new())));
+  let Some(later) = now.checked_add(Duration::from_secs(2)) else {
+    return;
+  };
+  assert!(super::refresh_subnet_snapshot_if_stale_at(
+    3,
+    &mut subnets,
+    &mut known,
+    &mut refreshed_at,
+    later,
+  ));
+  assert!(subnets.is_empty());
+  assert!(known);
+
+  // Forced EINTR lookup failure flips `known` to `false` (Unenumerated).
+  super::force_enumeration_error_for_test(Some((3, ErrorKind::Interrupted)));
+  let Some(even_later) = later.checked_add(Duration::from_secs(2)) else {
+    super::force_enumeration_for_test(None);
+    return;
+  };
+  assert!(super::refresh_subnet_snapshot_if_stale_at(
+    3,
+    &mut subnets,
+    &mut known,
+    &mut refreshed_at,
+    even_later,
+  ));
+  assert!(subnets.is_empty());
+  assert!(!known);
+
+  super::force_enumeration_for_test(None);
 }

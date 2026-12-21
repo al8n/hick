@@ -4,8 +4,8 @@ use core::{
 };
 
 use super::{
-  Admit, BoundLink, DestinationWitness, IfaceWitness, LinkDelivery, LinkProvenance, Refuse,
-  Verdict, addr_in_subnet, admits_ingress, arrived_on_bound_interface, is_mdns_group,
+  Admit, BoundLink, DestinationWitness, IfaceWitness, LinkDelivery, LinkProvenance, LocalAddrs,
+  Refuse, Verdict, addr_in_subnet, admits_ingress, arrived_on_bound_interface, is_mdns_group,
   src_on_local_link,
 };
 
@@ -4011,29 +4011,11 @@ fn a_bound_interface_of_zero_grants_arm_one_and_never_the_seed() {
   );
 }
 
-/// **KNOWN WRONG, pinned deliberately, and NOT this branch's to fix.**
-///
-/// `classify_unheld` names only `255.255.255.255` as a broadcast — a
-/// subnet-directed `192.168.1.255` and an operator-configured one need
-/// arithmetic over a prefix, which `is_bound_address` documents as wrong in
-/// three separate directions — so both stay in the `DestinationNotHeld`
-/// residual. The empty-snapshot arm defers that residual, so a link whose
-/// `local_addrs` are empty while its `onlink_prefixes` are not admits an
-/// in-prefix source to a directed broadcast as `Admit::UnenumeratedDestination`.
-///
-/// **Verified identical on the base commit** (`ae1504e`): both trees return
-/// `Admit(UnenumeratedDestination)` for the case below. This branch narrowed
-/// that arm — every class `classify_unheld` NAMES is now refused there rather
-/// than deferred — so it made the deferral set strictly smaller and left this
-/// case exactly where it found it. Recording it here rather than fixing it
-/// keeps the two separable: closing it means teaching the destination partition
-/// a broadcast it currently, and deliberately, does not compute.
-///
-/// The split-list constructor is what makes it reachable at all, since
-/// `BoundLink::new` aliases the two lists and an empty `local_addrs` therefore
-/// implies an empty `onlink_prefixes`. Nothing in this workspace calls it yet.
+/// An unenumerated local-address snapshot paired with retained IPv4 on-link
+/// prefixes refuses IPv4 residual destinations conservatively so subnet-directed
+/// broadcast (`192.168.1.255`) is never admitted as protocol input.
 #[test]
-fn a_directed_broadcast_survives_an_empty_snapshot_which_is_a_known_gap() {
+fn a_directed_broadcast_is_refused_under_unenumerated_snapshot_with_ipv4_prefixes() {
   static NO_LOCAL: [(IpAddr, u8); 0] = [];
   static ONLINK: [(IpAddr, u8); 1] = [(OUR_V4_ADDR, 24u8)];
   assert_eq!(
@@ -4044,13 +4026,11 @@ fn a_directed_broadcast_survives_an_empty_snapshot_which_is_a_known_gap() {
       BoundLink::with_onlink_prefixes(BOUND, false, &NO_LOCAL, &ONLINK),
       witnessed(BOUND)
     ),
-    Verdict::Admit(Admit::UnenumeratedDestination),
-    "KNOWN WRONG, pre-existing and identical on the base commit: the residual \
-     defers a directed broadcast because `classify_unheld` computes no such \
-     class. Fixing it flips this assertion to a refusal"
+    Verdict::Refuse(Refuse::DestinationNotHeld),
+    "while local_addrs is unenumerated and IPv4 on-link prefixes remain, an \
+     IPv4 residual (including a subnet-directed broadcast) must be refused"
   );
-  // What is NOT wrong, and what this branch did change: the classes the address
-  // settles are refused on the same link rather than deferred with it.
+  // Named classes remain classified explicitly on the same link.
   assert_eq!(
     admits_ingress(
       on_subnet(),
@@ -4060,7 +4040,63 @@ fn a_directed_broadcast_survives_an_empty_snapshot_which_is_a_known_gap() {
       witnessed(BOUND)
     ),
     Verdict::Refuse(Refuse::BroadcastAddressed),
-    "the limited broadcast IS named, so an empty snapshot no longer excuses it"
+    "the limited broadcast IS named, so an unenumerated snapshot refuses it as BroadcastAddressed"
+  );
+  // Group arm one is unaffected by the conservative IPv4 residual refusal.
+  assert_eq!(
+    admits_ingress(
+      on_subnet(),
+      DestinationWitness::Witnessed(V4_GROUP),
+      None,
+      BoundLink::with_onlink_prefixes(BOUND, false, &NO_LOCAL, &ONLINK),
+      witnessed(BOUND)
+    ),
+    Verdict::Admit(Admit::MdnsGroup),
+  );
+}
+
+/// A confirmed-empty interface (`LocalAddrs::Known(&[])`) holds zero addresses
+/// and must NOT take the `Unenumerated` fallback arm, whereas a failed
+/// enumeration (`LocalAddrs::Unenumerated`) still takes it for non-IPv4-prefix
+/// residuals such as a link-local IPv6 peer on the proven link.
+#[test]
+fn confirmed_empty_local_addrs_refuses_residual_instead_of_deferring() {
+  static EMPTY: [(IpAddr, u8); 0] = [];
+  let ll_src = scoped(LINK_LOCAL, BOUND);
+
+  assert_eq!(
+    admits_ingress(
+      ll_src,
+      DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
+      None,
+      BoundLink::from_parts(BOUND, false, LocalAddrs::Known(&EMPTY), &EMPTY),
+      witnessed(BOUND),
+    ),
+    Verdict::Refuse(Refuse::DestinationNotHeld),
+    "confirmed-empty local addresses must refuse an unheld unicast destination \
+     rather than admitting via UnenumeratedDestination"
+  );
+  assert_eq!(
+    admits_ingress(
+      ll_src,
+      DestinationWitness::Witnessed(LL_UNICAST_V6_DST),
+      None,
+      BoundLink::from_parts(BOUND, false, LocalAddrs::Unenumerated, &EMPTY),
+      witnessed(BOUND),
+    ),
+    Verdict::Admit(Admit::UnenumeratedDestination),
+    "failed enumeration (Unenumerated) still defers the non-IPv4 residual to source_arm"
+  );
+  // Group arm one still admits regardless of whether local addresses are empty.
+  assert_eq!(
+    admits_ingress(
+      ll_src,
+      DestinationWitness::Witnessed(V6_GROUP),
+      None,
+      BoundLink::from_parts(BOUND, false, LocalAddrs::Known(&EMPTY), &EMPTY),
+      witnessed(BOUND),
+    ),
+    Verdict::Admit(Admit::MdnsGroup),
   );
 }
 

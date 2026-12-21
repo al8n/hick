@@ -41,7 +41,7 @@ use crate::platform;
 /// enumeration and an addressless interface arrive at every caller as "that
 /// interface does not exist", which is a claim neither one supports.
 #[derive(Debug)]
-enum InterfaceLookup<T> {
+pub(crate) enum InterfaceLookup<T> {
   /// The interface exists and reports at least one address of the family asked
   /// for; the payload is whatever the caller needed out of that list.
   Found(T),
@@ -59,7 +59,7 @@ enum InterfaceLookup<T> {
 /// `select` returns `None` for a family with no addresses, which becomes
 /// [`InterfaceLookup::Addressless`]: every caller here wants an empty list read
 /// as an absence rather than as a payload it then has to re-check.
-fn lookup_interface<T>(
+pub(crate) fn lookup_interface<T>(
   idx: u32,
   select: impl FnOnce(&getifs::Interface) -> std::io::Result<Option<T>>,
 ) -> InterfaceLookup<T> {

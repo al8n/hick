@@ -15,7 +15,7 @@ use hick_trace::*;
 use hick_udp::{
   Family, MulticastOptionsV4, MulticastOptionsV6,
   interfaces::{has_addr_in, pick_default_interface_index},
-  onlink::{collect_local_subnets, is_loopback_interface},
+  onlink::{collect_local_subnets_checked, is_loopback_interface},
   try_bind_v4, try_bind_v6, try_join_v4, try_join_v6,
 };
 use mdns_proto::{
@@ -166,7 +166,9 @@ impl Endpoint {
       let mut st = inner.state.borrow_mut();
       st.bound_interface = interface_index;
       st.bound_is_loopback = is_loopback_interface(interface_index);
-      st.local_subnets = collect_local_subnets(interface_index);
+      let (subnets, known) = collect_local_subnets_checked(interface_index);
+      st.local_subnets = subnets;
+      st.local_subnets_known = known;
     }
 
     let driver_fut = run(inner.clone(), sock_v4, sock_v6);

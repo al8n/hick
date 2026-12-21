@@ -646,6 +646,7 @@ impl Mdns {
         selfsend,
         recv_buf,
         local_subnets,
+        local_subnets_known,
         bound_interface,
         bound_is_loopback,
         subnets_refreshed_at,
@@ -732,7 +733,12 @@ impl Mdns {
       // §11 compares against the interface's configuration as it is, so the
       // snapshot is re-read once it ages past the shared interval. One clock
       // read per datagram; one enumeration per interval at most.
-      onlink::refresh_subnets_if_stale(*bound_interface, local_subnets, subnets_refreshed_at);
+      onlink::refresh_subnet_snapshot_if_stale(
+        *bound_interface,
+        local_subnets,
+        local_subnets_known,
+        subnets_refreshed_at,
+      );
       // NOT the hop limit: RFC 6762 §11's receive test is stated exhaustively
       // and is about the destination address. Inbound TTL appears in the RFC
       // once, explaining why responses SHOULD be SENT at 255 for the benefit of
@@ -745,7 +751,12 @@ impl Mdns {
         peer,
         destination,
         meta.delivery(),
-        onlink::BoundLink::new(*bound_interface, *bound_is_loopback, local_subnets),
+        onlink::bound_link_from_snapshot(
+          *bound_interface,
+          *bound_is_loopback,
+          local_subnets,
+          *local_subnets_known,
+        ),
         iface_witness,
       );
       let admitted = verdict.is_admit();
