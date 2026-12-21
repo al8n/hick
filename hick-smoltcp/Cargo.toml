@@ -47,7 +47,10 @@ smoltcp = { version = "0.14", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-smoltcp = { version = "0.14", default-features = false, features = ["alloc"] }
+# Do not enable `smoltcp/alloc` here: Cargo unifies `managed/alloc` into
+# `embassy-net 0.9`'s transitive `smoltcp 0.13` without enabling `smoltcp 0.13`'s
+# own `alloc` feature, which breaks `smoltcp 0.13`'s `SocketSet` match. Tests
+# use an inline `TestLoopback` `Device` instead.
 rand = { workspace = true, features = [
   "std",
   "std_rng",
