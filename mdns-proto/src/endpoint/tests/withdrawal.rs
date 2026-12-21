@@ -6131,7 +6131,7 @@ fn pipelined_in_flight_goodbye_offer_reconfirms_without_breaking_kas_filtering()
     RenameGoodbyeHandoff {
       records: recs.clone(),
       owned: [full_inst.clone(), full_inst.clone()],
-      multicast: [full_inst.clone(), full_inst],
+      multicast: [full_inst.clone(), full_inst.clone()],
     },
     t,
     false,
