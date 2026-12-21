@@ -79,6 +79,31 @@ mod tests_slab {
     let _ = Pool::insert(&mut p, 7).unwrap();
     assert!(!Pool::is_empty(&p));
   }
+
+  #[test]
+  fn slab_cursor_matches_iter_and_stops_at_remaining() {
+    // Large pre-allocated capacity with only two sparse live entries: the
+    // cursor must visit both in iter() order and stop as soon as `remaining`
+    // hits zero rather than scanning empty tail capacity.
+    let mut p: slab::Slab<u32> = Pool::with_capacity(1024).unwrap();
+    let k0 = Pool::insert(&mut p, 10).unwrap();
+    let k1 = Pool::insert(&mut p, 20).unwrap();
+    let k2 = Pool::insert(&mut p, 30).unwrap();
+    assert_eq!(Pool::try_remove(&mut p, k1), Some(20));
+
+    let mut cur = Pool::cursor(&p);
+    assert_eq!(Pool::next_entry(&p, &mut cur), Some((k0, &10)));
+    assert_eq!(Pool::next_entry(&p, &mut cur), Some((k2, &30)));
+    assert_eq!(Pool::next_entry(&p, &mut cur), None);
+    assert_eq!(Pool::next_entry(&p, &mut cur), None);
+
+    let mut cur = Pool::cursor(&p);
+    while let Some((_, v)) = Pool::next_entry_mut(&mut p, &mut cur) {
+      *v += 5;
+    }
+    assert_eq!(Pool::get(&p, k0), Some(&15));
+    assert_eq!(Pool::get(&p, k2), Some(&35));
+  }
 }
 
 #[allow(clippy::unwrap_used)]
@@ -175,5 +200,40 @@ mod tests_array_pool {
     assert_eq!(p.try_remove(2), Some(30));
     assert!(p.is_empty());
     assert_eq!(p.iter().next(), None);
+  }
+
+  #[test]
+  fn array_pool_cursor_preserves_fifo_order_for_shared_and_mut_walks() {
+    let mut zero: ArrayPool<u32, 0> = Pool::new();
+    let mut zcur = zero.cursor();
+    assert_eq!(zero.next_entry(&mut zcur), None);
+    assert_eq!(zero.next_entry_mut(&mut zcur), None);
+
+    let mut p: ArrayPool<u32, 3> = Pool::new();
+    let k0 = p.insert(10).unwrap();
+    let k1 = p.insert(20).unwrap();
+    let k2 = p.insert(30).unwrap();
+    assert_eq!(p.try_remove(k0), Some(10));
+    let k0_reused = p.insert(40).unwrap();
+    assert_eq!(k0_reused, 0);
+
+    let mut cur = p.cursor();
+    assert_eq!(p.next_entry(&mut cur), Some((k1, &20)));
+    assert_eq!(p.next_entry(&mut cur), Some((k2, &30)));
+    assert_eq!(p.next_entry(&mut cur), Some((k0_reused, &40)));
+    assert_eq!(p.next_entry(&mut cur), None);
+
+    let mut cur = p.cursor();
+    let mut visited = [0usize; 3];
+    let mut n = 0usize;
+    while let Some((k, v)) = p.next_entry_mut(&mut cur) {
+      visited[n] = k;
+      *v += 1;
+      n += 1;
+    }
+    assert_eq!(visited, [k1, k2, k0_reused]);
+    assert_eq!(p.get(k1), Some(&21));
+    assert_eq!(p.get(k2), Some(&31));
+    assert_eq!(p.get(k0_reused), Some(&41));
   }
 }

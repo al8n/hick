@@ -4,6 +4,19 @@
 //! support multiple storage strategies — `slab::Slab` on alloc-capable targets,
 //! or caller-defined types — without baking any one choice into the API.
 
+/// Opaque resumption cursor for [`Pool::next_entry`] and
+/// [`Pool::next_entry_mut`].
+///
+/// Lets a caller step through live entries in [`Pool::iter`] order without
+/// holding a borrow of the pool across pauses and without re-walking earlier
+/// entries. A cursor is valid only while the pool is not mutated structurally
+/// (no inserts or removals) between steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolCursor {
+  pos: usize,
+  remaining: usize,
+}
+
 /// Pre-allocated storage for a uniform data type.
 pub trait Pool<V> {
   /// The error type raised when capacity is exhausted or invariants are violated.
@@ -78,6 +91,50 @@ pub trait Pool<V> {
   #[inline]
   fn preserves_insertion_order(&self) -> bool {
     false
+  }
+
+  /// Returns a fresh [`PoolCursor`] positioned at the start of [`Pool::iter`]
+  /// order.
+  #[inline]
+  fn cursor(&self) -> PoolCursor {
+    PoolCursor {
+      pos: 0,
+      remaining: self.len(),
+    }
+  }
+
+  /// Advances `cursor` by one live entry in [`Pool::iter`] order and returns
+  /// its `(key, &value)` pair.
+  ///
+  /// The default implementation delegates to [`Pool::iter`]; pools such as
+  /// [`ArrayPool`] and `slab::Slab` override this for `O(1)` amortized
+  /// per-entry resumption without re-walking earlier entries.
+  #[inline]
+  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let item = self.iter().nth(cursor.pos)?;
+    cursor.pos = cursor.pos.saturating_add(1);
+    cursor.remaining = cursor.remaining.saturating_sub(1);
+    Some(item)
+  }
+
+  /// Advances `cursor` by one live entry in [`Pool::iter`] order and returns
+  /// its `(key, &mut value)` pair.
+  ///
+  /// Unlike [`Pool::iter_mut`], this yields one mutable reference at a time,
+  /// allowing fixed-capacity pools such as [`ArrayPool`] to follow their
+  /// intrusive FIFO linkage in `O(1)` per step without `unsafe`.
+  #[inline]
+  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let key = self.iter().nth(cursor.pos)?.0;
+    cursor.pos = cursor.pos.saturating_add(1);
+    cursor.remaining = cursor.remaining.saturating_sub(1);
+    self.get_mut(key).map(|value| (key, value))
   }
 }
 
@@ -312,6 +369,41 @@ impl<V, const N: usize> Pool<V> for ArrayPool<V, N> {
   fn preserves_insertion_order(&self) -> bool {
     true
   }
+
+  #[inline]
+  fn cursor(&self) -> PoolCursor {
+    PoolCursor {
+      pos: self.head,
+      remaining: self.len,
+    }
+  }
+
+  #[inline]
+  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let idx = cursor.pos;
+    let slot = self.slots.get(idx)?;
+    let value = slot.value.as_ref()?;
+    cursor.pos = slot.next;
+    cursor.remaining = cursor.remaining.saturating_sub(1);
+    Some((idx, value))
+  }
+
+  #[inline]
+  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let idx = cursor.pos;
+    let slot = self.slots.get_mut(idx)?;
+    let next = slot.next;
+    let value = slot.value.as_mut()?;
+    cursor.pos = next;
+    cursor.remaining = cursor.remaining.saturating_sub(1);
+    Some((idx, value))
+  }
 }
 
 cfg_heap! {
@@ -480,6 +572,42 @@ impl<T> Pool<T> for slab::Slab<T> {
   fn iter_mut(&mut self) -> Self::IterMut<'_> {
     slab::Slab::iter_mut(self)
   }
+
+  #[inline]
+  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &T)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let cap = slab::Slab::capacity(self);
+    while cursor.pos < cap {
+      let key = cursor.pos;
+      cursor.pos = cursor.pos.saturating_add(1);
+      if let Some(value) = slab::Slab::get(self, key) {
+        cursor.remaining = cursor.remaining.saturating_sub(1);
+        return Some((key, value));
+      }
+    }
+    cursor.remaining = 0;
+    None
+  }
+
+  #[inline]
+  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut T)> {
+    if cursor.remaining == 0 {
+      return None;
+    }
+    let cap = slab::Slab::capacity(self);
+    while cursor.pos < cap {
+      let key = cursor.pos;
+      cursor.pos = cursor.pos.saturating_add(1);
+      if slab::Slab::contains(self, key) {
+        cursor.remaining = cursor.remaining.saturating_sub(1);
+        return slab::Slab::get_mut(self, key).map(|value| (key, value));
+      }
+    }
+    cursor.remaining = 0;
+    None
+  }
 }
 
 /// Test-only fixed-capacity, FALLIBLE [`Pool`] — a [`slab::Slab`] capped at `N`.
@@ -571,6 +699,14 @@ impl<V, const N: usize> Pool<V> for FixedPool<V, N> {
 
   fn iter_mut(&mut self) -> Self::IterMut<'_> {
     slab::Slab::iter_mut(&mut self.0)
+  }
+
+  fn next_entry(&self, cursor: &mut PoolCursor) -> Option<(usize, &V)> {
+    <slab::Slab<V> as Pool<V>>::next_entry(&self.0, cursor)
+  }
+
+  fn next_entry_mut(&mut self, cursor: &mut PoolCursor) -> Option<(usize, &mut V)> {
+    <slab::Slab<V> as Pool<V>>::next_entry_mut(&mut self.0, cursor)
   }
 }
 

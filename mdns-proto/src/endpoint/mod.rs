@@ -19,7 +19,6 @@ mod matching;
 pub(crate) use matching::*;
 mod route;
 pub use route::RouteEvents;
-pub(crate) use route::Section;
 mod query;
 mod receive;
 mod received;

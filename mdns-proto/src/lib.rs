@@ -62,7 +62,7 @@ cfg_heap! {
 /// Pluggable backing storage for protocol state machines.
 pub mod pool;
 
-pub use pool::{ArrayPool, ArrayPoolFull, Pool};
+pub use pool::{ArrayPool, ArrayPoolFull, Pool, PoolCursor};
 
 cfg_heap! {
   pub use pool::{EndpointPools, StaticPools};

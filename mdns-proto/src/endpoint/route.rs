@@ -1,6 +1,7 @@
 //! The `RouteEvents` iterator: demuxes one inbound message into routing events.
 
 use super::*;
+use crate::pool::PoolCursor;
 
 /// Iterator over routing decisions for a single incoming datagram.
 ///
@@ -14,15 +15,21 @@ use super::*;
 /// instant the instant its conflicts are classified and counted at — RFC 6762
 /// §8.1's flood history is folded here, synchronously — rather than whenever a
 /// caller got round to forwarding an event it had been handed.
+///
+/// All wire sections are walked forward via stored [`crate::wire::Records`] /
+/// [`crate::wire::Questions`] iterators (zero replay `.nth()` walks), service
+/// fan-outs run in one linear [`PoolCursor`] pass per record, and `ToQuery`
+/// fan-outs resume across `next()` calls in `O(1)` amortized time per query via
+/// [`PoolCursor`] without allocating.
 pub struct RouteEvents<'a, 'e, I, R, P>
 where
   I: Instant,
   R: Rng,
   P: EndpointPools<I>,
 {
-  pub(crate) src: SocketAddr,
-  pub(crate) endpoint: &'e mut Endpoint<I, R, P>,
-  pub(crate) reader: Option<MessageReader<'a>>,
+  src: SocketAddr,
+  endpoint: &'e mut Endpoint<I, R, P>,
+  reader: Option<MessageReader<'a>>,
   /// The instant [`Endpoint::handle`] processed this datagram at, carried in so
   /// the query fan-out weighs the caller's `QuerySpec::with_timeout` window
   /// against the SAME reading that decided whether the answer was collected.
@@ -52,203 +59,100 @@ where
   /// It is not re-read per record. The datagram is one event with one processing
   /// instant, which is what keeps its cache writes, its collections and this
   /// fan-out in one epoch instead of splitting a single message across two.
-  pub(crate) now: I,
+  now: I,
   /// `true` when the QR bit is set (this is a response, not a query).
   /// Used to gate KnownAnswer-suppression routing: KAS hints must only be
   /// extracted from QUERY packets (QR=0); response packets must not poison
   /// the KAS ring.
-  pub(crate) is_response: bool,
+  is_response: bool,
   /// Identifies THIS datagram, stamped on every conflict it raises so a
   /// service keeps one query's proposal separate from the next. See
   /// [`crate::event::DatagramId`].
-  pub(crate) datagram: crate::event::DatagramId,
-  /// Cursor for the one-proposal-per-service fan-out of `AuthorityProposals`.
-  pub(crate) proposal_service_cursor: Option<usize>,
-  pub(crate) question_idx: u16,
-  /// Per-question service cursor: the 0-based iteration position in
-  /// `self.endpoint.services.iter()` from which to resume for the current
-  /// question. Allows ALL matching services to receive a `ServiceEvent::Question`
-  /// for a single question before advancing to the next question, regardless of
-  /// pool iteration order or slot reuse.
-  pub(crate) service_cursor: usize,
-  pub(crate) answer_idx: u16,
-  pub(crate) authority_idx: u16,
-  /// Stashed query event behind a higher-priority service event (e.g. a
-  /// `ProbeConflict` or `KnownAnswer` is dispatched first and the first matching
-  /// `QueryEvent::Answer` for the same record drains on the next call).
-  pub(crate) pending_query: Option<RouteEvent<'a>>,
-  /// cursor for fanning out additional matching query routes for
-  /// the current `answer_idx` across multiple `next()` calls without
-  /// buffering events.  `None` means "have not started query fan-out for
-  /// this record" — `next()` does the service-side pass plus finds the
-  /// FIRST matching query.  `Some(pos)` means "mid fan-out — resume scanning
-  /// `self.queries.iter()` at 0-based iteration position `pos`."  Resets to
-  /// `None` whenever `answer_idx` advances, so the cursor is always paired
-  /// with the current answer record.
-  ///
-  /// A cursor rather than a buffer because the inbound packet path may not
-  /// allocate: `Vec::push` is infallible, so under allocator pressure it aborts
-  /// instead of surfacing an error, and draining a buffer with `Vec::remove(0)`
-  /// is O(n²) on large fan-outs. This is O(1) state per record, O(n) total work,
-  /// and never allocates.
-  pub(crate) answer_query_cursor: Option<usize>,
-  /// cursor for fanning out KnownAnswer / ProbeConflict /
-  /// HostConflict events across multiple registered services that all
-  /// match the same answer record (e.g. several services sharing a
-  /// `service_type` for a PTR known-answer hint, or multiple services
-  /// sharing a host name).  Same shape as `answer_query_cursor`:
-  /// `None` = haven't started service-side fan-out for this record;
-  /// `Some(pos)` = resume scan at 0-based iteration position `pos`.  Reset to
-  /// `None` when `answer_idx` advances.
-  ///
-  /// The scan may not stop at the first matching service: the one that owns a
-  /// PTR known-answer — and so holds the rdata that would suppress — need not be
-  /// the first to match, and an unrelated first match ignores the hint on rdata
-  /// mismatch, losing it.
-  pub(crate) answer_service_cursor: Option<usize>,
-  /// whether the answer-record service-phase fan-out is COMPLETE for
-  /// the current `answer_idx`. `answer_service_cursor` alone is ambiguous
-  /// (`None` means both "not started" and "exhausted"), so after a query event
-  /// returns mid-record, re-entry would re-scan services and replay conflict
-  /// events. This flag gates the service phase; it is reset only when
-  /// `answer_idx` advances.
-  pub(crate) answer_service_done: bool,
-  /// cursor for fanning out authority-section conflict events
-  /// (ProbeConflict / HostConflict) across multiple services that
-  /// share a host name.  `None` = haven't started fan-out for the
-  /// current authority record; `Some(pos)` = resume scan at 0-based iteration
-  /// position `pos`.  Same shape as the other answer/question cursors.
-  ///
-  /// Breaking on the first match and advancing `authority_idx` would deliver a
-  /// peer probe for a shared host name to only one of the services sharing that
-  /// host; the rest would never see the HostConflict.
-  pub(crate) authority_service_cursor: Option<usize>,
-  /// index into the ADDITIONAL section, plus the
-  /// service-conflict and query fan-out cursors for the current additional
-  /// record (same shape as the answer-section cursors). DNS-SD responders carry
-  /// SRV/TXT/A/AAAA — and the §6.1 instance NSEC — here, so QR=1 additionals run
-  /// conflict detection (any type at the instance name → ProbeConflict, host
-  /// A/AAAA → HostConflict) AND query fan-out — but never KAS (additionals are
-  /// not known-answer hints).
-  pub(crate) additional_idx: u16,
-  pub(crate) additional_service_cursor: Option<usize>,
-  /// like `answer_service_done`, marks the additional-record
-  /// service-phase fan-out complete for the current `additional_idx` so a query
-  /// event mid-record cannot cause the conflict events to replay on re-entry.
-  pub(crate) additional_service_done: bool,
-  pub(crate) additional_query_cursor: Option<usize>,
+  datagram: crate::event::DatagramId,
   /// What this datagram is permitted to do, decided once in `Endpoint::handle`
-  /// and consulted per ARM below rather than at the iterator's mouth.
+  /// and consulted per arm below rather than at the iterator's mouth.
   ///
   /// A whole-iterator gate can only answer all-or-nothing, and that is what made
   /// a datagram this endpoint half-believed it had sent itself delete an RFC 6762
-  /// §8.2 proposal along with everything else. Gating each arm is what lets one
-  /// permission be denied while another stands — but it is also the shape that
-  /// resurrects the replay bugs the cursors and `*_service_done` latches above
-  /// exist for, so every gate below takes one of exactly two shapes already
-  /// present in this iterator:
-  ///
-  /// * a WHOLE-SECTION skip that advances `section` and touches no cursor —
-  ///   the same shape as the source-port gates on Authority and
-  ///   AuthorityProposals; or
-  /// * a gate INSIDE one phase of a record, which lets that phase reach its
-  ///   own "exhausted" exit, so a denied phase latches `*_service_done` exactly
-  ///   as an empty one does and the per-record advance stays the single place
-  ///   the cursors are reset.
-  ///
-  /// No gate skips a record, and none leaves a cursor in a state re-entry can
-  /// read differently from the pass that set it.
-  pub(crate) admits: Admits,
-  pub(crate) section: Section,
-  /// The relinquished-history screen's answer for ONE section record, kept so
-  /// the service fan-out cannot re-derive it per candidate service.
-  ///
-  /// # Why it has to be cached rather than merely cheap
-  ///
-  /// `Endpoint::relinquished_asserts` is a WHOLE-RECORD answer — it depends on
-  /// the record, this endpoint's own history, the arriving family and the
-  /// SECTION the record arrived in, never on which route the fan-out is
-  /// visiting — but the helper that consults it is
-  /// re-entered after EVERY yielded match, because the cursor model returns one
-  /// event per `next()`. So a record matching `S` services ran the same scan
-  /// `S + 1` times, and each scan walks the withdrawal map plus up to
-  /// `MAX_RELINQUISHED_RRSETS` exact rows and `MAX_RELINQUISHED_IDENTITIES`
-  /// compact identities. Multiplied by the records in one datagram, a hostile
-  /// packet bought `records × services × history` receive-side work for its
-  /// sender's `records` bytes.
-  ///
-  /// # The key IS the invalidation
-  ///
-  /// A [`RecordSlot`] names the section and the index within it, so a read for
-  /// any other record — the next one, one in a later section, or one reached
-  /// again after a parse error changed `section` — misses and recomputes. There
-  /// is no reset to forget at a record-advance site, and no cursor path that can
-  /// leave a stale answer readable.
-  ///
-  /// The key having a SECTION in it is now load-bearing twice over: the screen's
-  /// answer depends on the arriving section, and it is read off this same slot
-  /// (see [`RecordSlot::section`]), so the cached answer and the input that
-  /// produced it cannot describe different sections.
-  ///
-  /// Nothing can mutate the history UNDER the cache while the iterator lives:
-  /// [`RouteEvents`] holds the endpoint mutably for the whole iteration, and
-  /// `next` only ever READS `endpoint.services`, `endpoint.queries` and the
-  /// screen. The three lists the screen consults are written by
-  /// `retain_relinquished`, `sweep_relinquished` and the withdrawal lifecycle,
-  /// none of which this iterator can reach. `now` is likewise fixed for the
-  /// datagram — see the field.
-  pub(crate) relinquished_screen: Option<(RecordSlot, ConflictHistory)>,
+  /// §8.2 proposal along with everything else. Gating each arm lets one
+  /// permission be denied while another stands.
+  admits: Admits,
+  state: RouteState<'a>,
 }
 
-/// Which section record the conflict fan-out is currently visiting.
-///
-/// The cache key for [`RouteEvents::relinquished_screen`], and stated as a value
-/// rather than derived from `self.section` so a call site that is wrong about
-/// which record it holds cannot silently share another record's answer.
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum RecordSlot {
-  Answer(u16),
-  Authority(u16),
-  Additional(u16),
-}
-
-impl RecordSlot {
-  /// The SECTION half of this slot, stripped of the index — what the
-  /// relinquished-history screen weighs against the section this crate's
-  /// encoders actually wrote that rrtype in.
-  ///
-  /// It is read off the slot rather than off `self.section` for the reason the
-  /// slot exists at all: `section` is the ITERATOR's phase and moves ahead of
-  /// the record being fanned out, while a slot is the caller's statement about
-  /// the record in hand. The cache key and the screen's input are then the same
-  /// value, so a record can never be answered for under another's section.
-  const fn section(self) -> crate::service::RecordSection {
-    match self {
-      Self::Answer(_) => crate::service::RecordSection::Answer,
-      Self::Authority(_) => crate::service::RecordSection::Authority,
-      Self::Additional(_) => crate::service::RecordSection::Additional,
-    }
-  }
-}
-
-#[derive(Copy, Clone)]
-pub(crate) enum Section {
+enum RouteState<'a> {
   Questions,
-  Answers,
+  Answers {
+    iter: crate::wire::Records<'a>,
+    /// Current answer record being fanned out to active queries. Service-side
+    /// dispatches for this record have already completed before `current` is
+    /// populated, so re-entry on the next `Iterator::next` call resumes only
+    /// query fan-out from the saved [`PoolCursor`].
+    current: Option<(crate::wire::Ref<'a>, PoolCursor)>,
+  },
   /// QR=0 only: one whole §8.2 proposal per matching service, before the
   /// per-record authority fan-out below.
   AuthorityProposals,
   Authority,
-  Additional,
+  Additional {
+    iter: crate::wire::Records<'a>,
+    /// Current additional record being fanned out to active queries, after its
+    /// service-side conflict pass has completed.
+    current: Option<(crate::wire::Ref<'a>, PoolCursor)>,
+  },
   Done,
 }
 
-impl<'a, I, R, P> RouteEvents<'a, '_, I, R, P>
+impl<'a, 'e, I, R, P> RouteEvents<'a, 'e, I, R, P>
 where
   I: Instant,
   R: Rng,
   P: EndpointPools<I>,
 {
+  /// Construct an active routing iterator for a parsed datagram.
+  pub(crate) fn new(
+    endpoint: &'e mut Endpoint<I, R, P>,
+    src: SocketAddr,
+    reader: MessageReader<'a>,
+    now: I,
+    is_response: bool,
+    datagram: crate::event::DatagramId,
+    admits: Admits,
+  ) -> Self {
+    Self {
+      src,
+      endpoint,
+      reader: Some(reader),
+      now,
+      is_response,
+      datagram,
+      admits,
+      state: RouteState::Questions,
+    }
+  }
+
+  /// Construct an inert routing iterator that yields nothing (every permission
+  /// denied).
+  pub(crate) fn done(
+    endpoint: &'e mut Endpoint<I, R, P>,
+    src: SocketAddr,
+    now: I,
+    is_response: bool,
+    datagram: crate::event::DatagramId,
+    admits: Admits,
+  ) -> Self {
+    Self {
+      src,
+      endpoint,
+      reader: None,
+      now,
+      is_response,
+      datagram,
+      admits,
+      state: RouteState::Done,
+    }
+  }
+
   /// Does this datagram's Authority Section carry at least one record proposing
   /// something about `name`? A §8.2 proposal is only worth delivering if it
   /// proposes something about a name we own.
@@ -311,18 +215,10 @@ where
   /// indistinguishable to the `Service`, and withholding a whole proposal decides
   /// no more than abandoning it does.
   ///
-  /// What it avoids is an amplification primitive. A QR=0, port-5353, QDCOUNT=0
-  /// packet carrying one truncated declared authority record would otherwise be
-  /// routed as a proposal to EVERY registered service: `AuthorityProposals`
-  /// restarts the service iterator on each `next()`, so the fan-out costs Θ(N²)
-  /// slab visits, and every pre-authoritative service then allocates and sorts
-  /// its own proposal before the fold dies on that same record. Roughly thirty
-  /// bytes of spoofable link-local traffic buys all of it.
-  ///
   /// `Verdict::Abandoned` being a non-yield is what makes this equivalence hold,
   /// and it is pinned by `an_abandoned_proposal_behaves_exactly_like_we_hold`. If
   /// abandonment ever becomes a yield, this disposition must be revisited.
-  fn authority_proposes_for(&self, reader: MessageReader<'a>, name: &crate::Name) -> bool {
+  fn authority_proposes_for(reader: MessageReader<'a>, name: &crate::Name) -> bool {
     // ONE scope for the whole section: the question section decides scope by
     // owner name and class, which does not vary with the record, so it is read
     // at most once here instead of once per authority record.
@@ -380,7 +276,7 @@ where
   /// decides nothing, exactly as abandoning one decides nothing, so the proposal
   /// gate is free to fail closed. A RECORD that will not parse is still NO here —
   /// the exemption is owed to a record that reads, not to a nonzero NSCOUNT.
-  fn is_probe_for(&self, reader: MessageReader<'a>, name: &crate::Name) -> bool {
+  fn is_probe_for(reader: MessageReader<'a>, name: &crate::Name) -> bool {
     let mut scope = ProposalScope::new(|| reader.questions(), name);
     for r in reader.authority() {
       // `names_match_record` is already false for an owner name that will not
@@ -400,36 +296,34 @@ where
     false
   }
 
-  /// The relinquished-history screen for the record at `slot`, run at most ONCE
-  /// per section record however many services the fan-out then visits.
+  /// Evaluate the relinquished-history screen ONCE for a single section record
+  /// before fanning conflicts out across every candidate service.
   ///
-  /// See [`Self::relinquished_screen`] for why the caching is load-bearing
-  /// rather than an optimisation, and why the key alone is the invalidation.
+  /// `Endpoint::relinquished_asserts` is a whole-record answer — it depends on
+  /// the record, this endpoint's own history, the arriving family and the
+  /// section the record arrived in, never on which route the fan-out visits.
+  /// Because each conflict fan-out now walks `services` in a single pass per
+  /// record, calling this once at the start of the fan-out guarantees at most
+  /// one history scan per record regardless of how many services match it.
   ///
   /// The answer is a [`ConflictHistory`] rather than a decision because the two
   /// consumers spend it differently and only one of them may suppress: see the
-  /// note in [`Self::next_service_conflict`].
-  fn relinquished_screens(
+  /// note in [`Self::dispatch_service_conflicts`].
+  fn relinquished_screen_for_record(
     &mut self,
     r: &crate::wire::Ref<'_>,
-    slot: RecordSlot,
+    section: crate::service::RecordSection,
   ) -> ConflictHistory {
-    if let Some((cached, answer)) = self.relinquished_screen
-      && cached == slot
-    {
-      return answer;
-    }
     let answer = if self.endpoint.relinquished_asserts(
       r,
       self.now,
       crate::transmit::Family::of(self.src),
-      slot.section(),
+      section,
     ) {
       ConflictHistory::Relinquished
     } else {
       ConflictHistory::Unmatched
     };
-    self.relinquished_screen = Some((slot, answer));
     #[cfg(test)]
     {
       self.endpoint.history_screens = self.endpoint.history_screens.saturating_add(1);
@@ -437,65 +331,82 @@ where
     answer
   }
 
-  /// Apply one routed [`ServiceEvent`] to the service at route key `key`.
-  ///
-  /// This is the whole of what replaced `RouteEvent::ToService`. Two properties
-  /// follow from doing it HERE rather than handing the event out:
-  ///
-  /// * `now` is [`Endpoint::handle`]'s own `now` — the datagram's RECEIPT
-  ///   instant. RFC 6762 §8.1 counts conflicts by when they occur, and a
-  ///   caller-dispatched event occurred whenever the caller got round to it;
-  /// * the [`ConflictFlood`] is mutable in the same borrow as the service that
-  ///   classifies the conflict, so the count and the classification are one
-  ///   step. No acknowledgement can be dropped and no verdict can be stale.
-  ///
-  /// Every event this datagram raises is folded before the iterator yields
-  /// anything, so a timeout that runs afterwards — in either driver order —
-  /// reads a history that already includes it.
-  fn dispatch(&mut self, key: usize, event: ServiceEvent<'_>) {
-    let now = self.now;
-    // Gated with the log it writes; see `Dispatched`.
-    #[cfg(all(test, feature = "std", feature = "slab"))]
-    if let Some(route) = self.endpoint.services.get(key) {
-      let record = super::Dispatched::new(route.handle(), &event);
-      self.endpoint.dispatched.push(record);
+  /// Fan out QR=0 known-answer suppression hints (`ServiceEvent::KnownAnswer`)
+  /// across every matching live service in a single linear pass.
+  fn dispatch_known_answers(&mut self, r: &crate::wire::Ref<'a>) {
+    if self.endpoint.services.is_empty() {
+      return;
     }
-    // A split borrow: the route holding the `Service` and the endpoint-wide
-    // flood history are disjoint fields, so both are live at once without a
-    // handoff between them.
+    // A QR=0 PTR owned by the DNS-SD service-type enumeration meta name is a
+    // known-answer for the §9 meta reply. Its owner is none of our RRset names,
+    // so fan it out to EVERY service (mirroring how the meta QUESTION routes to
+    // all of them); each service decides whether the PTR target matches its own
+    // type.
+    let is_meta_ptr = is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr;
+    let src = self.src;
+    let now = self.now;
     let Endpoint {
-      services, flood, ..
+      services,
+      flood,
+      #[cfg(all(test, feature = "std", feature = "slab"))]
+      dispatched,
+      ..
     } = &mut *self.endpoint;
-    if let Some(route) = services.get_mut(key) {
-      route.proto.handle_event(event, now, flood);
+    let mut cursor = services.cursor();
+    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+      // A withdrawing route's service is being torn down — never route a
+      // known-answer to it either, matching the question-dispatch and conflict
+      // skips (no dispatch after retirement).
+      if route.withdrawing {
+        continue;
+      }
+      if is_meta_ptr
+        || names_match_record(route.name(), r)
+        || names_match_record(route.host(), r)
+        || names_match_record(route.service_type(), r)
+      {
+        let ev = ServiceEvent::KnownAnswer(KnownAnswer::new(src, *r));
+        #[cfg(all(test, feature = "std", feature = "slab"))]
+        dispatched.push(super::Dispatched::new(route.handle(), &ev));
+        route.proto.handle_event(ev, now, flood);
+      }
     }
   }
 
   /// The HOST half of the conflict fan-out, for the QR=0 authority path whose
-  /// INSTANCE half is delivered whole as a [`ProbeProposal`] instead.
-  fn next_host_conflict(
+  /// INSTANCE half is delivered whole as a [`ProbeProposal`] instead. Walks all
+  /// registered services in one linear pass per record.
+  fn dispatch_host_conflicts(
     &mut self,
     r: &crate::wire::Ref<'a>,
-    start: usize,
     origin: ConflictOrigin,
-    slot: RecordSlot,
-  ) -> Option<(usize, usize, ServiceEvent<'a>)> {
-    if r.mdns_class().class() != ResourceClass::In {
-      return None;
+    section: crate::service::RecordSection,
+  ) {
+    if r.mdns_class().class() != ResourceClass::In || self.endpoint.services.is_empty() {
+      return;
     }
     // THE RELINQUISHED-RRSET SCREEN, and this helper builds only `HostConflict`
     // — the one consequence that still SUPPRESSES on a history match rather than
     // being delivered labelled. See the note on the same call in
-    // `next_service_conflict` for why the two consequences part company here,
-    // and why this call is asked of the family the datagram ARRIVED on.
-    if self.relinquished_screens(r, slot).is_relinquished() {
-      return None;
+    // `dispatch_service_conflicts` for why the two consequences part company
+    // here, and why this call is asked of the family the datagram ARRIVED on.
+    if self
+      .relinquished_screen_for_record(r, section)
+      .is_relinquished()
+    {
+      return;
     }
-    for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
-      if pos < start {
-        continue;
-      }
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
+    let now = self.now;
+    let datagram = self.datagram;
+    let Endpoint {
+      services,
+      flood,
+      #[cfg(all(test, feature = "std", feature = "slab"))]
+      dispatched,
+      ..
+    } = &mut *self.endpoint;
+    let mut cursor = services.cursor();
+    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
       if route.withdrawing {
         continue;
       }
@@ -503,19 +414,17 @@ where
         && is_host_conflict_rtype(r.rtype())
         && route_publishes_host_rtype(route, r.rtype())
       {
-        return Some((
-          pos,
-          key,
-          ServiceEvent::HostConflict(HostConflict::new(*r, origin, self.datagram)),
-        ));
+        let ev = ServiceEvent::HostConflict(HostConflict::new(*r, origin, datagram));
+        #[cfg(all(test, feature = "std", feature = "slab"))]
+        dispatched.push(super::Dispatched::new(route.handle(), &ev));
+        route.proto.handle_event(ev, now, flood);
       }
     }
-    None
   }
 
   /// The ONE conflict-routing decision for a record `r`, shared by the Answers,
-  /// Authority and Additional sections. Scans registered services from 0-based
-  /// iteration position `start` and returns the next `(pos, key, event)`:
+  /// Authority and Additional sections. Walks registered services once in
+  /// `Pool::iter` order and dispatches to every matching live route:
   ///   * instance-name match, ANY rrtype → ProbeConflict. §8.1's input is every
   ///     type at a name being probed, so the router routes every type and the
   ///     narrower §9 rule is applied by `Service` on the established side.
@@ -533,15 +442,14 @@ where
   /// can apply §8.2's tiebreak to a peer's tentative probe and §8.1/§9 to a
   /// peer's response — different rules over different inputs. See
   /// [`ConflictOrigin`].
-  fn next_service_conflict(
+  fn dispatch_service_conflicts(
     &mut self,
     r: &crate::wire::Ref<'a>,
-    start: usize,
     origin: ConflictOrigin,
-    slot: RecordSlot,
-  ) -> Option<(usize, usize, ServiceEvent<'a>)> {
-    if r.mdns_class().class() != ResourceClass::In {
-      return None;
+    section: crate::service::RecordSection,
+  ) {
+    if r.mdns_class().class() != ResourceClass::In || self.endpoint.services.is_empty() {
+      return;
     }
     // THE RELINQUISHED-RRSET SCREEN.
     //
@@ -618,15 +526,22 @@ where
     // peer's conflict purely for agreeing with a transmission that family never
     // saw.
     //
-    // AND ONCE PER RECORD, not once per candidate service. The answer does not
-    // vary with the route, but this helper is re-entered after every match the
-    // cursor yields, so an uncached record matching S services would scan the
-    // whole history S + 1 times. See `RouteEvents::relinquished_screen`.
-    let history = self.relinquished_screens(r, slot);
-    for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
-      if pos < start {
-        continue;
-      }
+    // AND ONCE PER RECORD, not once per candidate service.
+    let history = self.relinquished_screen_for_record(r, section);
+    let src = self.src;
+    let now = self.now;
+    let datagram = self.datagram;
+    let Endpoint {
+      services,
+      flood,
+      #[cfg(all(test, feature = "std", feature = "slab"))]
+      dispatched,
+      #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
+      stats,
+      ..
+    } = &mut *self.endpoint;
+    let mut cursor = services.cursor();
+    while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
       // A withdrawing route's service is being torn down (only its goodbye is still
       // draining) — never route a conflict to it. The route is retained for the
       // name guard, but dispatching ProbeConflict/HostConflict here would feed
@@ -634,7 +549,6 @@ where
       // withdrawing/errored contexts), letting a peer flood the proto event slab
       // of a retiring service until GC — a bounded-time but unbounded-size
       // growth path. Mirrors the question-dispatch and known-answer skips.
-      #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
       if route.withdrawing {
         continue;
       }
@@ -642,9 +556,9 @@ where
       // instance and host names are the SAME name. The instance test below does
       // not screen by rtype, so leading with it would swallow an A/AAAA that the
       // host test owns and turn a `HostConflict` into a `ProbeConflict`. Testing
-      // the narrower rule first
-      // keeps every A/AAAA-at-the-host-name decision the host rule's, and
-      // confines the widening to records only the instance test claims.
+      // the narrower rule first keeps every A/AAAA-at-the-host-name decision
+      // the host rule's, and confines the widening to records only the instance
+      // test claims.
       //
       // Precedence over the EVENT, never over the CONFLICT. The one case where
       // the host rule matches and still does not consume the record is a
@@ -673,11 +587,11 @@ where
         && route_publishes_host_rtype(route, r.rtype())
       {
         if !history.is_relinquished() {
-          return Some((
-            pos,
-            key,
-            ServiceEvent::HostConflict(HostConflict::new(*r, origin, self.datagram)),
-          ));
+          let ev = ServiceEvent::HostConflict(HostConflict::new(*r, origin, datagram));
+          #[cfg(all(test, feature = "std", feature = "slab"))]
+          dispatched.push(super::Dispatched::new(route.handle(), &ev));
+          route.proto.handle_event(ev, now, flood);
+          continue;
         }
         // THE LABELLED RECORD RAISES NO `HostConflict`: the terminal
         // consequence is the one a history match still suppresses outright.
@@ -707,11 +621,11 @@ where
             target: "mdns_proto::endpoint",
             handle = route.handle().raw(),
             rtype = ?r.rtype(),
-            "next_service_conflict: relinquished-history host match dropped — no \
+            "dispatch_service_conflicts: relinquished-history host match dropped — no \
              instance role to fall through to"
           );
           #[cfg(all(feature = "stats", any(feature = "alloc", feature = "std")))]
-          self.endpoint.stats.relinquished_host_conflicts_suppressed(1);
+          stats.relinquished_host_conflicts_suppressed(1);
           continue;
         }
         // AND IT FALLS THROUGH WEARING BOTH ROLES. Suppressing the host
@@ -750,20 +664,12 @@ where
       // and is adjudicated. What reaches a PRE-authoritative service is §8.1's
       // input, which is every type.
       if names_match_record(route.name(), r) {
-        return Some((
-          pos,
-          key,
-          ServiceEvent::ProbeConflict(ProbeConflict::new(
-            self.src,
-            *r,
-            self.datagram,
-            history,
-            role,
-          )),
-        ));
+        let ev = ServiceEvent::ProbeConflict(ProbeConflict::new(src, *r, datagram, history, role));
+        #[cfg(all(test, feature = "std", feature = "slab"))]
+        dispatched.push(super::Dispatched::new(route.handle(), &ev));
+        route.proto.handle_event(ev, now, flood);
       }
     }
-    None
   }
 }
 
@@ -776,599 +682,348 @@ where
   type Item = Result<RouteEvent<'a>, HandleError>;
 
   fn next(&mut self) -> Option<Self::Item> {
-    // Flush a stashed query event before processing the next record. Service
-    // events are never stashed: they are dispatched where they are found, so
-    // nothing has to be held back for a later `next()`.
-    if let Some(ev) = self.pending_query.take() {
-      return Some(Ok(ev));
-    }
-
     let Some(reader) = self.reader else {
-      self.section = Section::Done;
+      self.state = RouteState::Done;
       return None;
     };
 
     loop {
-      match self.section {
-        Section::Questions => {
+      match self.state {
+        RouteState::Questions => {
           // RFC 6762 §6: questions in received responses MUST be silently
           // ignored regardless of answering mode.
-          if self.is_response {
-            self.section = Section::Answers;
-            continue;
-          }
-          // gate question→service routing on
-          // `EndpointConfig::answer_questions`.  When disabled, no
-          // `ServiceEvent::Question` events fire at all, so registered
-          // services never schedule responses to inbound queries.
-          // This is the "advertise but don't respond" / passive mode.
-          //
-          // ONE exception, and it is not discovery: defending a unique name this
-          // endpoint has already claimed. RFC 6762 §8.1 puts that on the
-          // responder as a duty — "it is important that when a device receives a
-          // probe query for a name that it is currently using, it SHOULD
-          // generate its response to defend that name immediately" — and it is
-          // the only thing that stops a conforming prober taking an advertised
-          // name. Passive mode opts out of ANSWERING QUERIES, not out of owning
-          // the names it advertises; without this a peer's probe went unanswered
-          // and the peer completed probing and claimed the name.
-          //
-          // The exemption is drawn as narrowly as the duty: a probe is a QUERY
-          // (QR=0) carrying its proposed records in the Authority Section (§8.2
-          // requires them there), from a real Multicast DNS peer on port 5353 —
-          // an ephemeral-port sender is an off-path artifact, and admitting one
-          // would make passive endpoints answer on demand. Only the UNIQUE names
-          // are defended below; a probe naming the shared service type is not a
-          // uniqueness probe and stays suppressed.
-          //
-          // What the header says is only the CHEAP half of that, and on its own
-          // it is not the rule: a nonzero NSCOUNT is a claim about the datagram,
-          // not a proposed record in it. The half that decides is
-          // `Self::is_probe_for`, applied per question and service below,
-          // against the name the question actually matched. It is split this way
-          // so an ordinary datagram — every datagram, on an endpoint that
-          // answers nothing — leaves at the header test without either section
-          // being walked.
-          //
-          // TWO independent things reduce a datagram to defence — this
-          // endpoint's `answer_questions` configuration, and a datagram whose
-          // provenance it half-believes — and they are already folded into ONE
-          // value by `Admits`, so this arm reads a single local rather than
-          // combining two conditions that could be combined wrongly.
-          let defence_only = match self.admits.answering() {
-            Answering::All => false,
-            Answering::DefenceOnly => true,
-            Answering::None => {
-              self.section = Section::Answers;
-              continue;
-            }
-          };
-          let could_be_a_probe = reader.header().authority_count() > 0
-            && self.src.port() == crate::constants::MDNS_PORT;
-          if defence_only && !could_be_a_probe {
-            self.section = Section::Answers;
-            continue;
-          }
-          let q = if self.question_idx < reader.header().question_count() {
-            reader.questions().nth(usize::from(self.question_idx))
-          } else {
-            None
-          };
-          let Some(q) = q else {
-            self.section = Section::Answers;
-            continue;
-          };
-          // Walk services starting from the saved cursor, looking for the next
-          // match. This allows ALL services sharing the same PTR name to each
-          // receive a ServiceEvent::Question for this question before we move on.
-          let cursor = self.service_cursor;
-          let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
-          // The §8.1 defence gate's answer for THIS question, taken at most once.
-          // Every route reached below matched on a name equal to this question's
-          // own QNAME, so the Authority Section proposes for one of them exactly
-          // when it proposes for all of them.
-          let mut is_a_probe: Option<bool> = None;
-          for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
-            if pos < cursor {
-              continue;
-            }
-            // A withdrawing route's service is gone (only its goodbye is still
-            // draining) — never route an incoming question to it, or it could
-            // emit a positive-TTL answer contradicting its own TTL=0 goodbye.
-            // The route is still present for the name guard, just not answered.
-            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-            if route.withdrawing {
-              continue;
-            }
-            // The UNIQUE names this route owns, and the only ones a §8.1
-            // defence covers — which is all `defence_only` mode routes.
-            let qname = q.qname();
-            let questioned_unique_name = if names_match(route.name(), &qname) {
-              Some(route.name())
-            } else if names_match(route.host(), &qname) {
-              Some(route.host())
-            } else {
-              None
+          if !self.is_response && !self.endpoint.services.is_empty() {
+            // Gate question→service routing on `EndpointConfig::answer_questions`
+            // and datagram provenance (already folded into `self.admits`).
+            //
+            // Under `DefenceOnly`, ONLY a real Multicast DNS peer on port 5353
+            // carrying a proposed Authority record for a unique name this
+            // endpoint owns gets the RFC 6762 §8.1 defence exemption.
+            let defence_only = match self.admits.answering() {
+              Answering::All => Some(false),
+              Answering::DefenceOnly => Some(true),
+              Answering::None => None,
             };
-            let unique_name_match = match questioned_unique_name {
-              None => false,
-              // Answering is enabled, so the question routes on the name alone.
-              Some(_) if !defence_only => true,
-              // Passive: only a datagram that actually PROPOSES to take this
-              // name gets the §8.1 exemption. A discovery query carrying an
-              // unrelated Authority record, or one that only declares a nonzero
-              // NSCOUNT, is an ordinary query and stays suppressed.
-              Some(name) => match is_a_probe {
-                Some(known) => known,
-                None => {
-                  let probe = self.is_probe_for(reader, name);
-                  is_a_probe = Some(probe);
-                  probe
-                }
-              },
-            };
-            if unique_name_match
-              || (!defence_only
-                && (names_match(route.service_type(), &qname)
-              || route
-                .subtypes
-                .iter()
-                .any(|s| names_match(s, &qname))
-              // RFC 6763 §9 service-type enumeration: route the meta-query to
-              // EVERY service; each answerable (Established/Announcing) one emits
-              // its own type PTR, and the cursor below delivers it to each in
-              // turn. An earlier per-type dedup (route only the
-              // lowest-keyed service of each type) is UNSAFE here — routing has
-              // no visibility into Service lifecycle state, so it could pick a
-              // probing/non-answering representative and mask an Established
-              // same-type sibling, leaving a live type unanswered. Two instances
-              // of one type emitting the identical meta-PTR is benign (receivers
-              // dedup the identical RR); true per-type dedup would require
-              // state-aware, cross-service handling at the driver layer.
-              || (is_meta_query_name(&qname)
-                && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any))))
+            let could_be_a_probe = reader.header().authority_count() > 0
+              && self.src.port() == crate::constants::MDNS_PORT;
+            if let Some(defence_only) = defence_only
+              && (!defence_only || could_be_a_probe)
             {
-              found = Some((
-                pos,
-                key,
-                ServiceEvent::Question(
-                  ServiceQuestion::new(q, self.src, reader.header().id())
-                    // RFC 6762 §7.2: a TC-bit query spreads its known answers
-                    // across multiple packets — the responder delays longer so
-                    // the follow-up packets accumulate before it suppresses.
-                    .with_truncated(reader.header().flags().is_truncated()),
-                ),
-              ));
-              break;
+              let id = reader.header().id();
+              let truncated = reader.header().flags().is_truncated();
+              let src = self.src;
+              let now = self.now;
+              for q in reader.questions() {
+                let qname = q.qname();
+                // RFC 6763 §9 service-type enumeration: route the meta-query to
+                // EVERY live service so each answerable one emits its type PTR.
+                let is_meta = !defence_only
+                  && is_meta_query_name(&qname)
+                  && matches!(q.qtype(), ResourceType::Ptr | ResourceType::Any);
+                // The §8.1 defence gate's answer for THIS question, taken at
+                // most once. Every route reached below matched on a name equal
+                // to this question's own QNAME, so the Authority Section
+                // proposes for one of them iff it proposes for all of them.
+                let mut is_a_probe: Option<bool> = None;
+                let Endpoint {
+                  services,
+                  flood,
+                  #[cfg(all(test, feature = "std", feature = "slab"))]
+                  dispatched,
+                  ..
+                } = &mut *self.endpoint;
+                let mut cursor = services.cursor();
+                while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+                  // A withdrawing route's service is gone (only its goodbye is
+                  // still draining) — never route an incoming question to it,
+                  // or it could emit a positive-TTL answer contradicting its
+                  // own TTL=0 goodbye.
+                  if route.withdrawing {
+                    continue;
+                  }
+                  // The UNIQUE names this route owns, and the only ones a §8.1
+                  // defence covers — which is all `defence_only` mode routes.
+                  let questioned_unique_name = if names_match(route.name(), &qname) {
+                    Some(route.name())
+                  } else if names_match(route.host(), &qname) {
+                    Some(route.host())
+                  } else {
+                    None
+                  };
+                  let unique_name_match = match questioned_unique_name {
+                    None => false,
+                    // Answering is enabled, so the question routes on the name alone.
+                    Some(_) if !defence_only => true,
+                    // Passive: only a datagram that actually PROPOSES to take
+                    // this name gets the §8.1 exemption.
+                    Some(name) => match is_a_probe {
+                      Some(known) => known,
+                      None => {
+                        let probe = Self::is_probe_for(reader, name);
+                        is_a_probe = Some(probe);
+                        probe
+                      }
+                    },
+                  };
+                  if unique_name_match
+                    || (!defence_only
+                      && (is_meta
+                        || names_match(route.service_type(), &qname)
+                        || route.subtypes.iter().any(|s| names_match(s, &qname))))
+                  {
+                    let ev = ServiceEvent::Question(
+                      ServiceQuestion::new(q, src, id)
+                        // RFC 6762 §7.2: a TC-bit query spreads its known
+                        // answers across multiple packets — the responder delays
+                        // longer so the follow-up packets accumulate before it
+                        // suppresses.
+                        .with_truncated(truncated),
+                    );
+                    #[cfg(all(test, feature = "std", feature = "slab"))]
+                    dispatched.push(super::Dispatched::new(route.handle(), &ev));
+                    route.proto.handle_event(ev, now, flood);
+                  }
+                }
+              }
             }
           }
-          if let Some((pos, key, ev)) = found {
-            // Advance the service cursor past this iteration position so the next
-            // call picks up where we left off within the same question.
-            self.service_cursor = pos.saturating_add(1);
-            self.dispatch(key, ev);
-            continue;
-          }
-          // No more matching services for this question: advance to the next
-          // question and reset the per-question service cursor.
-          self.question_idx = self.question_idx.saturating_add(1);
-          self.service_cursor = 0;
+          self.state = RouteState::Answers {
+            iter: reader.answers(),
+            current: None,
+          };
           continue;
         }
-        Section::Answers => {
-          let r = if self.answer_idx < reader.header().answer_count() {
-            reader.answers().nth(usize::from(self.answer_idx))
-          } else {
-            None
-          };
-          let Some(r) = r else {
-            self.section = Section::AuthorityProposals;
-            continue;
-          };
-
-          // route-level TTL=0 guard.  Records with TTL=0 are
-          // mDNS "goodbye" / deletion signals (RFC 6762 §10.1) — the eager loop
-          // in `Endpoint::handle` has already offered them to the cache, and
-          // `Query::handle_event` rejects them at the eager-mutation step.  What
-          // the cache made of it is conditional (population enabled, name and
-          // rdata canonicalizable, a matching entry whose expiry is later than
-          // the one-second rescue window), so nothing here may be read as proof
-          // that a withdrawal was recorded.  The remaining hazard is the
-          // iterator: emitting service events
-          // (ProbeConflict / HostConflict / KnownAnswer) for a goodbye
-          // would let a peer withdrawing a record trigger our auto-
-          // rename or HostConflict surfacing, and emitting ToQuery
-          // for a goodbye would let callers receive ghost "answers"
-          // from records being withdrawn.  Skip the whole fan-out for
-          // TTL=0 — whatever the cache did with it is the only correct
-          // side effect.
-          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
-          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
-            self.answer_idx = self.answer_idx.saturating_add(1);
-            self.answer_service_cursor = None;
-            self.answer_service_done = false;
-            self.answer_query_cursor = None;
-            continue;
-          }
-
-          // Service-side fan-out for answer-section records.
-          //
-          // QR=0: records are KAS hints from another querier.
-          //   Emit only KnownAnswer (for KAS suppression on probes).
-          //   ProbeConflict / HostConflict are NEVER emitted here —
-          //   letting a hostile querier trigger our auto-rename by
-          //   mentioning our names in the answer section would be a
-          //   trivial denial-of-service vector.
-          //
-          // QR=1: records are AUTHORITATIVE peer responses.
-          //   Per RFC 6762 §8.1, a probing host MUST treat any
-          //   response (solicited or unsolicited) claiming one of its
-          //   tentative names as a conflict event.  Emit
-          //   ProbeConflict for instance-name matches and HostConflict
-          //   for host-name matches.  Service-type (shared) matches
-          //   are NOT conflicts (multiple services share a type).
-          //
-          // Authority-section records (Section::Authority) fire
-          // ProbeConflict / HostConflict regardless of QR — those are
-          // tentative-probe records.
-          if !self.answer_service_done {
-            let start = self.answer_service_cursor.unwrap_or(0);
-            let next_event = if self.is_response {
-              // QR=1: ProbeConflict / HostConflict via the shared conflict
-              // helper (name + rtype + class gates). Service-type (shared)
-              // names are never conflicts. An ANSWER-section record of a
-              // response is a peer asserting a name it owns, so it carries
-              // `AuthoritativeResponse` — §8.1 and §9's input, never §8.2's.
-              if self.admits.adjudication() {
-                self.next_service_conflict(
-                  &r,
-                  start,
-                  ConflictOrigin::AuthoritativeResponse,
-                  RecordSlot::Answer(self.answer_idx),
-                )
-              } else {
-                None
-              }
-            } else if !self.admits.quieting() {
-              // A known answer is §7.1 QUIETING — it exists to stop this
-              // endpoint saying something. Denied, the hint is simply not
-              // delivered and the response it would have suppressed still goes
-              // out; nothing is lost but a redundant-answer optimisation.
-              None
-            } else {
-              // QR=0: records are KAS hints. ANY name match (instance / host /
-              // service-type) emits a KnownAnswer for suppression — conflicts
-              // are NEVER routed for QR=0 (a hostile querier mentioning our
-              // names must not trigger auto-rename).
-              //
-              // a QR=0 PTR owned by the DNS-SD service-type enumeration
-              // meta name is a known-answer for the §9 meta reply. Its owner is
-              // none of our RRset names, so fan it out to EVERY service (mirrors
-              // how the meta QUESTION routes to all of them); each
-              // service decides whether the PTR target matches its own type.
-              let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
-              for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
-                if pos < start {
-                  continue;
-                }
-                // A withdrawing route's service is being torn down — never route a
-                // known-answer to it either, matching the question-dispatch and
-                // conflict skips (no dispatch after retirement).
-                #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-                if route.withdrawing {
-                  continue;
-                }
-                if names_match_record(route.name(), &r)
-                  || names_match_record(route.host(), &r)
-                  || names_match_record(route.service_type(), &r)
-                  || (is_meta_query_name(&r.name()) && r.rtype() == ResourceType::Ptr)
-                {
-                  found = Some((
-                    pos,
-                    key,
-                    ServiceEvent::KnownAnswer(KnownAnswer::new(self.src, r)),
-                  ));
-                  break;
-                }
-              }
-              found
-            };
-            if let Some((pos, key, ev)) = next_event {
-              self.answer_service_cursor = Some(pos.saturating_add(1));
-              self.dispatch(key, ev);
-              continue;
-            }
-            // service-side fan-out exhausted for THIS record. Mark
-            // it done (not just reset the cursor to None, which is ambiguous
-            // with "not started") so a later query event in the same record
-            // can't re-enter and replay the conflict/KAS events.
-            self.answer_service_done = true;
-          }
-
-          // Query-side fan-out (QR=1 only).  emit a
-          // ToQuery for every name/type-compatible active query via
-          // `answer_query_cursor`.  This already applied the answer
-          // to the Query state eagerly in `Endpoint::handle`; the
-          // events emitted here are informational only.
-          //
-          // Informational is exactly why the caller's window is weighed here
-          // too: a query past it collected nothing from this record, so
-          // announcing it would describe a result the caller cannot find. See
-          // the `now` field. The OBSERVATION permission is weighed for the same
-          // reason: when it is denied the eager pass in `Endpoint::handle` never
-          // ran, so a `ToQuery` here would report a collection that did not
-          // happen.
-          if self.is_response && self.admits.observation() {
+        RouteState::Answers { .. } => {
+          // Query-side fan-out (QR=1 only), resumed via `PoolCursor` in O(1)
+          // amortized per query. The eager pass in `Endpoint::handle` already
+          // applied accepted answers; events yielded here are informational.
+          let query_ev = if let RouteState::Answers {
+            current: Some((r, ref mut cursor)),
+            ..
+          } = self.state
+          {
             let now = self.now;
-            let start = self.answer_query_cursor.unwrap_or(0);
-            let mut found: Option<(usize, RouteEvent<'a>)> = None;
-            for (pos, (_, q)) in self.endpoint.queries.iter().enumerate() {
-              if pos < start {
-                continue;
-              }
+            let mut found = None;
+            while let Some((_, q)) = self.endpoint.queries.next_entry(cursor) {
               if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
                 continue;
               }
               if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-                found = Some((
-                  pos,
-                  RouteEvent::ToQuery(ToQuery::new(q.handle(), QueryEvent::Answer(r))),
-                ));
+                found = Some(RouteEvent::ToQuery(ToQuery::new(
+                  q.handle(),
+                  QueryEvent::Answer(r),
+                )));
                 break;
               }
             }
-            if let Some((pos, ev)) = found {
-              self.answer_query_cursor = Some(pos.saturating_add(1));
-              return Some(Ok(ev));
-            }
-            // Query-side fan-out exhausted for this record.
-            self.answer_query_cursor = None;
-          }
-
-          // Both phases exhausted — record fully processed.  Advance to the
-          // next answer record and reset the per-record fan-out state.
-          self.answer_idx = self.answer_idx.saturating_add(1);
-          self.answer_service_cursor = None;
-          self.answer_service_done = false;
-          self.answer_query_cursor = None;
-          continue;
-        }
-        Section::AuthorityProposals => {
-          // RFC 6762 §8.2's tiebreak input is a whole query: "it consults the
-          // Authority Section of that query", which §8.2 requires to "contain
-          // *all* the records and proposed rdata being probed for uniqueness".
-          // So the proposal is delivered ONCE per (datagram, service), whole —
-          // never record by record, which would make a partial list
-          // representable and let a service adjudicate a proposal the peer has
-          // not finished making.
-          //
-          // QR=0 only: an authority record on a QR=1 response is not a
-          // proposal, and falls through to the per-record arm below as a
-          // response. The source-port gate is the same trust boundary that arm
-          // documents — a genuine prober multicasts from 5353.
-          if self.is_response || self.src.port() != crate::constants::MDNS_PORT {
-            self.section = Section::Authority;
-            continue;
-          }
-          // §8.2's tiebreak is ADJUDICATION, the permission a tier that is
-          // unsure keeps: withholding a proposal is what silently leaves two
-          // conforming hosts owning one name.
-          if !self.admits.adjudication() {
-            self.section = Section::Authority;
-            continue;
-          }
-          let start = self.proposal_service_cursor.unwrap_or(0);
-          let mut found: Option<(usize, usize, ServiceEvent<'a>)> = None;
-          for (pos, (key, route)) in self.endpoint.services.iter().enumerate() {
-            if pos < start {
-              continue;
-            }
-            #[cfg(any(feature = "alloc", feature = "std", feature = "no-atomic"))]
-            if route.withdrawing {
-              continue;
-            }
-            if self.authority_proposes_for(reader, route.name()) {
-              found = Some((
-                pos,
-                key,
-                ServiceEvent::ProbeProposal(ProbeProposal::new(self.src, reader, self.datagram)),
-              ));
-              break;
-            }
-          }
-          if let Some((pos, key, ev)) = found {
-            self.proposal_service_cursor = Some(pos.saturating_add(1));
-            self.dispatch(key, ev);
-            continue;
-          }
-          self.section = Section::Authority;
-          continue;
-        }
-        Section::Authority => {
-          // authority-section records are tentative-probe claims
-          // (RFC 6762 §8.2) — a peer asserting ownership of a name. Routing
-          // them as ProbeConflict / HostConflict forces our service to rename
-          // or surfaces a host conflict, so they MUST come from a trusted mDNS
-          // peer. A genuine prober sends from UDP source port 5353; an
-          // ephemeral-port packet carrying an authority RR for our name is an
-          // off-path / forged artifact — a legacy §6.7 querier sends only
-          // questions, never authority records. (QR=1 responses from non-5353
-          // ports are already fully suppressed upstream; this closes the QR=0
-          // query path, where the Question section has ALREADY been routed
-          // above so legacy unicast repliers are unaffected.)
-          //
-          // accounting rule: suppressing conflict routing for a non-5353
-          // source is a SECTION-LEVEL suppression — the datagram's other
-          // sections (questions, answers, additional) are still processed.
-          // This is NOT a whole-datagram reject, so `packets_dropped` is NOT
-          // bumped here.  Parse errors in the authority section ARE still
-          // counted by the upfront section-validation latch (which walks
-          // authority regardless of source port), so malformed bytes are
-          // always accounted even when conflict routing is suppressed.
-          if self.src.port() != crate::constants::MDNS_PORT {
-            self.section = Section::Additional;
-            continue;
-          }
-          // Every event this arm can raise is a conflict, so the whole section is
-          // ADJUDICATION. Same accounting as the port gate above: a section-level
-          // suppression, not a datagram drop.
-          if !self.admits.adjudication() {
-            self.section = Section::Additional;
-            continue;
-          }
-          let r = if self.authority_idx < reader.header().authority_count() {
-            reader.authority().nth(usize::from(self.authority_idx))
+            found
           } else {
             None
           };
-          let Some(r) = r else {
-            self.section = Section::Additional;
-            continue;
-          };
-
-          // route-level TTL=0 guard for the authority section.
-          // covered Section::Answers; the same rationale applies
-          // here.  A TTL=0 authority record is a goodbye/withdrawal,
-          // not a peer claiming the name — emitting ProbeConflict or
-          // HostConflict for it would let a withdrawing peer trigger
-          // our auto-rename or HostConflict surfacing.
-          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
-            self.authority_idx = self.authority_idx.saturating_add(1);
-            self.authority_service_cursor = None;
-            continue;
+          if let Some(ev) = query_ev {
+            return Some(Ok(ev));
           }
 
-          // Authority records in mDNS probe messages signal a peer claiming the
-          // same name — route as ProbeConflict / HostConflict to EVERY matching
-          // service (multiple services can share a host) via the shared
-          // conflict helper (name + rtype + class gates centralized there).
-          //
-          // The QR bit is what makes it §8.2's input or not. §8.2 consults "the
-          // Authority Section of that query", so only QR=0 carries a tentative
-          // proposal. An authority record riding on a QR=1 response is not a
-          // proposal at all — it comes from a host that is answering, not
-          // probing — so it is classed with the responses.
-          //
-          // The INSTANCE half of a QR=0 section was already delivered whole by
-          // `AuthorityProposals` above, so this fan-out is host-only there. A
-          // QR=1 authority record is a response and keeps the full per-record
-          // treatment.
-          let start = self.authority_service_cursor.unwrap_or(0);
-          let slot = RecordSlot::Authority(self.authority_idx);
-          let next = if self.is_response {
-            self.next_service_conflict(&r, start, ConflictOrigin::AuthoritativeResponse, slot)
-          } else {
-            self.next_host_conflict(&r, start, ConflictOrigin::TentativeProbe, slot)
-          };
-          if let Some((pos, key, ev)) = next {
-            self.authority_service_cursor = Some(pos.saturating_add(1));
-            self.dispatch(key, ev);
-            continue;
-          }
-          // No more matching services for this authority record.
-          // Advance to the next authority record.
-          self.authority_idx = self.authority_idx.saturating_add(1);
-          self.authority_service_cursor = None;
-          continue;
-        }
-        Section::Additional => {
-          // additional-section records are supplementary ANSWERS
-          // (DNS-SD SRV/TXT/A/AAAA accompanying a PTR), NOT questions or probe
-          // claims. They fan out to active queries ONLY (QR=1) — never service
-          // conflicts/KAS. Cache population + eager query-state update already
-          // happened in `Endpoint::handle`; these events are informational.
-          if !self.is_response {
-            self.section = Section::Done;
-            continue;
-          }
-          let r = if self.additional_idx < reader.header().additional_count() {
-            reader.additional().nth(usize::from(self.additional_idx))
+          // Advance the stored `Records<'a>` wire iterator to the next answer
+          // record without re-walking earlier records.
+          let next_record = if let RouteState::Answers {
+            ref mut iter,
+            ref mut current,
+          } = self.state
+          {
+            *current = None;
+            iter.next()
           } else {
             None
           };
-          let Some(r) = r else {
-            self.section = Section::Done;
+          let Some(r) = next_record else {
+            self.state = RouteState::AuthorityProposals;
             continue;
           };
-          // TTL=0 additionals are withdrawals — already offered to the cache
-          // eagerly, on the conditional terms noted in the Answer arm; do not
-          // surface a ghost conflict/answer.
-          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes.
+
+          // Exclude EDNS0 OPT pseudo-RRs (RFC 6891 §6.1.1) and TTL=0 goodbyes
+          // (RFC 6762 §10.1): goodbyes were already offered to the cache in
+          // `Endpoint::handle` and must not surface ghost answers or conflicts.
           if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
-            self.additional_idx = self.additional_idx.saturating_add(1);
-            self.additional_service_cursor = None;
-            self.additional_service_done = false;
-            self.additional_query_cursor = None;
             continue;
           }
-          // service-conflict fan-out FIRST. A QR=1 additional record
-          // can carry a conflicting SRV/TXT (instance) or A/AAAA (host) for one
-          // of our services — DNS-SD responders place these in the Additional
-          // section, so missing them here would let duplicate names survive.
-          // Same unique-record gates as the Answer/Authority sections;
-          // service-type (shared) matches are never conflicts.
-          if !self.additional_service_done {
-            let start = self.additional_service_cursor.unwrap_or(0);
-            // This arm is QR=1 only (the `!self.is_response` guard above
-            // returns), so an additional here is a supplementary ANSWER — a
-            // peer asserting a name it owns, never a §8.2 proposal.
-            let next_event = if self.admits.adjudication() {
-              self.next_service_conflict(
+
+          // Service-side fan-out (single linear pass across `services`):
+          //   * QR=1: ProbeConflict / HostConflict when adjudication is admitted.
+          //   * QR=0: KnownAnswer suppression hints when quieting is admitted
+          //     (never conflicts — a querier mentioning our names must not
+          //     trigger auto-rename).
+          if self.is_response {
+            if self.admits.adjudication() {
+              self.dispatch_service_conflicts(
                 &r,
-                start,
                 ConflictOrigin::AuthoritativeResponse,
-                RecordSlot::Additional(self.additional_idx),
-              )
-            } else {
-              None
-            };
-            if let Some((pos, key, ev)) = next_event {
-              self.additional_service_cursor = Some(pos.saturating_add(1));
-              self.dispatch(key, ev);
-              continue;
+                crate::service::RecordSection::Answer,
+              );
             }
-            // mark the service phase done for this record so a later
-            // query event can't re-enter and replay the conflict events.
-            self.additional_service_done = true;
+          } else if self.admits.quieting() {
+            self.dispatch_known_answers(&r);
           }
-          // Then query fan-out (informational; eager state update already done),
-          // on the same terms as the Answer section: DNS-SD carries SRV/TXT/A/AAAA
-          // here, so a query past the caller's window would otherwise be told
-          // about additionals it refused to collect. Denied OBSERVATION says the
-          // same thing more strongly — the eager pass never ran at all.
-          if self.admits.observation() {
+
+          // Enter query fan-out for this answer record if observation is
+          // admitted and at least one query is active.
+          if self.is_response && self.admits.observation() && !self.endpoint.queries.is_empty() {
+            let cursor = self.endpoint.queries.cursor();
+            if let RouteState::Answers { current, .. } = &mut self.state {
+              *current = Some((r, cursor));
+            }
+          }
+          continue;
+        }
+        RouteState::AuthorityProposals => {
+          // RFC 6762 §8.2's tiebreak input is a whole query: deliver one
+          // `ProbeProposal` per matching live service before per-record host
+          // conflict routing below.
+          //
+          // QR=0 from port 5353 only, gated on ADJUDICATION.
+          if !self.is_response
+            && self.src.port() == crate::constants::MDNS_PORT
+            && self.admits.adjudication()
+            && reader.header().authority_count() > 0
+            && !self.endpoint.services.is_empty()
+          {
+            let src = self.src;
             let now = self.now;
-            let start = self.additional_query_cursor.unwrap_or(0);
-            let mut found: Option<(usize, RouteEvent<'a>)> = None;
-            for (pos, (_, q)) in self.endpoint.queries.iter().enumerate() {
-              if pos < start {
+            let datagram = self.datagram;
+            let Endpoint {
+              services,
+              flood,
+              #[cfg(all(test, feature = "std", feature = "slab"))]
+              dispatched,
+              ..
+            } = &mut *self.endpoint;
+            let mut cursor = services.cursor();
+            while let Some((_, route)) = services.next_entry_mut(&mut cursor) {
+              if route.withdrawing {
                 continue;
               }
+              if Self::authority_proposes_for(reader, route.name()) {
+                let ev = ServiceEvent::ProbeProposal(ProbeProposal::new(src, reader, datagram));
+                #[cfg(all(test, feature = "std", feature = "slab"))]
+                dispatched.push(super::Dispatched::new(route.handle(), &ev));
+                route.proto.handle_event(ev, now, flood);
+              }
+            }
+          }
+          self.state = RouteState::Authority;
+          continue;
+        }
+        RouteState::Authority => {
+          // Authority-section records are tentative-probe claims (RFC 6762 §8.2)
+          // on QR=0 or response authority records on QR=1. Both require port
+          // 5353 and ADJUDICATION (section-level suppression, not a datagram
+          // drop, so `packets_dropped` is not bumped).
+          if self.src.port() == crate::constants::MDNS_PORT
+            && self.admits.adjudication()
+            && !self.endpoint.services.is_empty()
+          {
+            for r in reader.authority() {
+              if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
+                continue;
+              }
+              // The INSTANCE half of a QR=0 authority section was already
+              // delivered whole by `AuthorityProposals` above, so QR=0 runs
+              // host-conflict routing only; QR=1 keeps full per-record
+              // conflict routing.
+              if self.is_response {
+                self.dispatch_service_conflicts(
+                  &r,
+                  ConflictOrigin::AuthoritativeResponse,
+                  crate::service::RecordSection::Authority,
+                );
+              } else {
+                self.dispatch_host_conflicts(
+                  &r,
+                  ConflictOrigin::TentativeProbe,
+                  crate::service::RecordSection::Authority,
+                );
+              }
+            }
+          }
+          self.state = if self.is_response {
+            RouteState::Additional {
+              iter: reader.additional(),
+              current: None,
+            }
+          } else {
+            RouteState::Done
+          };
+          continue;
+        }
+        RouteState::Additional { .. } => {
+          // Query fan-out (QR=1 only; non-responses transitioned directly to
+          // `Done` after `Authority`), resumed via `PoolCursor`.
+          let query_ev = if let RouteState::Additional {
+            current: Some((r, ref mut cursor)),
+            ..
+          } = self.state
+          {
+            let now = self.now;
+            let mut found = None;
+            while let Some((_, q)) = self.endpoint.queries.next_entry(cursor) {
               if q.is_done() || q.terminal_emitted() || q.caller_window_shut(now) {
                 continue;
               }
               if names_match_record(q.qname(), &r) && qry_query_accepts(q, &r) {
-                found = Some((
-                  pos,
-                  RouteEvent::ToQuery(ToQuery::new(q.handle(), QueryEvent::Answer(r))),
-                ));
+                found = Some(RouteEvent::ToQuery(ToQuery::new(
+                  q.handle(),
+                  QueryEvent::Answer(r),
+                )));
                 break;
               }
             }
-            if let Some((pos, ev)) = found {
-              self.additional_query_cursor = Some(pos.saturating_add(1));
-              return Some(Ok(ev));
+            found
+          } else {
+            None
+          };
+          if let Some(ev) = query_ev {
+            return Some(Ok(ev));
+          }
+
+          let next_record = if let RouteState::Additional {
+            ref mut iter,
+            ref mut current,
+          } = self.state
+          {
+            *current = None;
+            iter.next()
+          } else {
+            None
+          };
+          let Some(r) = next_record else {
+            self.state = RouteState::Done;
+            return None;
+          };
+
+          if r.rtype() == ResourceType::Opt || r.ttl() == 0 {
+            continue;
+          }
+
+          // DNS-SD responders carry SRV/TXT/A/AAAA (and the §6.1 instance NSEC)
+          // in the Additional section, so QR=1 additionals run service-conflict
+          // detection FIRST (when adjudication is admitted) and query fan-out
+          // second (when observation is admitted), never KAS.
+          if self.admits.adjudication() {
+            self.dispatch_service_conflicts(
+              &r,
+              ConflictOrigin::AuthoritativeResponse,
+              crate::service::RecordSection::Additional,
+            );
+          }
+          if self.admits.observation() && !self.endpoint.queries.is_empty() {
+            let cursor = self.endpoint.queries.cursor();
+            if let RouteState::Additional { current, .. } = &mut self.state {
+              *current = Some((r, cursor));
             }
           }
-          // Both fan-outs exhausted for this additional record; advance and
-          // reset the per-record fan-out state.
-          self.additional_idx = self.additional_idx.saturating_add(1);
-          self.additional_service_cursor = None;
-          self.additional_service_done = false;
-          self.additional_query_cursor = None;
           continue;
         }
-        Section::Done => return None,
+        RouteState::Done => return None,
       }
     }
   }

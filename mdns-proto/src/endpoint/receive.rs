@@ -417,31 +417,14 @@ where
         return Err(HandleError::InvalidResponseCode(header_rcode));
       }
       self.datagram_seq = self.datagram_seq.wrapping_add(1);
-      return Ok(RouteEvents {
+      return Ok(RouteEvents::done(
+        self,
         src,
-        reader: None,
         now,
         is_response,
-        datagram: crate::event::DatagramId::new(self.datagram_seq),
-        proposal_service_cursor: None,
-        question_idx: 0,
-        service_cursor: 0,
-        answer_idx: 0,
-        authority_idx: 0,
-        pending_query: None,
-        answer_query_cursor: None,
-        answer_service_cursor: None,
-        answer_service_done: false,
-        authority_service_cursor: None,
-        additional_idx: 0,
-        additional_service_cursor: None,
-        additional_service_done: false,
-        additional_query_cursor: None,
-        relinquished_screen: None,
+        crate::event::DatagramId::new(self.datagram_seq),
         admits,
-        section: Section::Done,
-        endpoint: self,
-      });
+      ));
     }
 
     // Single-pass parse of all four sections (questions, answers, authority,
@@ -750,31 +733,15 @@ where
     // service can tell a peer's retransmission from a second proposal by the
     // same peer; see `DatagramId`.
     self.datagram_seq = self.datagram_seq.wrapping_add(1);
-    Ok(RouteEvents {
+    Ok(RouteEvents::new(
+      self,
       src,
-      reader: Some(reader),
+      reader,
       now,
       is_response,
-      datagram: crate::event::DatagramId::new(self.datagram_seq),
-      proposal_service_cursor: None,
-      question_idx: 0,
-      service_cursor: 0,
-      answer_idx: 0,
-      authority_idx: 0,
-      pending_query: None,
-      answer_query_cursor: None,
-      answer_service_cursor: None,
-      answer_service_done: false,
-      authority_service_cursor: None,
-      additional_idx: 0,
-      additional_service_cursor: None,
-      additional_service_done: false,
-      additional_query_cursor: None,
-      relinquished_screen: None,
+      crate::event::DatagramId::new(self.datagram_seq),
       admits,
-      section: Section::Questions,
-      endpoint: self,
-    })
+    ))
   }
 
   /// Drain endpoint-level transmits. mDNS-side most transmits come from

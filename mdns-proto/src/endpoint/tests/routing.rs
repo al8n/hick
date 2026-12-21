@@ -3566,3 +3566,186 @@ fn static_pools_routing_visits_all_routes_after_lower_slot_reuse() {
   assert_eq!(ep.collected_answers(q4).count(), 2);
 }
 
+#[test]
+fn many_questions_and_many_services_route_in_single_linear_pass() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  // Scale down under Miri to stay comfortably within the Miri CI budget while
+  // exercising a large multi-thousand-question datagram and hundreds of routes
+  // on native test runs.
+  #[cfg(miri)]
+  const QUESTIONS: usize = 64;
+  #[cfg(not(miri))]
+  const QUESTIONS: usize = 2048;
+
+  #[cfg(miri)]
+  const SERVICES: usize = 16;
+  #[cfg(not(miri))]
+  const SERVICES: usize = 256;
+
+  let mut ep = build_endpoint();
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.90:5353".parse().unwrap();
+
+  let stype = Name::try_from_str("_ipp._tcp.local.").unwrap();
+  let host = Name::try_from_str("fleet.local.").unwrap();
+  let mut handles = std::vec::Vec::with_capacity(SERVICES);
+  for i in 0..SERVICES {
+    let inst = Name::try_from_str(&std::format!("Printer{i}._ipp._tcp.local.")).unwrap();
+    let mut recs = ServiceRecords::new(stype.clone(), inst, host.clone(), 631, 120);
+    recs.add_a(Ipv4Addr::new(192, 0, 2, 10));
+    handles.push(ep.try_register_service(ServiceSpec::new(recs), now).unwrap());
+  }
+
+  // (1) Multi-thousand-question datagram (compressed pointer repeats): one
+  // matching PTR question plus (QUESTIONS - 1) unrelated questions so the
+  // question iterator must advance across all Q entries without O(Q^2) replay.
+  let mut qbuf = std::vec![0u8; QUESTIONS * 8 + 128];
+  let q_len = {
+    let unrelated = Name::try_from_str("_other._udp.local.").unwrap();
+    let hdr = Header::new().with_flags(Flags::new());
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut qbuf, hdr).unwrap();
+    for _ in 0..(QUESTIONS - 1) {
+      b.push_question(&unrelated, ResourceType::Ptr, ResourceClass::In, false)
+        .unwrap();
+    }
+    b.push_question(&stype, ResourceType::Ptr, ResourceClass::In, false)
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &qbuf[..q_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let q_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::Question)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(q_targets, handles);
+
+  // (2) Multi-service AuthorityProposals + Authority host conflict fan-out
+  // across all SERVICES routes without quadratic restarts.
+  let mut pbuf = std::vec![0u8; 4096];
+  let p_len = {
+    let hdr = Header::new().with_flags(Flags::new());
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut pbuf, hdr).unwrap();
+    let probe_inst = Name::try_from_str("Printer0._ipp._tcp.local.").unwrap();
+    let other_host = Name::try_from_str("rival.local.").unwrap();
+    b.push_question(&probe_inst, ResourceType::Any, ResourceClass::In, true)
+      .unwrap();
+    b.push_srv_authority(&probe_inst, 120, 0, 0, 631, &other_host)
+      .unwrap();
+    b.push_a_authority(&host, 120, Ipv4Addr::new(192, 0, 2, 200))
+      .unwrap();
+    b.finish().unwrap()
+  };
+
+  ep.dispatched.clear();
+  for ev in ep
+    .handle(now, Received::new(peer, &pbuf[..p_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    let _ = ev.unwrap();
+  }
+  let proposal_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::ProbeProposal)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(proposal_targets, std::vec![handles[0]]);
+  let auth_hc_targets: std::vec::Vec<_> = ep
+    .dispatched
+    .iter()
+    .filter(|d| d.event() == DispatchedKind::HostConflict)
+    .map(Dispatched::handle)
+    .collect();
+  assert_eq!(auth_hc_targets, handles);
+}
+
+#[test]
+fn many_queries_receive_all_answer_and_additional_events_via_pool_cursor() {
+  use crate::wire::{DEFAULT_COMPRESSION_TABLE, Flags, Header, MessageBuilder};
+
+  #[cfg(miri)]
+  const QUERIES: usize = 16;
+  #[cfg(not(miri))]
+  const QUERIES: usize = 128;
+
+  #[cfg(miri)]
+  const ANSWERS: usize = 8;
+  #[cfg(not(miri))]
+  const ANSWERS: usize = 64;
+
+  let mut ep = build_endpoint();
+  let now = StdInstant::now();
+  let peer: SocketAddr = "192.0.2.91:5353".parse().unwrap();
+  let host = Name::try_from_str("many-q.local.").unwrap();
+
+  let mut qhandles = std::vec::Vec::with_capacity(QUERIES);
+  for _ in 0..QUERIES {
+    qhandles.push(
+      ep.try_start_query(QuerySpec::new(host.clone(), ResourceType::A), now)
+        .unwrap(),
+    );
+  }
+  // Remove a few middle queries to exercise sparse slab holes under PoolCursor.
+  if qhandles.len() >= 4 {
+    let removed = qhandles.remove(1);
+    ep.cancel_query(removed).unwrap();
+  }
+
+  let mut rbuf = std::vec![0u8; ANSWERS * 32 + 128];
+  let r_len = {
+    let hdr = Header::new().with_flags(Flags::new().with_response(true).with_authoritative(true));
+    let mut b: MessageBuilder<'_, DEFAULT_COMPRESSION_TABLE> =
+      MessageBuilder::try_new(&mut rbuf, hdr).unwrap();
+    for i in 0..ANSWERS {
+      let octet = u8::try_from(i + 1).unwrap();
+      b.push_a_answer(&host, 120, Ipv4Addr::new(198, 51, 100, octet), false)
+        .unwrap();
+    }
+    b.finish().unwrap()
+  };
+
+  let mut seen_per_record = 0usize;
+  for ev in ep
+    .handle(now, Received::new(peer, &rbuf[..r_len], Provenance::NotFromUs))
+    .unwrap()
+  {
+    match ev.unwrap() {
+      RouteEvent::ToQuery(_) => seen_per_record += 1,
+      RouteEvent::CacheUpdated => {}
+    }
+  }
+  assert_eq!(seen_per_record, ANSWERS * qhandles.len());
+
+  // Also fan out multiple Additional-section A records across all queries.
+  const ADDITIONALS: usize = 4;
+  let mut abuf = std::vec![0, 0, 0x84, 0x00, 0, 0, 0, 0, 0, 0, 0, u8::try_from(ADDITIONALS).unwrap()];
+  for i in 0..ADDITIONALS {
+    let octet = u8::try_from(200 + i).unwrap();
+    abuf.extend_from_slice(b"\x06many-q\x05local\x00");
+    abuf.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 198, 51, 100, octet]);
+  }
+  let mut add_seen = 0usize;
+  for ev in ep
+    .handle(now, Received::new(peer, &abuf, Provenance::NotFromUs))
+    .unwrap()
+  {
+    match ev.unwrap() {
+      RouteEvent::ToQuery(_) => add_seen += 1,
+      RouteEvent::CacheUpdated => {}
+    }
+  }
+  assert_eq!(add_seen, ADDITIONALS * qhandles.len());
+}
+
